@@ -251,6 +251,45 @@ class StartRunOutputErrorTests(TestCase):
         self.assertEqual(res.status_code, 400)
 
 
+@skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
+class RunningRevisionTests(TestCase):
+    SHA = "a" * 40
+
+    @classmethod
+    def setUpClass(cls):
+        cls.webapp = _import_webapp()
+
+    def page(self, revision):
+        with patch.object(self.webapp, "REVISION", revision):
+            return self.webapp.app.test_client().get("/").get_data(as_text=True)
+
+    def test_shows_the_captured_commit_and_a_compare_link(self):
+        html = self.page({"sha": self.SHA, "modified": True})
+        self.assertIn(f'title="{self.SHA}">{self.SHA[:12]}</code>', html)
+        self.assertIn(f'href="{self.webapp.GITHUB_REPO}/compare/{self.SHA}...main"', html)
+        self.assertIn("GitHub: Compare with main", html)
+        self.assertIn("local tracked changes", html)
+        self.assertNotIn("local tracked changes", self.page({"sha": self.SHA, "modified": False}))
+
+    def test_shows_unknown_without_git(self):
+        with patch.object(self.webapp.subprocess, "run", side_effect=FileNotFoundError("git")):
+            revision = self.webapp.checkout_revision()
+        self.assertEqual(revision, {"sha": None, "modified": None})
+        html = self.page(revision)
+        self.assertIn("unknown (Git unavailable)", html)
+        self.assertNotIn("/compare/", html)
+
+    def test_a_later_checkout_change_does_not_change_the_reported_revision(self):
+        captured = self.webapp.REVISION
+        moved = type("Done", (), {"returncode": 0, "stdout": "b" * 40})()
+        with patch.object(self.webapp.subprocess, "run", return_value=moved) as git:
+            html = self.webapp.app.test_client().get("/").get_data(as_text=True)
+        git.assert_not_called()
+        self.assertNotIn("b" * 12, html)
+        if captured["sha"]:
+            self.assertIn(captured["sha"][:12], html)
+
+
 def _ops_decision(action):
     return json.dumps({"tool": "decide", "path": "", "content": "", "command": "", "action": action,
                        "route": "", "wait_seconds": 0, "timeout_seconds": 60, "reason": "test"})
