@@ -10,6 +10,7 @@ import re
 import socket
 import sys
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -34,6 +35,32 @@ from workflows.release import default_team
 from workflows.runner import Step, run as run_workflow
 
 app = Flask(__name__)
+
+GITHUB_REPO = "https://github.com/gaaschk/agentic-dev-team-lab"
+
+
+def checkout_revision(cwd=Path(__file__).resolve().parent):
+    """This checkout's HEAD and whether tracked files differ from it. Local Git
+    only, never GitHub; None where Git can't tell."""
+
+    def git(*args):
+        try:
+            done = subprocess.run(["git", "--no-optional-locks", *args], cwd=cwd,
+                                  capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    sha = git("rev-parse", "--verify", "HEAD")
+    if not sha or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return {"sha": None, "modified": None}
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"sha": sha, "modified": None if status is None else bool(status)}
+
+
+# Read once at import, so the page reports the code this process loaded, not
+# what the checkout holds now. The debug reloader's child imports it afresh.
+REVISION = checkout_revision()
 
 # The roles report what they're doing (which agent, which tool call) via
 # print()/stderr. Tee the current worker thread's output into its WebIO log
@@ -374,6 +401,7 @@ PAGE = """
   button { padding: 0.4rem 0.9rem; margin-right: 0.5rem; font-family: inherit; }
   label { display: block; margin: 0.4rem 0; }
   h1 { margin-bottom: 0.5rem; }
+  #revision { margin: 0 0 1rem; color: #555; }
 
   #gatebar {
     display: none; position: sticky; top: 0; z-index: 10; background: #fff3cd;
@@ -421,6 +449,14 @@ PAGE = """
   #log { max-height: 40vh; overflow-y: auto; background: #f4f4f4; padding: 0.75rem; margin: 0.4rem 0 0; }
 </style>
 <h1>Agentic Dev Team Lab</h1>
+<p id="revision">Running commit:
+{% if revision.sha %}
+  <code title="{{ revision.sha }}">{{ revision.sha[:12] }}</code>
+  {% if revision.modified %}<strong>plus local tracked changes (not exactly this commit)</strong>
+  {% elif revision.modified is none %}(local changes unknown){% endif %}
+  · <a href="{{ repo }}/compare/{{ revision.sha }}...main" target="_blank" rel="noopener">GitHub: Compare with main</a>
+{% else %}unknown (Git unavailable){% endif %}
+</p>
 
 <div id="gatebar" role="alert">
   <span id="gatebar-text"></span>
@@ -657,7 +693,7 @@ attachIfRunning();
 
 @app.route("/")
 def index():
-    return render_template_string(PAGE)
+    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO)
 
 
 @app.route("/start", methods=["POST"])

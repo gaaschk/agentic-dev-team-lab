@@ -54,6 +54,13 @@ running until you click one yourself, with a "follow run" checkbox to
 re-enable that). A separate, collapsed "Activity log" holds the raw
 tool-call/timing chatter. One run at a time, native runtime only.
 
+Under the title, the page shows the commit the server started from (read
+once from local Git at startup; hover for the full SHA), says so if tracked
+files had local changes, and links to GitHub to compare that commit with
+`main`. The server never checks GitHub itself, so the page doesn't claim it's
+up to date; restart the server to pick up new code. Without Git it shows
+"unknown".
+
 ```sh
 ./run.sh
 ```
