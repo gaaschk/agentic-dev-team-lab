@@ -102,10 +102,13 @@ def main():
     engine = WORKFLOW_RUNTIMES[args.workflow_runtime]
     reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask_role)
 
-    workflow = release_workflow(
-        decide=getattr(engine, "decide", ask_role), review=reviewer,
-        artifact_runner=getattr(engine, "artifact_runner", native_artifacts),
-    )
+    try:
+        workflow = release_workflow(
+            decide=getattr(engine, "decide", ask_role), review=reviewer,
+            artifact_runner=getattr(engine, "artifact_runner", native_artifacts),
+        )
+    except ValueError as exc:
+        raise SystemExit(f"Configuration error: {exc}") from None
     engine(workflow, {"goal": goal}, retry=AgentRetry(), prompt=input, emit=print)
 
 

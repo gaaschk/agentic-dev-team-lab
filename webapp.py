@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlparse
@@ -24,12 +25,12 @@ from team_agents.agent_retry import AgentRetry
 from team_agents.implementer_agent import is_safe_relative_path
 from team_agents.markdown import render_document, to_html
 from team_agents.operations import Operations, list_routes
-from team_agents.profiles import load_profiles
+from team_agents.profiles import default_agent, load_profiles
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
-from workflows.managed import SECURITY_REVIEW, assemble, planning_workflow
-from workflows.release import release_workflow
+from workflows.managed import ManagedRelease
+from workflows.release import default_team
 from workflows.runner import Step, run as run_workflow
 
 app = Flask(__name__)
@@ -169,7 +170,10 @@ def operations_preflight():
     """The operations agent's environment check: catch misconfiguration
     before a run burns time on it, instead of a mid-run crash or timeout."""
     try:
-        load_profiles()
+        roster = load_profiles()
+        default_team(roster)
+        for job in ("team_plan", "operations"):
+            default_agent(job, roster)
     except (OSError, ValueError) as exc:
         return f"[operations] Agent profiles: {exc}"
     missing = [v for v in ("SMART_ROUTER_URL", "SMART_ROUTER_API_KEY") if not os.environ.get(v)]
@@ -232,14 +236,21 @@ def write_implementation_files(run_dir, result, emit, folder="implementation"):
         emit(f"[operations] Wrote {target.relative_to(run_dir)}")
 
 
-def make_output_writer(run_dir, io, shared=None):
-    """The runner's on_output. Proposed code goes to draft/, and reaches
-    implementation/ only after every blocking review in the run passes."""
-    seen = {"proposal": None, "reviewed": False}
+def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
+    """The runner's on_output for one workflow's nodes. Proposed code goes to
+    draft/, and reaches implementation/ only after every check node in the run
+    passes. Keyed by each node's job, never by its display name. preview(result)
+    is what the page shows for the team plan; the saved document stays raw."""
+    steps = [node for node in nodes if isinstance(node, Step)]
+    jobs = {node.name: node.job for node in steps}
+    checks = {node.job for node in steps if node.kind == "check"}
+    seen = {"proposal": None, "passed": set()}
 
     def on_output(name, result, rendered, ok):
-        io.finish_stage(name, rendered, ok, result)
-        if shared and ok and result is not None and name == "Implementer":
+        job = jobs.get(name)
+        shown = preview(result) if preview and ok and result is not None and job == "team_plan" else result
+        io.finish_stage(name, rendered, ok, shown)
+        if shared and ok and result is not None and job == "implement":
             # A copy the rest of the team can read and run, whether or not
             # outputs are kept. Never published from.
             try:
@@ -253,22 +264,21 @@ def make_output_writer(run_dir, io, shared=None):
                 write_stage_document(run_dir, name, rendered)
                 return
             # Remember results first: a failed document write must not lose them.
-            if name == "Implementer":
+            if job == "implement":
                 seen["proposal"] = result
-            elif name == "Reviewer":
-                seen["reviewed"] = result["verdict"] == "PASS"
-                if not seen["reviewed"]:
-                    io.emit("[operations] Review requires changes: the code stays in draft/.")
+            elif job in checks:
+                if result["verdict"] == "PASS":
+                    seen["passed"].add(job)
+                else:
+                    io.emit(f"[operations] {name} requires changes: the code stays in draft/.")
             try:
                 write_stage_document(run_dir, name, result)
             except OSError as exc:
                 io.emit(f"[operations] Could not write output for {name}: {exc}")
-            if name == "Implementer":
+            if job == "implement":
                 write_implementation_files(run_dir, result, io.emit, folder="draft")
-            with io.lock:
-                security = any(stage["name"] == SECURITY_REVIEW for stage in io.stages)
             # A blocked security review arrives with ok=False, so never gets here.
-            if name == (SECURITY_REVIEW if security else "Reviewer") and seen["reviewed"]:
+            if job in checks and seen["passed"] == checks and seen["proposal"] is not None:
                 write_implementation_files(run_dir, seen["proposal"], io.emit)
         except OSError as exc:
             io.emit(f"[operations] Could not write output for {name}: {exc}")
@@ -317,21 +327,21 @@ def start_run(goal, *, autonomous=False, output_dir=None):
             else:  # nothing is kept, but the team still needs somewhere to work
                 shared = scratch = Path(tempfile.mkdtemp(prefix="lab-run-"))
             shared.mkdir(parents=True, exist_ok=True)
-            on_output = make_output_writer(run_dir, io, shared)
             ops, team, retry = build_runtime(io, autonomous, ask=ask_role, routes=list_routes(),
                                              shared=shared)
-            workflow = release_workflow(
-                decide=team,
-                review=lambda *a: ask_agent_reviewer(*a, decide=team),
-                artifact_runner=native_artifacts,
-            )
+            # The roster is read once; the nodes approved with the team are the ones that run.
+            managed = ManagedRelease(decide=team, review=partial(ask_agent_reviewer, decide=team),
+                                     artifact_runner=native_artifacts)
+            planning = managed.planning()
             controls = dict(retry=retry, prompt=make_approval_prompt(io, autonomous), emit=io.emit,
-                            on_start=io.start_stage, on_output=on_output)
-            io.seed_stages(["Project Manager"])
-            state = run_workflow(planning_workflow(decide=team), {"goal": goal}, **controls)
-            nodes = assemble(state["approved_team"], workflow, decide=team,
-                             artifact_runner=native_artifacts)
+                            on_start=io.start_stage,
+                            on_output=make_output_writer(run_dir, io, shared, planning,
+                                                         preview=managed.preview))
+            io.seed_stages([planning[0].name])
+            state = run_workflow(planning, {"goal": goal}, **controls)
+            nodes = managed.approved_nodes(state["approved_team"])
             io.add_stages([node.name for node in nodes if isinstance(node, Step)])
+            controls["on_output"] = make_output_writer(run_dir, io, shared, nodes)
             run_workflow(nodes, state, **controls)
         except SystemExit as exc:
             io.emit(str(exc))

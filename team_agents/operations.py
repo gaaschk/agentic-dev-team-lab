@@ -11,9 +11,9 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-from . import ROLES_DIR
 from .agent_retry import RetryableAgentError
-from .model_config import resolve_model
+from .model_config import agent_model, resolve_model
+from .profiles import job_profile
 from .workbench import Workbench, home_for, step_format
 
 # Run-wide hard stop: no retry path can reset these. The agent decides how
@@ -57,7 +57,7 @@ class Operations:
         self.emit = emit or (lambda text: print(text, file=sys.stderr))
         self.sleep = sleep
         self.clock = clock
-        self.bench = Workbench(workspace or home_for("operations"), shell=shell)
+        self.bench = Workbench(workspace or home_for(job_profile("operations").role), shell=shell)
         self.workspace = self.bench.workspace
         self.autonomous = autonomous
         self.stage_retries = 0
@@ -76,7 +76,8 @@ class Operations:
         None if it can't produce a usable decision."""
         if self.advisor is None:
             return None
-        role = (ROLES_DIR / "operations.md").read_text(encoding="utf-8")
+        profile = job_profile("operations")
+        role = profile.instructions()
         failures = sum(1 for h in self.history if h["outcome"] != "ok")
         context = {**situation, "history": self.history[-HISTORY_LIMIT:],
                    "run_totals": {"model_calls": len(self.history), "failed_calls": failures,
@@ -93,7 +94,8 @@ class Operations:
 
         def ask(system, task, **kwargs):
             return self.advisor(system, task, stage="Operations",
-                                model=self.route_for(resolve_model("LAB_OPERATIONS_MODEL")), **kwargs)
+                                model=self.route_for(agent_model(profile, "LAB_OPERATIONS_MODEL")),
+                                **kwargs)
 
         try:
             step, _ = self.bench.loop(ask, role, context, fmt=TOOL_FORMAT, emit=self.emit,

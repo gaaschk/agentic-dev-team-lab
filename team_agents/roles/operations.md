@@ -52,3 +52,7 @@ Actions:
 - "keep": only for a slow call that succeeded; change nothing.
 
 Return only the requested JSON. Put a one-sentence diagnosis in "reason".
+
+## Default For
+
+- operations

@@ -6,9 +6,9 @@ import re
 from . import ROLES_DIR
 
 CONFIG_DIR = ROLES_DIR.parent.parent / "config"
-# These names have typed handoffs rather than the general advisory report.
-WORKFLOW_ROLES = frozenset({"product_lead", "architect", "qa", "implementer", "reviewer", "project_manager", "operations"})
 CREW_PHASES = ("discovery", "assurance", "readiness")
+# Host-interpreted markers. Each one can only add a check to a run, never a permission.
+POLICIES = frozenset({"defensive_security_review"})
 ROLE_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
 SECTION = re.compile(r"(?m)^##[ \t]+([^\n]+)[ \t]*$")
 
@@ -21,13 +21,22 @@ class Profile:
     capabilities: tuple[str, ...]
     markdown: str
     crew_phase: str | None
+    key: str = ""
+    defaults: tuple[str, ...] = ()  # host jobs this agent fills when nobody else is chosen
+    policies: tuple[str, ...] = ()
 
     def instructions(self):
         return (
             "Role capabilities are responsibilities, not permissions. Follow the workflow's "
-            "input and output contract and do not claim actions you did not take.\n\n"
+            "input and output contract and do not claim actions you did not take. Where this "
+            "definition conflicts with the job contract, the contract wins.\n\n"
             + self.markdown
         )
+
+
+def _items(parts, name):
+    return tuple(line[2:].strip() for line in parts.get(name, "").splitlines()
+                 if line.startswith("- ") and line[2:].strip())
 
 
 def read_profile(path):
@@ -42,13 +51,15 @@ def read_profile(path):
         raise ValueError(f"Missing instructions in {path.name}.")
     sections = SECTION.split(body)
     parts = {name.strip().casefold(): value.strip() for name, value in zip(sections[1::2], sections[2::2])}
-    capabilities = tuple(line[2:].strip() for line in parts.get("capabilities", "").splitlines()
-                         if line.startswith("- ") and line[2:].strip())
     goal = parts.get("goal") or (body.split("\n\n", 1)[0] if not body.startswith("#") else role)
     phase = parts.get("crew phase")
     if phase is not None and phase not in CREW_PHASES:
         raise ValueError(f"Invalid Crew Phase in {path.name}.")
-    return Profile(role, goal, parts.get("persona", ""), capabilities, text, phase)
+    policies = _items(parts, "policy")
+    if set(policies) - POLICIES:
+        raise ValueError(f"Unknown Policy in {path.name}. Known: {', '.join(sorted(POLICIES))}.")
+    return Profile(role, goal, parts.get("persona", ""), _items(parts, "capabilities"), text, phase,
+                   path.stem, _items(parts, "default for"), policies)
 
 
 # Names the runner uses itself.
@@ -72,8 +83,20 @@ def load_profiles():
     return profiles
 
 
-def advisory_profiles():
-    return {key: profile for key, profile in load_profiles().items() if key not in WORKFLOW_ROLES}
+def default_agent(job, roster=None):
+    """The one agent whose Markdown lists this host job under ## Default For."""
+    roster = load_profiles() if roster is None else roster
+    holders = [key for key, profile in roster.items() if job in profile.defaults]
+    if len(holders) != 1:
+        raise ValueError(f"Exactly one agent definition must list '- {job}' under "
+                         f"## Default For; found {len(holders)}.")
+    return holders[0]
+
+
+def job_profile(job):
+    """The Markdown-configured default for a standalone or baseline run."""
+    roster = load_profiles()
+    return roster[default_agent(job, roster)]
 
 
 def instructions_for(key):

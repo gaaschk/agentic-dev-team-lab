@@ -2,9 +2,9 @@
 
 import json
 
-from . import ROLES_DIR
 from .agent_retry import RetryableAgentError
-from .model_config import resolve_model
+from .model_config import agent_model
+from .profiles import job_profile
 from .role_agents import Artifact, run
 
 FIELDS = ("name", "setup", "action", "expected")
@@ -63,14 +63,14 @@ def parse_plan(raw, count):
     return data
 
 
-def request_plan(plan, design, *, decide, failure=None, artifact_runner=run):
+def request_plan(plan, design, *, decide, failure=None, artifact_runner=run, profile=None):
     criteria = [
         {"criterion_id": number, "requirement": text}
         for number, text in enumerate(plan["acceptance_criteria"], start=1)
     ]
     if not criteria:
         raise SystemExit("QA needs at least one approved acceptance criterion. Nothing was executed.")
-    role = (ROLES_DIR / "qa.md").read_text(encoding="utf-8")
+    profile = profile or job_profile("qa_plan")
     artifacts = {
         "requirements": Artifact("Approved scope, numbered criteria, and public interface", {
             "in_scope": plan["in_scope"],
@@ -88,9 +88,9 @@ def request_plan(plan, design, *, decide, failure=None, artifact_runner=run):
     if failure is not None:
         task += " Prior failure: " + str(failure).split(" (request ID:", 1)[0]
     raw = artifact_runner(
-        role=role, stage="QA", task=task, artifacts=artifacts,
+        role=profile.instructions(), stage=profile.role, task=task, artifacts=artifacts,
         required={"requirements"}, output_format=QA_FORMAT,
-        model=resolve_model("LAB_QA_MODEL"), decide=decide,
+        model=agent_model(profile, "LAB_QA_MODEL"), decide=decide,
     )
     return parse_plan(raw, len(criteria))
 

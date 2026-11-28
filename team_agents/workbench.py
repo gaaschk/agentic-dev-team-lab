@@ -251,8 +251,10 @@ class Workbench:
 
 
 def agent_stages():
-    """Every profiled agent gets memory and tools; Operations manages its own."""
-    return {profile.role for key, profile in load_profiles().items() if key != "operations"}
+    """Every profiled agent gets memory and tools when it does a job. The
+    operations controller's own recovery calls bypass the Team wrapper, so
+    they never reach this check."""
+    return {profile.role for profile in load_profiles().values()}
 
 
 PREP_FORMAT = step_format("agent_step", {"notes": {"type": "string"}})

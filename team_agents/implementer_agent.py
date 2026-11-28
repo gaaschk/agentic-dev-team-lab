@@ -6,9 +6,9 @@ from pathlib import PurePosixPath
 
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 
-from . import ROLES_DIR
 from .agent_retry import RetryableAgentError
-from .model_config import resolve_model
+from .model_config import agent_model
+from .profiles import job_profile
 
 FILE_FORMAT = {
     "type": "json_schema",
@@ -73,8 +73,8 @@ def parse_files(raw):
     return data
 
 
-def implement(_failure, goal, plan, design, *reports, decide):
-    implementer = (ROLES_DIR / "implementer.md").read_text(encoding="utf-8")
+def implement(_failure, goal, plan, design, *reports, decide, profile=None):
+    profile = profile or job_profile("implement")
     implementation_request = json.dumps({
         "goal": goal,
         "approved_plan": plan,
@@ -83,11 +83,11 @@ def implement(_failure, goal, plan, design, *reports, decide):
         **({"specialist_advice": reports} if reports else {}),
     })
     raw = decide(
-        implementer,
+        profile.instructions(),
         "Propose file paths and file contents for the approved product below. "
         "Each path must be relative, inside the project, and contain no '..' segment.\n\n"
         + implementation_request,
         response_format=FILE_FORMAT,
-        model=resolve_model("LAB_IMPLEMENTER_MODEL"), stage="Implementer",
+        model=agent_model(profile, "LAB_IMPLEMENTER_MODEL"), stage=profile.role,
     )
     return parse_files(raw)

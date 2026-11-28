@@ -144,26 +144,40 @@ Every decision and its reason is logged with an `[operations]` prefix.
 
 ### The Project Manager builds the team
 
-In the web UI, each run starts with the Project Manager. It sees every
-specialist profile and proposes the ones the goal needs, each with a task. You
-approve that team (autonomous runs approve it automatically).
+In the web UI, each run starts with the Project Manager. It sees the whole
+roster and assigns an agent to each release job (`plan`, `design`, `qa_plan`,
+`implement`, `review`), plus any optional phase assignments the goal needs, each with a task.
+Before you approve that team (autonomous runs approve it automatically), its
+panel shows the exact run order, starting with the Project Manager step and the
+team approval you're being asked for. Each row says why it's there:
+bootstrapped controller, staff assignment, optional phase, approval gate, or
+policy check. Those same steps then run. The saved team-plan document keeps
+the Project Manager's plan as returned, without this order.
 
-- **Discovery** specialists run first; their reports reach the Product Lead
-  and the Architect.
-- **Assurance** specialists run after QA; their reports reach the Implementer.
-- **Readiness** specialists run after the Reviewer.
+- **Discovery** assignments run first; their reports reach the plan and design jobs.
+- **Assurance** assignments run after QA; their reports reach the implement job.
+- **Readiness** assignments run after review.
 
-The core release (Product Lead, Architect, QA, Implementer, Reviewer) and its
-approvals are the same in every run. Specialists advise: their reports don't
-change approved scope. The one exception that can block is the Chief Security
-Officer (`cso`): choosing it also adds a **Security Review** of the proposed
-code after the Reviewer, and `CHANGES_REQUIRED` there ends the run as failed. The command-line release
-(`plan_release.py`) runs the core team only.
+The jobs, their contracts, and their approvals are the same in every run;
+only who does them changes. Any roster agent can fill a job, including the
+Project Manager's own profile. Each agent holds one seat per run, and the agent
+that implements can't review. Phase assignments advise: their reports don't change
+approved scope. Selecting any agent whose Markdown has `## Policy` with
+`- defensive_security_review` (the Chief Security Officer does) adds a
+**Security Review** of the proposed code after the Reviewer. A selected marked
+agent that didn't implement runs it; if the only marked agent is the
+implementer, the independently assigned reviewer runs it instead, so no agent
+reviews its own code; any agent may still implement. `CHANGES_REQUIRED` in the
+Security Review ends the run as failed. Code is published only after every check passes. The
+command-line release (`plan_release.py`) runs each job's default agent.
 
 To add an agent, create a snake_case Markdown file in `team_agents/roles/`
 with a heading and instructions; nothing needs registering. `## Goal` is what
 the Project Manager reads, and `## Crew Phase` (`discovery`, `assurance`, or
-`readiness`) limits where it can be placed. To run one on its own:
+`readiness`) limits where it can be placed in an optional phase. `## Default For`
+lists the jobs it does when nobody else is chosen; each job, plus the
+`team_plan` and `operations` controllers, needs exactly one default. To run one
+on its own:
 
 ```bash
 .venv/bin/python -m team_agents --list
@@ -175,8 +189,8 @@ the Project Manager reads, and `## Crew Phase` (`discovery`, `assurance`, or
 
 ### Every agent's workspace and memory
 
-In the web UI, every agent (the core team, the Project Manager, each chosen
-specialist, and Operations) has its own persistent workspace under `.agents/`
+In the web UI, every agent (each job's agent, the Project Manager, each
+phase assignment, and Operations) has its own persistent workspace under `.agents/`
 (git-ignored; `LAB_AGENTS_HOME` to move it), for example
 `.agents/architect/`. Inside it, the agent can list, read, and write files,
 and it keeps its own memory of what it tried and what worked. It decides the
@@ -188,7 +202,7 @@ format and structure itself. The shared code is `team_agents/workbench.py` and
   per run, not again on a retry. With the shell off, an agent with nothing in
   either workspace skips this step.
 - **Once proposed code exists**, each agent that answers after it (Reviewer,
-  security review, readiness specialists) must run at least one command on a
+  security review, readiness assignments) must run at least one command on a
   copy of it before answering, when the shell is on. The real output goes into
   its task. An agent that advised earlier prepares again.
 - **When the run ends** (finished or stopped), each agent that ran is shown
@@ -260,9 +274,10 @@ Set `DEFAULT_MODEL` to choose the route for every role, for example:
 DEFAULT_MODEL=smart-auto python3 -B plan_release.py "Build a local notes CLI."
 ```
 
-A role-specific setting wins: `LAB_PRODUCT_MODEL`, `LAB_ARCHITECT_MODEL`,
-`LAB_QA_MODEL`, `LAB_IMPLEMENTER_MODEL`, or `LAB_REVIEW_MODEL`. If neither setting
-is set, the role uses `smart-auto`. Empty values count as unset. This also
+An agent's own setting wins (`LAB_<AGENT_ID>_MODEL`, for example
+`LAB_CSO_MODEL`), then the job's: `LAB_PRODUCT_MODEL`, `LAB_ARCHITECT_MODEL`,
+`LAB_QA_MODEL`, `LAB_IMPLEMENTER_MODEL`, or `LAB_REVIEW_MODEL`. If none is
+set, the role uses `smart-auto`. Empty values count as unset. This also
 applies to the standalone reading-list Implementer and Reviewer exercises.
 
 The original scripted loan exercise is archived separately at

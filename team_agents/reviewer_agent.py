@@ -2,9 +2,9 @@
 
 import json
 
-from . import ROLES_DIR
 from .agent_retry import RetryableAgentError
-from .model_config import resolve_model
+from .model_config import agent_model, resolve_model
+from .profiles import job_profile
 from .role_agents import Artifact, run
 
 
@@ -38,12 +38,13 @@ def review_artifacts(plan, design, proposal):
     }
 
 
-def reviewed_preview(reviewer, plan, design, proposal):
-    role = (ROLES_DIR / "reviewer.md").read_text(encoding="utf-8")
-    return parse_review(reviewer(role, plan, design, proposal))
+def reviewed_preview(reviewer, plan, design, proposal, *, profile=None):
+    profile = profile or job_profile("review")
+    return parse_review(reviewer(profile.instructions(), plan, design, proposal, stage=profile.role,
+                                 model=agent_model(profile, "LAB_REVIEW_MODEL")))
 
 
-def ask_reviewer(role, plan, design, proposal, *, decide):
+def ask_reviewer(role, plan, design, proposal, *, decide, stage="Reviewer", model=None):
     payload = {
         "approved_plan": plan,
         "approved_design": design,
@@ -57,18 +58,19 @@ def ask_reviewer(role, plan, design, proposal, *, decide):
     )
     return decide(
         role, task, response_format=REVIEW_FORMAT,
-        model=resolve_model("LAB_REVIEW_MODEL"), stage="Reviewer",
+        model=model or resolve_model("LAB_REVIEW_MODEL"), stage=stage,
     )
 
 
-def ask_agent_reviewer(role, plan, design, proposal, *, decide, artifact_runner=run):
+def ask_agent_reviewer(role, plan, design, proposal, *, decide, artifact_runner=run,
+                       stage="Reviewer", model=None):
     return artifact_runner(
-        role=role, stage="Reviewer",
+        role=role, stage=stage,
         task="Review the exact proposal against the approved plan and design. "
              "Report only blocking defects, with code evidence and consequence.",
         artifacts=review_artifacts(plan, design, proposal),
         required={"criteria", "candidate"}, output_format=REVIEW_FORMAT,
-        model=resolve_model("LAB_REVIEW_MODEL"), decide=decide,
+        model=model or resolve_model("LAB_REVIEW_MODEL"), decide=decide,
     )
 
 

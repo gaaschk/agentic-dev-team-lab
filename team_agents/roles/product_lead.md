@@ -38,3 +38,7 @@ Return one JSON object with exactly these fields:
 - `open_questions`: list of strings
 
 Return JSON only, with no Markdown fences.
+
+## Default For
+
+- plan

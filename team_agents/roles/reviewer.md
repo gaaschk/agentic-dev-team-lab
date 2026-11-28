@@ -32,3 +32,7 @@ commands you ran yourself on an unmodified copy is evidence.
 Return PASS with no blockers if the candidate meets the approved requirements.
 Otherwise return CHANGES_REQUIRED with the blocking evidence. Follow the
 requested output format.
+
+## Default For
+
+- review

@@ -17,6 +17,17 @@ def _import_webapp():
     return webapp
 
 
+def delivery_nodes(coder="Implementer", reviewer="Reviewer", security=None):
+    """What the writer keys on: each step's job and kind, not its display name."""
+    from workflows.runner import Step
+    nodes = [Step(coder, (), "proposal", None, job="implement"),
+             Step(reviewer, ("proposal",), "review", None, job="review", kind="check")]
+    if security:
+        nodes.append(Step("Security Review", ("proposal",), "security_review", None,
+                          job="security_review", kind="check"))
+    return nodes
+
+
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
 class OperationsPreflightTests(TestCase):
     @classmethod
@@ -74,32 +85,60 @@ class StageDocumentWritingTests(TestCase):
         proposal = {"files": [{"path": "app.py", "content": "print(1)"}]}
         passed = {"verdict": "PASS", "blockers": []}
         changes = {"verdict": "CHANGES_REQUIRED", "blockers": []}
-        for review, security, published in (
-                (passed, None, True), (changes, None, False),
-                (passed, "pass", True), (passed, "block", False), (changes, "pass", False)):
-            with TemporaryDirectory() as tmp:
-                run_dir = Path(tmp)
-                io = webapp.WebIO()
-                io.seed_stages(["Implementer", "Reviewer"]
-                               + (["Security Review"] if security else []))
-                write = webapp.make_output_writer(run_dir, io)
-                write("Implementer", proposal, "", True)
-                self.assertTrue((run_dir / "draft" / "app.py").exists())
-                self.assertFalse((run_dir / "implementation").exists())
-                write("Reviewer", review, "", True)
-                if security == "pass":
+        for coder, reviewer in (("Implementer", "Reviewer"), ("Staff Engineer", "Independent Auditor")):
+            for review, security, published in (
+                    (passed, None, True), (changes, None, False),
+                    (passed, "pass", True), (passed, "block", False), (changes, "pass", False)):
+                with TemporaryDirectory() as tmp:
+                    run_dir = Path(tmp)
+                    io = webapp.WebIO()
+                    nodes = delivery_nodes(coder, reviewer, security)
+                    io.seed_stages([node.name for node in nodes])
+                    write = webapp.make_output_writer(run_dir, io, None, nodes)
+                    write(coder, proposal, "", True)
+                    self.assertTrue((run_dir / "draft" / "app.py").exists())
                     self.assertFalse((run_dir / "implementation").exists())
-                    write("Security Review", passed, "", True)
-                elif security == "block":
-                    write("Security Review", None, "Blocked.", False)
-                self.assertEqual((run_dir / "implementation" / "app.py").exists(), published,
-                                 (review["verdict"], security))
+                    write(reviewer, review, "", True)
+                    if security == "pass":
+                        self.assertFalse((run_dir / "implementation").exists())
+                        write("Security Review", passed, "", True)
+                    elif security == "block":
+                        write("Security Review", None, "Blocked.", False)
+                    self.assertEqual((run_dir / "implementation" / "app.py").exists(), published,
+                                     (coder, review["verdict"], security))
+
+    def test_team_plan_panel_shows_the_order_but_the_document_keeps_the_raw_plan(self):
+        from workflows.runner import Step
+        webapp = _import_webapp()
+        plan = {"sdlc": "lean", "rationale": "Small."}
+        nodes = [Step("Project Manager — team plan", ("goal",), "team_plan", None, job="team_plan")]
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            io = webapp.WebIO()
+            io.seed_stages([nodes[0].name])
+            io.start_stage(nodes[0].name)
+            write = webapp.make_output_writer(run_dir, io, None, nodes,
+                                              preview=lambda p: {"execution_order": ["row"], **p})
+            write(nodes[0].name, plan, "rendered", True)
+            self.assertIn("Execution Order", io.stages[0]["html"])
+            saved = json.loads((run_dir / "project-manager-team-plan.json").read_text())
+            self.assertEqual(saved, plan)
+
+    def test_a_display_name_alone_never_publishes(self):
+        webapp = _import_webapp()
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            write = webapp.make_output_writer(run_dir, webapp.WebIO())  # no job-keyed nodes
+            write("Implementer", {"files": [{"path": "app.py", "content": "x"}]}, "", True)
+            write("Reviewer", {"verdict": "PASS", "blockers": []}, "", True)
+            self.assertFalse((run_dir / "draft").exists())
+            self.assertFalse((run_dir / "implementation").exists())
 
     def test_the_team_gets_the_proposal_even_when_nothing_is_kept(self):
         webapp = _import_webapp()
         with TemporaryDirectory() as tmp:
             shared = Path(tmp).resolve()
-            write = webapp.make_output_writer(None, webapp.WebIO(), shared)
+            write = webapp.make_output_writer(None, webapp.WebIO(), shared, delivery_nodes())
             write("Implementer", {"files": [{"path": "app.py", "content": "x"}]}, "", True)
             self.assertEqual((shared / "proposal" / "app.py").read_text(), "x")
 
@@ -110,7 +149,7 @@ class StageDocumentWritingTests(TestCase):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             io = webapp.WebIO()
-            write = webapp.make_output_writer(run_dir, io)
+            write = webapp.make_output_writer(run_dir, io, None, delivery_nodes())
             with patch.object(webapp, "write_stage_document", side_effect=OSError("disk full")):
                 write("Implementer", proposal, "", True)
             write("Reviewer", {"verdict": "PASS", "blockers": []}, "", True)
