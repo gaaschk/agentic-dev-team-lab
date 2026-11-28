@@ -35,7 +35,15 @@ def pretty(data):
 
 def default_team(roster=None):
     roster = load_profiles() if roster is None else roster
-    return {job: roster[default_agent(job, roster)] for job in JOBS}
+    team, seats = {}, {}
+    for job in JOBS:
+        key = default_agent(job, roster)
+        # Each step is named for its agent, so one agent may hold only one delivery seat.
+        if key in seats:
+            raise ValueError(f"{key}.md lists both '- {seats[key]}' and '- {job}' under ## Default For; "
+                             "each release job needs a different default agent.")
+        seats[key], team[job] = job, roster[key]
+    return team
 
 
 def release_workflow(*, decide, review, artifact_runner=run_agent, team=None):
