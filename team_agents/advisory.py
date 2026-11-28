@@ -1,4 +1,4 @@
-"""Run a configured specialist on an explicitly provided task and evidence."""
+"""Run a configured agent on an explicitly provided task and evidence."""
 
 import argparse
 import json
@@ -7,8 +7,8 @@ from pathlib import Path
 import stat
 
 from .agent_retry import AgentRetry, RetryableAgentError
-from .model_config import resolve_model
-from .profiles import advisory_profiles, load_profiles, WORKFLOW_ROLES
+from .model_config import agent_model
+from .profiles import load_profiles
 
 FIELDS = ("findings", "recommendations", "unknowns")
 FORMAT = {
@@ -42,8 +42,8 @@ def read_artifact(path):
     return {"name": path.name, "contents": content.decode("utf-8")}
 
 
-def request_report(key, prompt, artifacts, *, decide):
-    profile = advisory_profiles()[key]
+def request_report(key, prompt, artifacts, *, decide, profile=None):
+    profile = profile or load_profiles()[key]
     role = profile.instructions()
     stage = profile.role
     task = (
@@ -55,17 +55,17 @@ def request_report(key, prompt, artifacts, *, decide):
     )
 
     raw = decide(role, task, response_format=FORMAT,
-                 model=resolve_model(f"LAB_{key.upper()}_MODEL"), stage=stage)
+                 model=agent_model(profile), stage=stage)
     try:
         report = json.loads(raw)
     except (TypeError, ValueError):
-        raise RetryableAgentError("Specialist did not return clean report JSON.") from None
+        raise RetryableAgentError("Agent did not return clean report JSON.") from None
     if (not isinstance(report, dict) or set(report) != {"summary", *FIELDS}
             or not isinstance(report["summary"], str) or not report["summary"].strip()
             or any(not isinstance(report[field], list)
                    or not all(isinstance(item, str) and item.strip() for item in report[field])
                    for field in FIELDS)):
-        raise RetryableAgentError("Specialist response does not match the report format.")
+        raise RetryableAgentError("Agent response does not match the report format.")
     return report
 
 
@@ -77,9 +77,9 @@ def main():
     from plan_release import ask_role
     from runtimes.workflow import WORKFLOW_RUNTIMES
 
-    profiles = advisory_profiles()
+    profiles = load_profiles()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true", help="list specialist IDs and job titles")
+    parser.add_argument("--list", action="store_true", help="list agent IDs and job titles")
     parser.add_argument("--workflow-runtime", choices=WORKFLOW_RUNTIMES, default="native")
     parser.add_argument("--artifact", action="append", type=Path, default=[],
                         help="optional local UTF-8 file to include in the model request (up to three)")
@@ -89,12 +89,12 @@ def main():
     if args.list:
         if args.agent or args.prompt or args.artifact:
             parser.error("--list cannot be combined with an agent, prompt, or artifact")
-        for key, profile in load_profiles().items():
-            kind = " (workflow contract)" if key in WORKFLOW_ROLES else ""
+        for key, profile in profiles.items():
+            kind = f" (default for {', '.join(profile.defaults)})" if profile.defaults else ""
             print(f"{key}: {profile.role}{kind}")
         return
     if not args.agent or not args.prompt or not args.prompt.strip():
-        parser.error("specify a specialist and a nonblank prompt, or use --list")
+        parser.error("specify an agent and a nonblank prompt, or use --list")
     if len(args.artifact) > MAX_ARTIFACTS:
         parser.error("specify no more than three artifacts")
     try:

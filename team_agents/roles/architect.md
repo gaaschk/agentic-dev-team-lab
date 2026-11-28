@@ -33,3 +33,7 @@ that meet the plan. Do not simply summarize the plan or list storage options.
 - `blockers`: decisions only a human can make, such as changing approved scope or choosing between conflicting requirements. Use `[]` if none. Never list ordinary design choices or implementation tasks as blockers. Choose the simplest reasonable default for reversible decisions and record any tradeoff in `risks`.
 
 Return a design only. Do not write code, modify files, approve changes, or implement.
+
+## Default For
+
+- design

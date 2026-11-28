@@ -15,6 +15,9 @@ class Step:
     render: Callable = str
     retry_stop: str | None = None
     auto_retryable: bool = False
+    job: str | None = None  # the host contract this step fulfils; stable, unlike name
+    agent: str | None = None  # the roster ID doing it
+    kind: str = "agent"  # "check" for a blocking automated review
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,9 @@ class Approval:
 def prepare(workflow, initial):
     """Validate all handoffs first and isolate the initial artifacts."""
     workflow = tuple(workflow)
+    names = [node.name for node in workflow if isinstance(node, Step)]
+    if len(names) != len(set(names)):
+        raise ValueError("Workflow step names must be unique.")
     known = set(initial)
     for node in workflow:
         needed = node.inputs if isinstance(node, Step) else (node.artifact,)

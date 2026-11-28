@@ -9,30 +9,44 @@ from unittest.mock import Mock, patch
 
 import plan_release
 from team_agents.agent_retry import AgentRetry, RetryableAgentError
-from team_agents.profiles import WORKFLOW_ROLES, advisory_profiles, instructions_for, load_profiles
+from team_agents.profiles import default_agent, instructions_for, load_profiles
 from team_agents.project_manager_agent import available_slots
 from team_agents.advisory import MAX_ARTIFACT_BYTES, main, read_artifact, run_specialist
 
 
 class AgentProfilesTests(TestCase):
     def test_all_profiles_have_matching_role_instructions(self):
-        core = {name: profile for name, profile in load_profiles().items() if name in WORKFLOW_ROLES}
-        specialists = advisory_profiles()
-        self.assertEqual(set(core), {"product_lead", "architect", "qa", "implementer", "reviewer", "project_manager", "operations"})
-        self.assertEqual(set(specialists), set("""
+        profiles = load_profiles()
+        self.assertEqual(set(profiles), set("""
+            product_lead architect qa implementer reviewer project_manager operations
             ceo cso debugger deploy_engineer design_engineer design_explorer design_partner
             designer_who_codes devex_lead documentation_author dx_tester eng_manager office_hours
             performance_engineer qa_lead qa_reporter release_engineer retro_facilitator senior_designer
             spec_author sre staff_engineer support_agent technical_writer
         """.split()))
-        self.assertFalse(set(core) & set(specialists))
-        for profiles in (core, specialists):
-            for key, profile in profiles.items():
-                text = instructions_for(key)
-                self.assertIn(profile.persona, text)
-                self.assertIn("responsibilities, not permissions", text)
-                for capability in profile.capabilities:
-                    self.assertIn(capability, text)
+        for key, profile in profiles.items():
+            text = instructions_for(key)
+            self.assertIn(profile.persona, text)
+            self.assertIn("responsibilities, not permissions", text)
+            for capability in profile.capabilities:
+                self.assertIn(capability, text)
+
+    def test_defaults_and_policies_come_from_markdown(self):
+        profiles = load_profiles()
+        self.assertEqual({job: default_agent(job, profiles) for job in (
+            "plan", "design", "qa_plan", "implement", "review", "team_plan", "operations")}, {
+            "plan": "product_lead", "design": "architect", "qa_plan": "qa",
+            "implement": "implementer", "review": "reviewer", "team_plan": "project_manager",
+            "operations": "operations"})
+        self.assertEqual({key for key, p in profiles.items() if p.policies}, {"cso"})
+        with TemporaryDirectory() as root:
+            for name in ("one", "two"):
+                (Path(root) / f"{name}.md").write_text(
+                    f"# {name.title()}\n\nPlan.\n\n## Default For\n\n- plan\n", encoding="utf-8")
+            with patch("team_agents.profiles.ROLES_DIR", Path(root)):
+                for job in ("plan", "design"):
+                    with self.assertRaisesRegex(ValueError, f"'- {job}' under ## Default For"):
+                        default_agent(job)
 
     def test_new_agent_only_needs_one_markdown_file(self):
         report = {"summary": "One observation.", "findings": [], "recommendations": [], "unknowns": []}
@@ -42,7 +56,7 @@ class AgentProfilesTests(TestCase):
                 "# Release Notes\n\nDraft a concise changelog.\n", encoding="utf-8",
             )
             with patch("team_agents.profiles.ROLES_DIR", roles):
-                self.assertEqual(set(advisory_profiles()), {"release_notes"})
+                self.assertEqual(set(load_profiles()), {"release_notes"})
                 self.assertIn("release_notes", available_slots()["readiness"])
                 decide = Mock(return_value=json.dumps(report))
                 self.assertEqual(run_specialist("release_notes", "Draft notes", [],

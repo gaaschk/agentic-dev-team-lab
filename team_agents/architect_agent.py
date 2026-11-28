@@ -2,9 +2,9 @@
 
 import json
 
-from . import ROLES_DIR
 from .agent_retry import RetryableAgentError
-from .model_config import resolve_model
+from .model_config import agent_model
+from .profiles import job_profile
 from .role_agents import Artifact, run as run_agent
 
 
@@ -71,8 +71,8 @@ def parse_design(raw_design):
     return design
 
 
-def technical_design(failure, goal, plan, *reports, decide, artifact_runner=run_agent):
-    architect = (ROLES_DIR / "architect.md").read_text(encoding="utf-8")
+def technical_design(failure, goal, plan, *reports, decide, artifact_runner=run_agent, profile=None):
+    profile = profile or job_profile("design")
     task = (
         "Make concrete design choices for the approved product below. "
         "Do not restate the plan, leave core choices undecided, or write code. "
@@ -91,10 +91,10 @@ def technical_design(failure, goal, plan, *reports, decide, artifact_runner=run_
 
     def request_design(instructions):
         return artifact_runner(
-            role=architect, stage="Architect", task=instructions,
+            role=profile.instructions(), stage=profile.role, task=instructions,
             artifacts=artifacts,
             required=required, output_format=architect_format(),
-            model=resolve_model("LAB_ARCHITECT_MODEL"), decide=decide,
+            model=agent_model(profile, "LAB_ARCHITECT_MODEL"), decide=decide,
         )
 
     correction = f" Correct the prior validation failure: {failure}" if isinstance(failure, InvalidDesign) else ""
