@@ -1,11 +1,13 @@
 import json
 import os
+import subprocess
 import tempfile
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from team_agents.workbench import FRESH_COPY, Team, Workbench, used
+from team_agents import sandbox
+from team_agents.workbench import Team, record_test_run
 
 
 def step(tool, path="", content="", notes=""):
@@ -146,63 +148,47 @@ class TeamTests(TestCase):
                    ["tool"]["enum"] for c in decide.calls if c[0] == "QA memory"]
         self.assertEqual(offered, [True, False, False, True])  # preparation may decide at once
 
-    def test_an_agent_must_run_the_proposed_code_before_answering(self):
-        shared = Path(self.home) / "run"
-        shared.mkdir()
-        command = json.dumps({"tool": "run_command", "path": "", "content": "",
-                              "command": "echo under-test; exit 3", "notes": ""})
-        decide = FakeDecide([step("decide", notes="advice"),            # before any code
-                             step("decide"), command,                    # once code exists
-                             step("decide", notes="tests fail")])
-        team = Team(decide, emit=lambda t: None, shell="host", shared=shared)
-        team("role", "t", stage="QA Lead", model="m")
-        (shared / "proposal").mkdir()
-        team("role", "t", stage="QA Lead", model="m")
-        team("role", "t", stage="QA Lead", model="m")  # a retry reuses the check
-        offered = ["decide" in c[2]["response_format"]["json_schema"]["schema"]["properties"]
-                   ["tool"]["enum"] for c in decide.calls if c[0] == "QA Lead memory"]
-        self.assertEqual(offered, [True, False, False, True])
-        final = decide.calls[-1][1]
-        self.assertIn("tests fail", final)
-        self.assertIn("$ echo under-test; exit 3\nexit 3", final)
+    def test_the_test_record_always_reaches_later_agents(self):
+        """Even with memory off, an agent is told whether the code was tested."""
+        decide = FakeDecide([])
+        team = Team(decide, emit=lambda t: None, shell=False)
+        team.memory_down = True
+        team.record_proposal({"files": [{"path": "test_app.py", "content": ""}]})
+        team("role", "t", stage="Reviewer", model="m")
+        self.assertIn("exact proposed files: not run (it needs the sandboxed shell).",
+                      decide.calls[-1][1])
 
-    def test_nothing_has_to_be_run_with_the_shell_off(self):
+    def test_the_host_never_runs_proposed_code_outside_the_sandbox(self):
+        files = [{"path": "test_app.py", "content": ""}]
+        with patch("team_agents.sandbox.run") as run:
+            for shell in (False, "host"):
+                self.assertIn("not run", record_test_run(files, shell))
+            self.assertIn("no Python test files", record_test_run(
+                [{"path": "app.py", "content": ""}], "sandbox"))
+            self.assertIn("unsafe file path", record_test_run(
+                files + [{"path": "../x", "content": ""}], "sandbox"))
+            run.assert_not_called()
+
+    def test_launch_failures_and_timeouts_are_recorded_as_such(self):
+        files = [{"path": "test_app.py", "content": ""}]
+        for error, status in ((OSError("no sandbox"), "infrastructure failure"),
+                              (subprocess.TimeoutExpired("x", 60), "timed out")):
+            with patch("team_agents.sandbox.run", side_effect=error):
+                self.assertIn(status, record_test_run(files, "sandbox"))
+
+    @skipUnless(sandbox.available(), "needs the macOS sandbox")
+    def test_editing_the_shared_copy_cannot_change_what_was_tested(self):
+        """The verdict's evidence applies to the bytes that get published."""
         shared = Path(self.home) / "run"
         (shared / "proposal").mkdir(parents=True)
+        failing = ("import unittest\nclass T(unittest.TestCase):\n"
+                   "    def test_it(self):\n        self.fail('as proposed')\n")
+        proposal = {"files": [{"path": "test_app.py", "content": failing}]}
+        (shared / "proposal" / "test_app.py").write_text("# a teammate made it pass\n")
         decide = FakeDecide([step("decide")])
-        Team(decide, emit=lambda t: None, shell=False, shared=shared)(
-            "role", "t", stage="Reviewer", model="m")
-        self.assertEqual([c[0] for c in decide.calls], ["Reviewer memory", "Reviewer"])
-
-    def test_the_copy_under_test_is_fresh_even_in_a_used_workspace(self):
-        """Regression: copying over an earlier run's copy tested stale files."""
-        shared = Path(self.home) / "run"
-        (shared / "proposal").mkdir(parents=True)
-        (shared / "proposal" / "app.py").write_text("new")
-        stale = Path(self.home) / "qa" / "under-test"
-        stale.mkdir()
-        (stale / "old.py").write_text("old")
-        bench = Workbench(Path(self.home) / "qa", shell="host", shared=shared)
-        ok, result = bench.run_tool({"tool": "run_command", "command": FRESH_COPY})
-        self.assertEqual((ok, result), (True, "exit 0\n"))
-        self.assertEqual([p.name for p in stale.iterdir()], ["app.py"])
-
-    def test_only_a_command_that_exercises_the_copy_counts(self):
-        """Regression: in a live run a blank command and a missing `python`
-        both counted as having run the code."""
-        def seen(command, result="exit 0\n", ok=True):
-            return [{"tool": "run_command", "input": command, "ok": ok, "result": result}]
-
-        for command, result in (("", "exit 0\n"), ("ls", "exit 0\n"), (FRESH_COPY, "exit 0\n"),
-                                ("cd under-test && python -m unittest", "exit 127\nnot found")):
-            self.assertFalse(used(seen(command, result), "run_command"), command)
-        for command, result in (("cd under-test && python3 -m unittest", "exit 1\nFAILED"),
-                                (FRESH_COPY + " && cd under-test && python3 app.py", "exit 0\n")):
-            self.assertTrue(used(seen(command, result), "run_command"), command)
-        bench = Workbench(Path(self.home) / "qa", shell="host")
-        self.assertFalse(bench.run_tool({"tool": "run_command", "command": "  "})[0])
-        command = "cd under-test; sleep 5"
-        with patch("team_agents.workbench.COMMAND_TIMEOUT", 0.2):
-            ok, result = bench.run_tool({"tool": "run_command", "command": command})
-        self.assertFalse(ok)
-        self.assertTrue(used(seen(command, result, ok), "run_command"))
+        team = Team(decide, emit=lambda t: None, shell="sandbox", shared=shared)
+        team.record_proposal(proposal)
+        team("role", "t", stage="Reviewer", model="m")
+        final = decide.calls[-1][1]
+        self.assertIn("completed with exit status 1", final)
+        self.assertIn("as proposed", final)

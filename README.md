@@ -275,10 +275,13 @@ format and structure itself. The shared code is `team_agents/workbench.py` and
   up to 8 steps. Its notes are added to its task. This happens once per stage
   per run, not again on a retry. With the shell off, an agent with nothing in
   either workspace skips this step.
-- **Once proposed code exists**, each agent that answers after it (Reviewer,
-  security review, readiness assignments) must run at least one command on a
-  copy of it before answering, when the shell is on. The real output goes into
-  its task. An agent that advised earlier prepares again.
+- **Once code is proposed**, the host itself tests those exact files with
+  `python3 -B -m unittest discover -v`, in a fresh sandbox folder no agent can
+  write to. Every agent that answers afterwards is given the record: not run
+  (shell not sandboxed, or no Python test files), infrastructure failure, timed
+  out, or the exit status with output. It's given even if memory is off.
+  Agents' own commands aren't test evidence. The record doesn't change
+  publishing, which still depends on the review verdicts.
 - **When the run ends** (finished or stopped), each agent that ran is shown
   how the run went: each stage's status and output, approvals, the Reviewer's
   verdict, and recent log. It must save lessons to its memory before it can
@@ -295,7 +298,8 @@ format and structure itself. The shared code is `team_agents/workbench.py` and
 whole team can list, search, read, and write: `<run>/workspace/` when you set an
 output folder, otherwise a temporary folder removed after the run. The
 Implementer's proposed files are copied to `run/proposal/` so others can read
-and run them. Publishing never reads from this folder.
+and run them. Neither testing nor publishing reads from this folder: both use
+the files as proposed.
 
 **Shell commands run in the macOS sandbox** (60s limit each, every command and
 its output logged). A command can:

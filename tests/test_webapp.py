@@ -142,6 +142,20 @@ class StageDocumentWritingTests(TestCase):
             write("Implementer", {"files": [{"path": "app.py", "content": "x"}]}, "", True)
             self.assertEqual((shared / "proposal" / "app.py").read_text(), "x")
 
+    def test_the_proposal_is_tested_as_proposed_and_published_unchanged(self):
+        webapp = _import_webapp()
+        proposal = {"files": [{"path": "app.py", "content": "print(1)"}]}
+        tested = []
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp).resolve()
+            write = webapp.make_output_writer(run_dir, webapp.WebIO(), run_dir / "workspace",
+                                              delivery_nodes(), on_proposal=tested.append)
+            write("Implementer", proposal, "", True)
+            (run_dir / "workspace" / "proposal" / "app.py").write_text("edited by a teammate")
+            write("Reviewer", {"verdict": "PASS", "blockers": []}, "", True)
+            self.assertEqual(tested, [proposal])
+            self.assertEqual((run_dir / "implementation" / "app.py").read_text(), "print(1)")
+
     def test_a_failed_document_write_does_not_lose_the_proposal(self):
         """Regression: publishing then crashed the run on a missing proposal."""
         webapp = _import_webapp()

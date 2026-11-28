@@ -236,7 +236,7 @@ def write_implementation_files(run_dir, result, emit, folder="implementation"):
         emit(f"[operations] Wrote {target.relative_to(run_dir)}")
 
 
-def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
+def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None, on_proposal=None):
     """The runner's on_output for one workflow's nodes. Proposed code goes to
     draft/, and reaches implementation/ only after every check node in the run
     passes. Keyed by each node's job, never by its display name. preview(result)
@@ -250,6 +250,8 @@ def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
         job = jobs.get(name)
         shown = preview(result) if preview and ok and result is not None and job == "team_plan" else result
         io.finish_stage(name, rendered, ok, shown)
+        if on_proposal and ok and result is not None and job == "implement":
+            on_proposal(result)
         if shared and ok and result is not None and job == "implement":
             # A copy the rest of the team can read and run, whether or not
             # outputs are kept. Never published from.
@@ -341,7 +343,8 @@ def start_run(goal, *, autonomous=False, output_dir=None):
             state = run_workflow(planning, {"goal": goal}, **controls)
             nodes = managed.approved_nodes(state["approved_team"])
             io.add_stages([node.name for node in nodes if isinstance(node, Step)])
-            controls["on_output"] = make_output_writer(run_dir, io, shared, nodes)
+            controls["on_output"] = make_output_writer(run_dir, io, shared, nodes,
+                                                       on_proposal=team.record_proposal)
             run_workflow(nodes, state, **controls)
         except SystemExit as exc:
             io.emit(str(exc))
