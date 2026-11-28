@@ -18,6 +18,7 @@ class Step:
     job: str | None = None  # the host contract this step fulfils; stable, unlike name
     agent: str | None = None  # the roster ID doing it
     kind: str = "agent"  # "check" for a blocking automated review
+    note: str = ""  # why a composed step is here, shown before approval
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class Approval:
     output: str
     prompt: str
     stopped: str
+    note: str = ""
 
 
 def prepare(workflow, initial):

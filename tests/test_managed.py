@@ -16,6 +16,7 @@ from team_agents.profiles import load_profiles, read_profile
 from team_agents.project_manager_agent import available_slots, response_format, validate
 from team_agents.product_lead_agent import product_plan
 from team_agents.reviewer_agent import ask_agent_reviewer
+from team_agents.sdlc_catalog import VERSION
 from team_agents.workbench import agent_stages
 from tests.test_plan_release import DESIGN, PLAN, PROPOSAL
 from tests.test_qa_agent import QA_PLAN
@@ -30,13 +31,25 @@ REPORT = {"summary": "Advice.", "findings": [], "recommendations": [], "unknowns
 PASS = '{"verdict":"PASS","blockers":[]}'
 
 
-def team(assignments=None, **crews):
-    return {"sdlc": "lean", "rationale": "Needed.", "assignments": {**DEFAULTS, **(assignments or {})},
-            "crews": {"discovery": [], "assurance": [], "readiness": [], **crews}}
+COMPARE = [{"pattern": "direct_delivery", "decision": "use", "reason": "The brief is small and clear."},
+           {"pattern": "canary_rollout", "decision": "reject", "reason": "Nothing here is deployed."}]
+# What each PR #13 phase read and fed, as composed advise steps.
+PHASES = {"discovery": (["goal"], ["plan", "design"]),
+          "assurance": (["approved_plan", "approved_design", "qa_plan"], ["implement"]),
+          "readiness": (["approved_plan", "qa_plan", "proposal", "review"], [])}
 
 
-def members(*keys):
-    return [{"agent": key, "task": f"Advise as {key}."} for key in keys]
+def team(assignments=None, steps=()):
+    return {"catalog_version": VERSION, "comparison": COMPARE, "rationale": "Needed.",
+            "tradeoffs": "Few handoffs; problems surface only at review.",
+            "assignments": {**DEFAULTS, **(assignments or {})}, "steps": list(steps)}
+
+
+def members(phase, *keys):
+    inputs, feeds = PHASES[phase]
+    return [{"id": f"{phase}_{i}", "type": "advise", "pattern": "direct_delivery", "agent": key,
+             "task": f"Advise as {key}.", "inputs": inputs, "feeds": feeds, "budget": 0}
+            for i, key in enumerate(keys, start=1)]
 
 
 def checked(plan, roster=None):
@@ -116,10 +129,13 @@ class ManagedTeamTests(TestCase):
         roster = load_profiles()
         slots = available_slots(roster)
         self.assertEqual({key for phase in slots.values() for key in phase}, set(roster))
-        plan = team(assurance=members(*CHOSEN))
+        plan = team(steps=members("assurance", *CHOSEN))
         self.assertEqual(checked(plan), plan)
         schema = response_format(slots, JOBS, roster)["json_schema"]["schema"]["properties"]
-        self.assertNotIn("maxItems", schema["crews"]["properties"]["assurance"])
+        step = schema["steps"]["items"]["properties"]
+        self.assertEqual(step["agent"]["enum"], ["", *sorted(roster)])
+        self.assertNotIn("check", step["type"]["enum"])  # no checker in this run
+        self.assertNotIn("canary_rollout", step["pattern"]["enum"])  # knowledge only
         self.assertEqual(schema["assignments"]["required"], list(JOBS))
         self.assertEqual(schema["assignments"]["properties"]["review"]["enum"], sorted(roster))
 
@@ -129,8 +145,8 @@ class ManagedTeamTests(TestCase):
         self.assertEqual({p.role for p in load_profiles().values()}, stages)
 
     def test_specialists_sit_around_the_jobs(self):
-        plan = team(discovery=members("ceo"), assurance=members("cso", "debugger"),
-                    readiness=members("sre"))
+        plan = team(steps=[*members("discovery", "ceo"), *members("assurance", "cso", "debugger"),
+                           *members("readiness", "sre")])
         nodes = assemble(plan, decide=None, review=None)
         profiles = load_profiles()
         names = [node.name for node in nodes if isinstance(node, Step)]
@@ -141,7 +157,7 @@ class ManagedTeamTests(TestCase):
         self.assertIn("discovery_1", architect.inputs)
 
     def test_chosen_team_runs_and_advice_reaches_the_jobs(self):
-        fake = FakeTeam(team(discovery=members("ceo")))
+        fake = FakeTeam(team(steps=members("discovery", "ceo")))
         managed = ManagedRelease(decide=fake.decide, review=None)
         state = quiet_run(managed.planning(), {"goal": "g"})
         self.assertEqual(fake.calls[0][0], "Project Manager")
@@ -183,7 +199,7 @@ class ManagedTeamTests(TestCase):
         self.assertEqual(calls, ["Chief Security Officer"])
 
     def test_no_security_review_unless_a_policy_agent_is_chosen(self):
-        nodes = assemble(team(assurance=members("debugger")), decide=None, review=None)
+        nodes = assemble(team(steps=members("assurance", "debugger")), decide=None, review=None)
         self.assertNotIn("security_review", [getattr(node, "job", None) for node in nodes])
 
 
@@ -191,7 +207,7 @@ class DynamicIdentityTests(TestCase):
     def test_a_new_markdown_profile_does_a_required_job_with_its_own_persona(self):
         with TemporaryDirectory() as root:
             roster = roster_with(root, "auditor", AUDITOR)
-        fake = FakeTeam(team({"review": "auditor"}, assurance=members("cso")))
+        fake = FakeTeam(team({"review": "auditor"}, members("assurance", "cso")))
         managed = ManagedRelease(decide=fake.decide, review=fake.review(),
                                  artifact_runner=fake.artifacts, roster=roster)
         shown = []
@@ -214,8 +230,8 @@ class DynamicIdentityTests(TestCase):
             {"step": 6, "kind": "gate", "reason": "approval gate", "name": "Human approval of the design"},
             {"step": 7, "kind": "agent", "reason": "staff assignment", "name": "QA",
              "job": "qa_plan", "agent": "qa"},
-            {"step": 8, "kind": "agent", "reason": "optional phase", "name": "Chief Security Officer",
-             "job": "assurance_1", "agent": "cso"},
+            {"step": 8, "kind": "agent", "reason": "composed step", "name": "Chief Security Officer",
+             "job": "assurance_1", "agent": "cso", "note": "direct_delivery: Advise as cso."},
             {"step": 9, "kind": "agent", "reason": "staff assignment", "name": "Implementer",
              "job": "implement", "agent": "implementer"},
             {"step": 10, "kind": "check", "reason": "staff assignment", "name": "Independent Auditor",
@@ -226,7 +242,7 @@ class DynamicIdentityTests(TestCase):
         self.assertEqual(shown, [expected])  # shown at the team approval, before any delivery
         self.assertNotIn("execution_order", state["team_plan"])  # the raw PM plan is what's kept
         self.assertEqual(state["approved_team"]["assignments"]["review"], "auditor")
-        self.assertEqual(state["approved_team"]["crews"]["assurance"], members("cso"))
+        self.assertEqual(state["approved_team"]["steps"], members("assurance", "cso"))
         nodes = managed.approved_nodes(state["approved_team"])
         self.assertIs(nodes, managed.proposed[1])
         self.assertEqual(describe((*managed.planning(), *nodes)), expected)
@@ -262,7 +278,7 @@ class DynamicIdentityTests(TestCase):
                 (missing, "exactly these jobs"),
                 ({**team(), "assignments": {**DEFAULTS, "team_plan": "ceo"}}, "exactly these jobs"),
                 (team({"design": "product_lead"}), "repeats an agent"),
-                (team(discovery=members("architect")), "repeats an agent"),
+                (team(steps=members("discovery", "architect")), "repeats an agent"),
                 ({**team(), "security_review": False}, "expected exactly"),
         ):
             with self.assertRaisesRegex(RetryableAgentError, reason):
@@ -292,11 +308,11 @@ class DynamicIdentityTests(TestCase):
             (Path(root) / "bad.md").write_text("# Bad\n\n## Policy\n\n- skip_reviews\n\nX\n")
             with self.assertRaisesRegex(ValueError, "Unknown Policy"):
                 read_profile(Path(root) / "bad.md")
-        for plan in (team(readiness=members("security_lead")), team({"design": "security_lead"})):
+        for plan in (team(steps=members("readiness", "security_lead")), team({"design": "security_lead"})):
             nodes = assemble(checked(plan, roster), decide=None, review=None, roster=roster)
             security = [node for node in nodes if getattr(node, "job", None) == "security_review"]
             self.assertEqual([(node.agent, node.kind) for node in security], [("security_lead", "check")])
-            self.assertEqual(nodes[-1 if not plan["crews"]["readiness"] else -2], security[0])
+            self.assertEqual(nodes[-1 if not plan["steps"] else -2], security[0])
 
     def test_a_policy_agent_may_implement_and_the_reviewer_checks_it(self):
         plan = checked(team({"implement": "cso"}))
@@ -310,7 +326,7 @@ class DynamicIdentityTests(TestCase):
     def test_a_marked_non_author_is_still_preferred(self):
         with TemporaryDirectory() as root:
             roster = roster_with(root, "security_lead", SECURITY_LEAD)
-        plan = checked(team({"implement": "cso"}, readiness=members("security_lead")), roster)
+        plan = checked(team({"implement": "cso"}, members("readiness", "security_lead")), roster)
         nodes = assemble(plan, decide=None, review=None, roster=roster)
         self.assertEqual([n.agent for n in nodes if getattr(n, "job", None) == "security_review"],
                          ["security_lead"])
@@ -335,8 +351,8 @@ class RuntimeParityTests(TestCase):
         with TemporaryDirectory() as root:
             roster = roster_with(root, "auditor", AUDITOR)
         fake = FakeTeam()
-        plan = checked(team({"review": "auditor"}, assurance=members("cso"),
-                            readiness=members("sre")), roster)
+        plan = checked(team({"review": "auditor"},
+                            [*members("assurance", "cso"), *members("readiness", "sre")]), roster)
         nodes = assemble(plan, decide=fake.decide, review=fake.review(),
                          artifact_runner=fake.artifacts, roster=roster)
         return fake, nodes
