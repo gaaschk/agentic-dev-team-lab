@@ -8,6 +8,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import sys
 import shutil
 import subprocess
@@ -22,16 +23,18 @@ from urllib.parse import urlparse
 from flask import Flask, jsonify, render_template_string, request
 
 from plan_release import ask_role
-from team_agents.agent_retry import AgentRetry
+from team_agents.agent_retry import AgentRetry, RunStopped
 from team_agents.implementer_agent import is_safe_relative_path
 from team_agents.markdown import render_document, to_html
 from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
+from team_agents.project_history import ProjectHistory
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
 from workflows.managed import ManagedRelease
 from workflows.release import default_team
+from workflows.revisions import run_delivery
 from workflows.runner import Step, run as run_workflow
 
 app = Flask(__name__)
@@ -99,6 +102,39 @@ class WebIO:
         self.answer_event = threading.Event()
         self.answer = ""
         self.done = False
+        self.outcome = "running"
+        self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
+        self.stop_event = threading.Event()
+
+    def request_stop(self, run_id):
+        with self.lock:
+            if run_id != self.run_id or self.done or self.stop_event.is_set():
+                return False
+            self.log.append("[operations] Stopping… whatever is already running (a model call "
+                            "or command) may finish; nothing after it starts. Nothing is rolled back.")
+            self.stop_event.set()
+            self.answer_event.set()  # wake an open gate; under the lock so prompt() can't miss it
+        return True
+
+    def check_stop(self):
+        if self.stop_event.is_set():
+            raise RunStopped("Stopped by request. Completed outputs were kept; nothing was rolled back.")
+
+    def pause(self, seconds):
+        """A retry wait that Stop cuts short."""
+        self.stop_event.wait(seconds)
+        self.check_stop()
+
+    def guard(self, ask):
+        """No model call starts after Stop, and none's answer is used: so no
+        tool step or output follows it either."""
+        def call(*args, **kwargs):
+            self.check_stop()
+            try:
+                return ask(*args, **kwargs)
+            finally:
+                self.check_stop()
+        return call
 
     def emit(self, text):
         with self.lock:
@@ -111,6 +147,12 @@ class WebIO:
     def add_stages(self, names):
         with self.lock:
             self.stages += [{"name": name, "status": "pending", "output": None} for name in names]
+
+    def reset_stages(self, names):
+        with self.lock:
+            for stage in self.stages:
+                if stage["name"] in names:
+                    stage.update(status="pending", output=None, html=None)
 
     def start_stage(self, name):
         with self.lock:
@@ -132,18 +174,20 @@ class WebIO:
 
     def prompt(self, text):
         with self.lock:
+            self.check_stop()
             self.pending_id += 1
             self.pending_prompt = text
             self.answer_event.clear()
         self.answer_event.wait()
         with self.lock:
             self.pending_prompt = None
+        self.check_stop()
         return self.answer
 
     def answer_prompt(self, prompt_id, value):
         """Ignore an answer that doesn't match the currently open gate (stale click or poll)."""
         with self.lock:
-            if self.pending_prompt is None or prompt_id != self.pending_id:
+            if self.stop_event.is_set() or self.pending_prompt is None or prompt_id != self.pending_id:
                 return False
             self.answer = value
         self.answer_event.set()
@@ -152,12 +196,14 @@ class WebIO:
 
 run_state = {"io": None}
 run_lock = threading.Lock()
+project_history = ProjectHistory()
 
 
 def make_approval_prompt(io, autonomous):
     """Auto-approve the plan/design gates when autonomous mode is on; retries still ask."""
 
     def prompt(text):
+        io.check_stop()
         if autonomous and text.startswith("Approve"):
             io.emit(f"[autonomous] {text.strip()} y")
             return "y"
@@ -180,16 +226,22 @@ def make_retry_prompt(io, autonomous, ops):
     return prompt
 
 
-def build_runtime(io, autonomous, *, ask, routes=(), sleep=time.sleep, shared=None):
+def build_runtime(io, autonomous, *, ask, routes=(), sleep=time.sleep, shared=None,
+                  keep_retrying=False):
     """Compose the retry layers for one run. Interactive: the PR #4 behavior
     (one scoped timeout retry, then the human decides), with no silent
     per-call retries. Autonomous: the operations agent is the only retry
-    decider, at both the call and the stage level, so budgets don't stack."""
-    ops = Operations(ask, emit=io.emit, routes=routes, sleep=sleep, autonomous=autonomous,
+    decider, at both the call and the stage level, so budgets don't stack.
+    keep_retrying: retries are decided as in an autonomous run (approval gates
+    are unaffected), and a failed stage is retried until the run-wide limit."""
+    ask = io.guard(ask)
+    recovers = autonomous or keep_retrying
+    ops = Operations(ask, emit=io.emit, routes=routes, sleep=sleep, autonomous=recovers,
+                     keep_retrying=keep_retrying,
                      advisor=lambda role, task, **kw: ask(role, task, timeout=30, **kw))
     team = Team(ops, emit=io.emit, shared=shared)
-    retry = AgentRetry(prompt=make_retry_prompt(io, autonomous, ops), emit=io.emit,
-                       auto_retries=0 if autonomous else 1, ask_again=autonomous)
+    retry = AgentRetry(prompt=make_retry_prompt(io, recovers, ops), emit=io.emit,
+                       auto_retries=0 if recovers else 1, ask_again=recovers)
     return ops, team, retry
 
 
@@ -244,26 +296,47 @@ def write_implementation_files(run_dir, result, emit, folder="implementation"):
     base = (run_dir / folder).resolve()
     if run_dir not in base.parents:  # a link planted where the folder should be
         emit(f"[operations] Skipped writing {folder}/: it leads outside the run directory.")
-        return
+        return False
     base.mkdir(parents=True, exist_ok=True)
+    complete = True
     for file in result.get("files", []):
         if not is_safe_relative_path(file["path"]):
             emit(f"[operations] Skipped unsafe file path: {file['path']!r}")
+            complete = False
             continue
         target = (base / file["path"]).resolve()
         if target != base and base not in target.parents:
             emit(f"[operations] Skipped file path escaping the output directory: {file['path']!r}")
+            complete = False
             continue
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(file["content"], encoding="utf-8")
         except OSError as exc:
             emit(f"[operations] Could not write {file['path']!r}: {exc}")
+            complete = False
             continue
         emit(f"[operations] Wrote {target.relative_to(run_dir)}")
+    return complete
 
 
-def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
+def publish_implementation(run_dir, proposal, io):
+    """Expose a complete reviewed proposal at once, or leave only the draft."""
+    io.check_stop()
+    with tempfile.TemporaryDirectory(prefix=".publish-", dir=run_dir) as tmp:
+        staging = Path(tmp)
+        if not write_implementation_files(staging, proposal, io.emit):
+            raise OSError("Could not publish all reviewed files; the draft was kept.")
+        with io.lock:
+            io.check_stop()
+            destination = run_dir / "implementation"
+            if destination.exists() or destination.is_symlink():
+                raise OSError("Implementation output already exists; it was left untouched.")
+            (staging / "implementation").rename(destination)
+            io.log.append("[operations] Published the reviewed implementation.")
+
+
+def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None, *, publish=True):
     """The runner's on_output for one workflow's nodes. Proposed code goes to
     draft/, and reaches implementation/ only after every check node in the run
     passes. Keyed by each node's job, never by its display name. preview(result)
@@ -271,16 +344,22 @@ def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
     steps = [node for node in nodes if isinstance(node, Step)]
     jobs = {node.name: node.job for node in steps}
     checks = {node.job for node in steps if node.kind == "check"}
-    seen = {"proposal": None, "passed": set()}
+    seen = {"proposal": None, "passed": set(), "attempt": 0}
 
     def on_output(name, result, rendered, ok):
         job = jobs.get(name)
         shown = preview(result) if preview and ok and result is not None and job == "team_plan" else result
         io.finish_stage(name, rendered, ok, shown)
+        if io.stop_event.is_set():
+            return  # stopped: show it, but share, save, or publish nothing more
         if shared and ok and result is not None and job == "implement":
             # A copy the rest of the team can read and run, whether or not
             # outputs are kept. Never published from.
             try:
+                proposal_dir = shared / "proposal"
+                # Replace only the host-owned review copy, not the agents' working files.
+                if not shared.is_symlink() and not proposal_dir.is_symlink() and proposal_dir.is_dir():
+                    shutil.rmtree(proposal_dir)
                 write_implementation_files(shared, result, lambda text: None, folder="proposal")
             except OSError as exc:
                 io.emit(f"[operations] Could not share the proposal with the team: {exc}")
@@ -303,9 +382,11 @@ def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None):
             except OSError as exc:
                 io.emit(f"[operations] Could not write output for {name}: {exc}")
             if job == "implement":
-                write_implementation_files(run_dir, result, io.emit, folder="draft")
+                seen["attempt"] += 1
+                folder = "draft" if seen["attempt"] == 1 else f"draft-{seen['attempt']}"
+                write_implementation_files(run_dir, result, io.emit, folder=folder)
             # A blocked security review arrives with ok=False, so never gets here.
-            if job in checks and seen["passed"] == checks and seen["proposal"] is not None:
+            if publish and job in checks and seen["passed"] == checks and seen["proposal"] is not None:
                 write_implementation_files(run_dir, seen["proposal"], io.emit)
         except OSError as exc:
             io.emit(f"[operations] Could not write output for {name}: {exc}")
@@ -323,7 +404,8 @@ def run_record(io):
         }
 
 
-def start_run(goal, *, autonomous=False, output_dir=None):
+def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
+              record=False, parent_id=None):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive."""
     with run_lock:
@@ -336,6 +418,12 @@ def start_run(goal, *, autonomous=False, output_dir=None):
             return False, error
 
         io = WebIO()
+        if record:
+            try:
+                io.run_id = project_history.start(goal, output_dir or "", autonomous,
+                                                  keep_retrying, parent_id)
+            except (OSError, sqlite3.Error, KeyError):
+                return False, "Could not save the project in local history."
         run_state["io"] = io
 
     # A short random suffix, not just the second-resolution timestamp, keeps two
@@ -343,8 +431,17 @@ def start_run(goal, *, autonomous=False, output_dir=None):
     run_dir = Path(output_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}" \
         if output_dir else None
 
+    def record_status(status):
+        if record:
+            try:
+                project_history.update(io.run_id, status, run_dir)
+            except (OSError, sqlite3.Error, KeyError):
+                io.emit("[operations] Could not update local project history.")
+
     def worker():
         _thread_io[threading.get_ident()] = io
+        record_status("running")
+        outcome = "failed"
         if run_dir:
             io.emit(f"[operations] Writing this run's output to {run_dir}")
         team = scratch = None
@@ -355,37 +452,68 @@ def start_run(goal, *, autonomous=False, output_dir=None):
                 shared = scratch = Path(tempfile.mkdtemp(prefix="lab-run-"))
             shared.mkdir(parents=True, exist_ok=True)
             ops, team, retry = build_runtime(io, autonomous, ask=ask_role, routes=list_routes(),
-                                             shared=shared)
+                                             shared=shared, sleep=io.pause,
+                                             keep_retrying=keep_retrying)
             # The roster is read once; the nodes approved with the team are the ones that run.
             managed = ManagedRelease(decide=team, review=partial(ask_agent_reviewer, decide=team),
                                      artifact_runner=native_artifacts)
             planning = managed.planning()
+            def start_stage(name):  # between steps: nothing new starts after Stop
+                io.check_stop()
+                io.start_stage(name)
+
             controls = dict(retry=retry, prompt=make_approval_prompt(io, autonomous), emit=io.emit,
-                            on_start=io.start_stage,
+                            on_start=start_stage,
                             on_output=make_output_writer(run_dir, io, shared, planning,
                                                          preview=managed.preview))
             io.seed_stages([planning[0].name])
             state = run_workflow(planning, {"goal": goal}, **controls)
             nodes = managed.approved_nodes(state["approved_team"])
             io.add_stages([node.name for node in nodes if isinstance(node, Step)])
-            controls["on_output"] = make_output_writer(run_dir, io, shared, nodes)
-            run_workflow(nodes, state, **controls)
+            controls["on_output"] = make_output_writer(run_dir, io, shared, nodes, publish=False)
+            downstream = set()
+            implementation_reached = False
+            for node in nodes:
+                if isinstance(node, Step):
+                    implementation_reached |= node.job == "implement"
+                    if implementation_reached:
+                        downstream.add(node.name)
+
+            def revise(node):
+                io.check_stop()
+                ops.stage_failures += 1
+                if ops.exhausted():
+                    raise SystemExit(f"Recovery limit reached ({ops.limit_text()}). No implementation was published.")
+                io.emit(f"[operations] {node.name} requested changes; revising before a fresh review.")
+                io.reset_stages(downstream)
+                # The next review must prepare against the revised copy, not reuse old tests.
+                team.checked.clear()
+            final = run_delivery(nodes, state, revise=revise if keep_retrying else None, **controls)
+            io.check_stop()
+            if run_dir and "proposal" in final:
+                publish_implementation(run_dir, final["proposal"], io)
+            outcome = "completed"
         except SystemExit as exc:
             io.emit(str(exc))
         except OSError as exc:
             io.emit(f"[operations] Run stopped: {exc}")
         finally:
             try:
-                if team and team.notes and not team.memory_down:
+                if team and team.notes and not team.memory_down and not io.stop_event.is_set():
                     io.emit("[team] Agents are recording lessons from this run…")
                     team.reflect(run_record(io))
+            except RunStopped as exc:
+                io.emit(str(exc))
             except Exception as exc:
                 io.emit(f"[team] Couldn't record lessons ({exc}).")
             finally:
                 if scratch:
                     shutil.rmtree(scratch, ignore_errors=True)
                 del _thread_io[threading.get_ident()]
-                io.done = True
+                with io.lock:
+                    io.outcome = "stopped" if io.stop_event.is_set() else outcome
+                    io.done = True
+                record_status(io.outcome)
 
     threading.Thread(target=worker, daemon=True).start()
     return True, None
@@ -402,12 +530,17 @@ PAGE = """
   label { display: block; margin: 0.4rem 0; }
   h1 { margin-bottom: 0.5rem; }
   #revision { margin: 0 0 1rem; color: #555; }
+  #history { margin-top: 1rem; }
+  #history-list li { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
 
-  #gatebar {
-    display: none; position: sticky; top: 0; z-index: 10; background: #fff3cd;
-    border: 1px solid #e0c36a; border-radius: 4px; padding: 0.75rem 1rem;
+  #bars { position: sticky; top: 0; z-index: 10; background: #fff; }
+  #runbar, #gatebar {
+    display: none; border-radius: 4px; padding: 0.75rem 1rem;
     margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 1rem;
   }
+  #runbar { border: 1px solid #ddd; background: #fafafa; }
+  #stop-btn { background: #c33; color: #fff; border: 1px solid #a22; font-weight: bold; }
+  #gatebar { background: #fff3cd; border: 1px solid #e0c36a; }
   #gatebar.stop { background: #f8d7da; border-color: #e0a1a8; }
 
   .layout { display: flex; gap: 1rem; align-items: flex-start; }
@@ -458,13 +591,22 @@ PAGE = """
 {% else %}unknown (Git unavailable){% endif %}
 </p>
 
-<div id="gatebar" role="alert">
-  <span id="gatebar-text"></span>
-  <span id="gatebar-buttons"></span>
+<div id="bars">
+  <div id="runbar">
+    <span id="run-status" role="status"></span>
+    <button id="stop-btn" onclick="stopRun()">Stop run</button>
+  </div>
+  <div id="gatebar" role="alert">
+    <span id="gatebar-text"></span>
+    <span id="gatebar-buttons"></span>
+  </div>
 </div>
 
 <div id="start">
   <textarea id="goal" placeholder="Describe what you want built..."></textarea>
+  <label><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
+    (network errors, malformed answers) until the run-wide limit; Stop run ends it.
+    Off: you decide each retry, or Operations does in an autonomous run.</label>
   <label><input type="checkbox" id="autonomous"> Run autonomously (auto-approve plan &amp; design gates)</label>
   <label>Write outputs to (optional, e.g. ./runs):
     <input type="text" id="output_dir" placeholder="leave blank to not write files">
@@ -486,6 +628,12 @@ PAGE = """
   </div>
 </div>
 
+<details id="history">
+  <summary>Previous projects</summary>
+  <p>Retry starts fresh with the same brief and settings, in a new output folder.</p>
+  <ul id="history-list"></ul>
+</details>
+
 <details id="log-details">
   <summary id="log-summary">Activity log</summary>
   <pre id="log"></pre>
@@ -500,22 +648,26 @@ let answering = false;
 let lastLogLength = 0;
 let lastRenderedKey = null;
 let lastRenderedOutput = null;
+let runId = null;
 
 async function startRun() {
   const startButton = document.querySelector('#start button');
   startButton.disabled = true;
   const goal = document.getElementById('goal').value;
   const autonomous = document.getElementById('autonomous').checked;
+  const keep_retrying = document.getElementById('keep_retrying').checked;
   const output_dir = document.getElementById('output_dir').value;
   const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({goal, autonomous, output_dir})});
+    body: JSON.stringify({goal, autonomous, keep_retrying, output_dir})});
   const body = await res.json();
   if (!body.ok) {
     startButton.disabled = false;
     alert(body.error || 'A run is already in progress.');
     return;
   }
+  resetRunView();
   document.getElementById('start').style.display = 'none';
+  if (document.getElementById('history').open) loadHistory();
   poll();
 }
 
@@ -524,8 +676,31 @@ async function answer(value) {
   answering = true;
   document.querySelectorAll('#gatebar-buttons button').forEach(b => b.disabled = true);
   await fetch('/answer', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({value, prompt_id: pendingId})});
+    body: JSON.stringify({value, prompt_id: pendingId, run_id: runId})});
   answering = false;
+}
+
+async function stopRun() {
+  if (!runId) return;
+  document.getElementById('stop-btn').disabled = true;
+  // The run ID this page shows: a stale page can't stop a later run.
+  await fetch('/stop', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({run_id: runId})});
+}
+
+function renderRunBar(state) {
+  runId = state.run_id;
+  document.getElementById('runbar').style.display = runId ? 'flex' : 'none';
+  const button = document.getElementById('stop-btn');
+  button.style.display = state.done ? 'none' : '';
+  button.disabled = state.stopping;
+  document.getElementById('run-status').textContent = state.done
+    ? ({completed: 'Completed. All workflow steps and checks passed.',
+         stopped: 'Stopped. Completed outputs were kept; nothing was rolled back.',
+         failed: 'Did not complete. See the activity log or retry in Previous projects.'}[state.outcome]
+       || 'Run ended.')
+    : (state.stopping ? 'Stopping\\u2026 a model call or command already running may finish first; nothing after it starts.'
+                      : 'Running.');
 }
 
 function renderGateButtons(text) {
@@ -675,7 +850,77 @@ async function poll() {
     lastLogLength = state.log.length;
   }
   renderGate(state);
+  renderRunBar(state);
   if (!state.done) setTimeout(poll, 1000);
+  else {
+    document.getElementById('start').style.display = '';
+    document.querySelector('#start button').disabled = false;
+    if (document.getElementById('history').open) loadHistory();
+  }
+}
+
+function resetRunView() {
+  stages = [];
+  selected = null;
+  pendingId = null;
+  lastLogLength = 0;
+  lastRenderedKey = null;
+  lastRenderedOutput = null;
+  document.getElementById('agent-list').replaceChildren();
+  document.getElementById('log').textContent = '';
+  document.getElementById('log-summary').textContent = 'Activity log';
+}
+
+async function loadHistory() {
+  const list = document.getElementById('history-list');
+  try {
+    const response = await fetch('/history', {cache: 'no-store'});
+    if (!response.ok) throw new Error('History unavailable');
+    const {projects} = await response.json();
+    list.replaceChildren();
+    if (!projects.length) {
+      const item = document.createElement('li');
+      item.textContent = 'No saved projects yet.';
+      list.appendChild(item);
+    }
+    for (const project of projects) {
+      const item = document.createElement('li');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Retry';
+      retry.disabled = project.status === 'running' || project.status === 'started';
+      retry.onclick = () => retryProject(project.id, retry);
+      const name = project.brief.trim().replace(/\\s+/g, ' ');
+      const description = document.createElement('span');
+      description.title = project.brief;
+      description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
+        + ' | ' + project.status + ' | ' + new Date(project.created_at).toLocaleString();
+      item.append(retry, description);
+      list.appendChild(item);
+    }
+  } catch {
+    list.textContent = 'Could not load local project history.';
+  }
+}
+document.getElementById('history').addEventListener('toggle', (event) => {
+  if (event.target.open) loadHistory();
+});
+
+async function retryProject(id, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/retry', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({run_id: id})});
+    const body = await response.json();
+    if (!body.ok) throw new Error(body.error || 'Could not retry this project.');
+    resetRunView();
+    document.getElementById('start').style.display = 'none';
+    loadHistory();
+    poll();
+  } catch (error) {
+    button.disabled = false;
+    alert(error.message);
+  }
 }
 
 async function attachIfRunning() {
@@ -698,13 +943,50 @@ def index():
 
 @app.route("/start", methods=["POST"])
 def start():
-    body = request.get_json()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("goal"), str) or not body["goal"].strip():
+        return jsonify(ok=False, error="Enter a project brief first."), 400
     output_dir = body.get("output_dir")
     if output_dir is not None and not isinstance(output_dir, str):
         return jsonify(ok=False, error="output_dir must be a string"), 400
     output_dir = (output_dir or "").strip() or None
     started, error = start_run(body["goal"], autonomous=bool(body.get("autonomous")),
-                                output_dir=output_dir)
+                                output_dir=output_dir,
+                                keep_retrying=bool(body.get("keep_retrying", True)), record=True)
+    return jsonify(ok=started, error=error), (200 if started else 409)
+
+
+@app.route("/history")
+def history():
+    try:
+        projects = project_history.recent()
+    except (OSError, sqlite3.Error):
+        return jsonify(error="Could not load local project history."), 503
+    current = run_state["io"]
+    for project in projects:
+        if project["status"] in {"started", "running"}:
+            if current is None or current.run_id != project["id"]:
+                project["status"] = "interrupted"
+            elif current.done:
+                project["status"] = current.outcome
+    return jsonify(projects=projects)
+
+
+@app.route("/retry", methods=["POST"])
+def retry_project():
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    if not isinstance(run_id, str):
+        return jsonify(ok=False, error="Choose a previous project to retry."), 400
+    try:
+        old = project_history.get(run_id)
+    except (OSError, sqlite3.Error):
+        return jsonify(ok=False, error="Could not load local project history."), 503
+    if old is None:
+        return jsonify(ok=False, error="That project was not found."), 404
+    started, error = start_run(old["brief"], autonomous=old["autonomous"],
+                               output_dir=old["output_root"] or None,
+                               keep_retrying=old["auto_retry"], record=True, parent_id=run_id)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -712,17 +994,28 @@ def start():
 def state():
     io = run_state["io"]
     if io is None:
-        return jsonify(log=[], stages=[], pending_prompt=None, pending_id=None, done=True)
+        return jsonify(log=[], stages=[], pending_prompt=None, pending_id=None, done=True,
+                       run_id=None, stopping=False)
     with io.lock:
         return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
-                        pending_id=io.pending_id, done=io.done)
+                        pending_id=io.pending_id, done=io.done, run_id=io.run_id,
+                        stopping=io.stop_event.is_set(), outcome=io.outcome)
+
+
+@app.route("/stop", methods=["POST"])
+def stop():
+    io = run_state["io"]
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    stopped = io is not None and io.request_stop(run_id)
+    return jsonify(ok=stopped), (200 if stopped else 409)
 
 
 @app.route("/answer", methods=["POST"])
 def answer():
     body = request.get_json()
     io = run_state["io"]
-    if io is None:
+    if io is None or ("run_id" in body and body["run_id"] != io.run_id):
         return jsonify(ok=False), 409
     accepted = io.answer_prompt(body["prompt_id"], body["value"])
     return jsonify(ok=accepted), (200 if accepted else 409)

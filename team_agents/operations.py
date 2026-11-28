@@ -11,7 +11,7 @@ import sys
 import time
 from urllib.request import Request, urlopen
 
-from .agent_retry import RetryableAgentError
+from .agent_retry import RetryableAgentError, RunStopped
 from .model_config import agent_model, resolve_model
 from .profiles import job_profile
 from .workbench import Workbench, home_for, step_format
@@ -22,6 +22,7 @@ RECOVERY_SECONDS = 1800  # failed-call time plus retry waits; LAB_OPERATIONS_REC
 MAX_FAILURES = 100  # failed model calls plus failed stages (e.g. invalid output)
 MEMORY_SHARE = 0.15  # most of either limit that optional memory steps may use
 FALLBACK_ATTEMPTS = 3  # only when the operations model can't be consulted
+STAGE_BACKOFF = (5, 120)  # first and longest stage-retry wait when operations can't help
 SLOW_SECONDS = 60
 HISTORY_LIMIT = 20
 DEFAULT_TIMEOUT = 120
@@ -50,7 +51,8 @@ def list_routes():
 
 class Operations:
     def __init__(self, decide, *, advisor=None, routes=(), emit=None, sleep=time.sleep,
-                 clock=time.monotonic, workspace=None, shell=None, autonomous=True):
+                 clock=time.monotonic, workspace=None, shell=None, autonomous=True,
+                 keep_retrying=False):
         self.decide = decide
         self.advisor = advisor
         self.routes = list(routes)
@@ -60,6 +62,10 @@ class Operations:
         self.bench = Workbench(workspace or home_for(job_profile("operations").role), shell=shell)
         self.workspace = self.bench.workspace
         self.autonomous = autonomous
+        # Retry every failed stage until the run-wide limit: operations may
+        # pick the route and wait, but can't end the run by giving up or failing.
+        self.keep_retrying = keep_retrying
+        self.unhelpful = 0  # consecutive stage failures operations couldn't help with
         self.stage_retries = 0
         self.stage_failures = 0
         self.recovery_seconds = 0.0
@@ -100,6 +106,8 @@ class Operations:
         try:
             step, _ = self.bench.loop(ask, role, context, fmt=TOOL_FORMAT, emit=self.emit,
                                       label="operations")
+        except RunStopped:
+            raise
         except (SystemExit, Exception) as exc:
             self.emit(f"[operations] Couldn't consult the operations model ({exc}); using the default policy.")
             return None
@@ -255,17 +263,42 @@ class Operations:
                                 "tried and that it failed."})
             return "s"
         self.stage_retries += 1
+        started = self.clock()
         decision = self.think({"situation": "stage_failed", "recent_log": recent_log[-8:],
                                "stage_retries_this_run": self.stage_retries - 1})
+        if decision and decision["action"] == "switch_route":
+            failing = next((h["route"] for h in reversed(self.history)), None)
+            if failing:
+                self.switch(failing, decision["route"], decision["reason"])
+        if self.keep_retrying:
+            return self._retry_stage(decision, self.clock() - started)
         if decision is None:
             self.emit("[operations] Stopping the run: the operations model couldn't be consulted.")
             return "s"
         if decision["action"] == "give_up":
             self.emit(f"[operations] Stopping the run: {decision['reason']}")
             return "s"
-        if decision["action"] == "switch_route":
-            failing = next((h["route"] for h in reversed(self.history)), None)
-            if failing:
-                self.switch(failing, decision["route"], decision["reason"])
         self.emit(f"[operations] Retrying the stage: {decision['reason']}")
+        return "r"
+
+    def _retry_stage(self, decision, advice_seconds):
+        """Wait as operations advised or, when it's unavailable or gives up, a
+        doubling backoff; then retry. Only the run-wide limit stops the run.
+        Advice and waiting both count toward that limit."""
+        if decision and decision["action"] != "give_up":
+            self.unhelpful = 0
+            wait, reason = decision["wait"], decision["reason"]
+        else:
+            self.unhelpful += 1
+            first, longest = STAGE_BACKOFF
+            wait = min(first * 2 ** (self.unhelpful - 1), longest)
+            reason = (f"operations gave up ({decision['reason']}), but this run keeps retrying"
+                      if decision else "the operations model couldn't be consulted; backing off")
+        self.charge(advice_seconds + wait, False)
+        if self.exhausted():
+            self.emit(f"[operations] Stopping the run: run-wide recovery limit reached "
+                      f"({self.limit_text()}).")
+            return "s"
+        self.emit(f"[operations] Retrying the stage in {wait}s: {reason}")
+        self.sleep(wait)
         return "r"

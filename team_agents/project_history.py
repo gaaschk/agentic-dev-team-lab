@@ -1,0 +1,84 @@
+"""Local history of submitted projects so a person can retry one. Lives in the
+git-ignored .agents/ folder, outside every agent workspace, and is never sent
+to an agent or over the network. A retry is a new run with a new ID that links
+back to its parent; older rows and their output are never reopened or changed."""
+
+import sqlite3
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / ".agents" / "project_history.sqlite3"
+STATUSES = ("started", "running", "completed", "stopped", "failed")
+FIELDS = ("id", "parent_id", "brief", "output_root", "autonomous", "auto_retry",
+          "status", "run_path", "created_at", "updated_at")
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY, parent_id TEXT, brief TEXT NOT NULL, output_root TEXT NOT NULL,
+    autonomous INTEGER NOT NULL, auto_retry INTEGER NOT NULL, status TEXT NOT NULL,
+    run_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ProjectHistory:
+    def __init__(self, path=DEFAULT_PATH):
+        self.path = Path(path)
+
+    def _connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path)
+        db.execute(SCHEMA)
+        return db
+
+    def _row(self, values):
+        row = dict(zip(FIELDS, values))
+        row["autonomous"], row["auto_retry"] = bool(row["autonomous"]), bool(row["auto_retry"])
+        return row
+
+    def start(self, brief, output_root, autonomous=False, auto_retry=False, parent_id=None):
+        """Record a fresh run and return its new ID. Pass parent_id for a retry."""
+        if parent_id is not None and self.get(parent_id) is None:
+            raise KeyError(parent_id)
+        run_id, now = str(uuid.uuid4()), _now()
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, 'started', NULL, ?, ?)",
+                       (run_id, parent_id, brief, str(output_root),
+                        bool(autonomous), bool(auto_retry), now, now))
+        return run_id
+
+    def retry(self, run_id):
+        """Start a new run with the same inputs as run_id, linked back to it."""
+        old = self.get(run_id)
+        if old is None:
+            raise KeyError(run_id)
+        return self.start(old["brief"], old["output_root"], old["autonomous"],
+                          old["auto_retry"], parent_id=run_id)
+
+    def update(self, run_id, status, run_path=None):
+        """Set a run's status, and its output folder once known."""
+        if status not in STATUSES:
+            raise ValueError(f"unknown status: {status}")
+        with closing(self._connect()) as db, db:
+            changed = db.execute(
+                "UPDATE runs SET status = ?, run_path = COALESCE(?, run_path), updated_at = ?"
+                " WHERE id = ?",
+                (status, None if run_path is None else str(run_path), _now(), run_id)).rowcount
+        if not changed:
+            raise KeyError(run_id)
+
+    def get(self, run_id):
+        with closing(self._connect()) as db:
+            values = db.execute(f"SELECT {', '.join(FIELDS)} FROM runs WHERE id = ?",
+                                (str(run_id),)).fetchone()
+        return values and self._row(values)
+
+    def recent(self, limit=50):
+        """Runs newest first."""
+        with closing(self._connect()) as db:
+            rows = db.execute(f"SELECT {', '.join(FIELDS)} FROM runs"
+                              " ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
+        return [self._row(values) for values in rows]

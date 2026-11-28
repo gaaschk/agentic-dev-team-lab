@@ -181,6 +181,25 @@ class OperationsTests(TestCase):
         ops, _ = make(Mock(), Mock(side_effect=SystemExit("down")))
         self.assertEqual(ops.stage_failed(["x"]), "s")
 
+    def test_keep_retrying_backs_off_when_operations_cant_help_until_the_time_limit(self):
+        waits = []
+        advisor = Mock(side_effect=[TransientTimeout("ops slow."), decision("give_up"),
+                                    decision("retry", wait=3), TransientTimeout("ops slow."),
+                                    TransientTimeout("ops slow."), TransientTimeout("ops slow.")])
+        ops, _ = make(Mock(), advisor, keep_retrying=True, clock=lambda: 0.0)
+        ops.sleep = waits.append
+        ops.recovery_limit = 40
+        self.assertEqual([ops.stage_failed(["x"]) for _ in range(6)], ["r"] * 5 + ["s"])
+        # Doubling, reset by usable advice; the 20s wait that would reach the limit isn't taken.
+        self.assertEqual(waits, [5, 10, 3, 5, 10])
+        self.assertEqual(ops.recovery_seconds, 33 + 20)
+
+    def test_run_stopped_is_never_swallowed_by_operations(self):
+        from team_agents.agent_retry import RunStopped
+        ops, _ = make(Mock(), Mock(side_effect=RunStopped("stopped")), keep_retrying=True)
+        with self.assertRaises(RunStopped):
+            ops.stage_failed(["x"])
+
 
 class OperationsToolTests(TestCase):
     def test_agent_writes_memory_then_decides(self):

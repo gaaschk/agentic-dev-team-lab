@@ -290,9 +290,9 @@ class RunningRevisionTests(TestCase):
             self.assertIn(captured["sha"][:12], html)
 
 
-def _ops_decision(action):
+def _ops_decision(action, wait=0):
     return json.dumps({"tool": "decide", "path": "", "content": "", "command": "", "action": action,
-                       "route": "", "wait_seconds": 0, "timeout_seconds": 60, "reason": "test"})
+                       "route": "", "wait_seconds": wait, "timeout_seconds": 60, "reason": "test"})
 
 
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
@@ -377,3 +377,201 @@ class RetryLayeringTests(TestCase):
         counts = self.run_stage(autonomous=True, failure=TransientTimeout("slow."),
                                 advisor=_ops_decision("retry"))
         self.assertEqual(counts["primary"], MAX_FAILURES)
+
+
+OPERATIONS_DOWN = "Operations: request timed out."
+
+
+@skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
+class KeepRetryingAndStopTests(TestCase):
+    """Keep retrying (the web UI default) and the Stop button, through the real
+    runtime composition with a fake router."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.webapp = _import_webapp()
+
+    def setUp(self):
+        patcher = patch.dict(os.environ, {"LAB_AGENTS_HOME": mkdtemp(), "LAB_AGENT_SHELL": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.calls = []
+
+    def runtime(self, io, operations=None, sleep=lambda s: None):
+        """Operations answers with `operations` (a decision), or is unavailable."""
+        from team_agents.agent_retry import TransientTimeout
+
+        def ask(role, task, *, stage, **kwargs):
+            self.calls.append(stage)
+            if stage == "Operations":
+                if operations is None:
+                    raise TransientTimeout(OPERATIONS_DOWN)
+                return operations
+            return "answer"
+        _, team, retry = self.webapp.build_runtime(io, False, ask=ask, sleep=sleep,
+                                                   keep_retrying=True)
+        return team, retry
+
+    def flaky(self, team, failures, seen):
+        """A stage whose model call works but whose answer is invalid `failures` times."""
+        from team_agents.agent_retry import RetryableAgentError
+
+        def action(failure, goal):
+            seen.append(failure)
+            team("role", goal, stage="Plan", model="m")
+            if len(seen) <= failures:
+                raise RetryableAgentError("Project Manager did not return clean plan JSON.")
+            return "plan"
+        return action
+
+    def wait_for(self, condition):
+        import time
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out waiting")
+            time.sleep(0.01)
+
+    def run_in_thread(self, nodes, io, retry, prompt):
+        import threading
+        from workflows.runner import run
+        outcome = {}
+
+        def go():
+            try:
+                outcome["state"] = run(nodes, {"goal": "g"}, retry=retry, prompt=prompt, emit=io.emit)
+            except SystemExit as exc:
+                outcome["exit"] = exc
+        thread = threading.Thread(target=go, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def test_an_invalid_plan_is_retried_alone_even_with_operations_unavailable(self):
+        from workflows.runner import Approval, Step, run
+        io, waits, seen = self.webapp.WebIO(), [], []
+        team, retry = self.runtime(io, sleep=waits.append)
+        nodes = (Step("Brief", ("goal",), "brief",
+                      lambda _f, goal: team("role", goal, stage="Brief", model="m")),
+                 Step("Plan", ("brief",), "plan", self.flaky(team, 2, seen)),
+                 Approval("plan", "approved", "Approve this plan? [y/N] ", "Rejected."))
+        # Approval gates stay manual; no retry reaches a person.
+        with patch.object(io, "prompt", side_effect=AssertionError("must not ask")):
+            state = run(nodes, {"goal": "g"}, retry=retry, prompt=lambda text: "y", emit=io.emit)
+        self.assertEqual(state["approved"], "plan")
+        self.assertEqual(self.calls.count("Brief"), 1)
+        self.assertEqual(self.calls.count("Plan"), 3)
+        self.assertIn("Operations", self.calls)
+        self.assertIsNone(seen[0])
+        self.assertIn("clean plan JSON", str(seen[1]))  # retried with its failure feedback
+        self.assertEqual(waits, [5, 10])
+
+    def test_rejection_and_policy_blockers_still_stop_without_a_retry(self):
+        from workflows.runner import Approval, Step, run
+
+        def blocked(_failure, goal):
+            raise SystemExit("Blocked by the security review.")
+        for node, message in ((Approval("goal", "approved", "Approve? [y/N] ", "Rejected."), "Rejected."),
+                              (Step("Security Review", ("goal",), "out", blocked), "Blocked")):
+            io = self.webapp.WebIO()
+            _, retry = self.runtime(io)
+            with self.assertRaises(SystemExit) as stopped:
+                run((node,), {"goal": "g"}, retry=retry, prompt=lambda text: "n", emit=io.emit)
+            self.assertIn(message, str(stopped.exception))
+            self.assertNotIn("Operations", self.calls)
+
+    def test_the_run_wide_limits_still_end_a_run_that_keeps_failing(self):
+        from team_agents.operations import MAX_FAILURES
+        from workflows.runner import Step, run
+        # Unavailable: backoff 5+10+20+40+80+120*14 reaches the 1800s limit on failure 19.
+        for operations, attempts in ((_ops_decision("retry"), MAX_FAILURES), (None, 19)):
+            io, seen = self.webapp.WebIO(), []
+            team, retry = self.runtime(io, operations)
+            with self.assertRaises(SystemExit):
+                run((Step("Plan", ("goal",), "plan", self.flaky(team, 10 ** 6, seen)),),
+                    {"goal": "g"}, retry=retry, prompt=lambda text: "y", emit=io.emit)
+            self.assertEqual(len(seen), attempts)  # failures cap, then the backoff time cap
+            self.assertTrue(any("recovery limit reached" in line for line in io.log))
+
+    def test_stop_wakes_a_waiting_approval_and_nothing_after_it_runs(self):
+        from team_agents.agent_retry import RunStopped
+        from workflows.runner import Approval, Step
+        io = self.webapp.WebIO()
+        team, retry = self.runtime(io)
+        nodes = (Approval("goal", "approved", "Approve this plan? [y/N] ", "Rejected."),
+                 Step("Next", ("approved",), "out",
+                      lambda _f, goal: team("role", goal, stage="Next", model="m")))
+        thread, outcome = self.run_in_thread(nodes, io, retry,
+                                             self.webapp.make_approval_prompt(io, False))
+        self.wait_for(lambda: io.pending_prompt is not None)
+        self.assertTrue(io.request_stop(io.run_id))
+        thread.join(5)
+        self.assertIsInstance(outcome.get("exit"), RunStopped)
+        self.assertEqual(self.calls, [])
+
+    def test_stop_cuts_a_retry_wait_short(self):
+        from team_agents.agent_retry import RunStopped
+        from workflows.runner import Step
+        io, seen = self.webapp.WebIO(), []
+        team, retry = self.runtime(io, _ops_decision("retry", wait=120), sleep=io.pause)
+        thread, outcome = self.run_in_thread(
+            (Step("Plan", ("goal",), "plan", self.flaky(team, 10 ** 6, seen)),), io, retry, None)
+        self.wait_for(lambda: any("Retrying the stage in 120s" in line for line in io.log))
+        io.request_stop(io.run_id)
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("exit"), RunStopped)
+        self.assertEqual(len(seen), 1)
+
+    def test_stop_during_a_model_call_starts_nothing_after_it_and_skips_reflection(self):
+        from team_agents.workbench import agent_stages
+        from workflows.runner import Approval, Step
+        webapp = self.webapp
+        stage = sorted(agent_stages())[0]  # a real agent, so it would reflect
+
+        def ask_role(role, task, *, stage, **kwargs):
+            self.calls.append(stage)
+            io = webapp.run_state["io"]
+            io.request_stop(io.run_id)  # pressed while this request is in flight
+            return "plan"
+
+        class Managed:
+            def __init__(self, *, decide, **_):
+                self.decide = decide
+
+            def planning(self):
+                return (Step("Plan", ("goal",), "team_plan",
+                             lambda _f, goal: self.decide("role", goal, stage=stage, model="m"),
+                             job="team_plan"),
+                        Approval("team_plan", "approved_team", "Approve this team? [y/N] ", "No."))
+
+            def approved_nodes(self, _team):
+                raise AssertionError("delivery must not start")
+
+            preview = staticmethod(lambda plan: plan)
+
+        self.addCleanup(webapp.run_state.update, io=None)
+        with TemporaryDirectory() as tmp, \
+                patch.object(webapp, "operations_preflight", return_value=None), \
+                patch.object(webapp, "list_routes", return_value=[]), \
+                patch.object(webapp, "ask_role", ask_role), \
+                patch.object(webapp, "ManagedRelease", Managed):
+            self.assertEqual(webapp.start_run("g", output_dir=tmp, keep_retrying=True), (True, None))
+            io = webapp.run_state["io"]
+            self.wait_for(lambda: io.done)
+            self.assertEqual(list(Path(tmp).glob("*/*.md")), [])  # no stage output written
+        self.assertEqual(self.calls, [stage])
+        self.assertEqual(io.stages[0]["status"], "failed")
+        self.assertIn("Stopped by request", io.log[-1])
+        self.assertFalse(any("recording lessons" in line for line in io.log))
+        client = webapp.app.test_client()
+        self.assertEqual(client.get("/state").get_json()["stopping"], True)
+
+    def test_a_stale_stop_cannot_stop_another_run(self):
+        webapp = self.webapp
+        self.addCleanup(webapp.run_state.update, io=None)
+        old, current = webapp.WebIO(), webapp.WebIO()
+        webapp.run_state["io"] = current
+        client = webapp.app.test_client()
+        self.assertEqual(client.post("/stop", json={"run_id": old.run_id}).status_code, 409)
+        self.assertFalse(current.stop_event.is_set())
+        self.assertEqual(client.post("/stop", json={"run_id": current.run_id}).status_code, 200)
+        self.assertTrue(current.stop_event.is_set())

@@ -283,6 +283,9 @@ class PublicationTests(TestCase):
         asked = []
 
         class Person:
+            def check_stop(self):
+                pass
+
             def emit(self, text):
                 pass
 

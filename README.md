@@ -82,19 +82,32 @@ The page shows each stage as a readable document (headings and lists), with
 proposed files as code blocks.
 
 The start form has an optional "Write outputs to" field. Leave it blank and
-nothing is written — the run stays purely in-memory, same as the CLI. Set it
+no stage documents or implementation files are kept. Set it
 (e.g. `./runs`) and each run gets its own timestamped subdirectory containing,
 for every stage that finishes: a `.md` file (a generic, readable rendering of
 that stage's JSON output — headings per field, bullet lists for arrays, code
 blocks for proposed files) and,
 for structured stages, the raw `.json` alongside it. **This is the one place
 in the lab that writes the Implementer's proposal to disk as real files**:
-first under `<run>/draft/`, and again under `<run>/implementation/` only after
-the Reviewer returns `PASS` (and the Security Review too, when the run has
-one). Anything only in `draft/` is not approved. Every proposed path is validated twice (once
+first under `<run>/draft/` (revisions go to `draft-2/`, etc.), and again under
+`<run>/implementation/` only after all checks and approval gates pass on the
+final candidate. Anything only in a draft directory is not approved. Every proposed path is validated twice (once
 when the Implementer's response is parsed, once again right before the write)
 to be relative and unable to escape that directory, and a path that fails
 either check is skipped with a logged reason instead of written anywhere.
+
+### Previous projects and revisions
+
+When automatic retries are on and a quality review requests changes, the
+Implementer gets the rejected draft and review findings. It revises, and the
+revised candidate goes through fresh checks. Earlier approved planning is
+kept. Approval rejections and policy blocks still stop the run.
+
+**Previous projects** lists work started in the web UI after this feature
+was added. **Retry** starts a fresh run with the same brief and run options.
+It does not resume an old worker, copy approvals, or overwrite its output.
+History is stored locally in the git-ignored `.agents/project_history.sqlite3`.
+Avoid putting credentials in project briefs.
 
 ## Retry or stop
 
@@ -133,6 +146,23 @@ both levels, so there are no stacked retry budgets.
 
 Before deciding, it can investigate with its workbench tools (see below), and
 after a recovery works or it gives up, it records the outcome in its memory.
+
+**Retry recoverable failures (web UI, on by default)**, separate from
+autonomous approval: retries are decided as in an autonomous run, but a failed
+stage (transport error or invalid answer) is always retried, alone and with its
+failure as feedback. Operations still picks the route and wait; if it gives up,
+times out, or answers unusably, the stage is retried after a doubling backoff
+(5s up to 120s). Its advice time and the waits count toward the run-wide limit
+below, which still ends the run. Rejections, blockers, and auth/config errors
+still stop it at once. Uncheck the box for the behavior above. The CLI is
+unchanged.
+
+**Stop run** (web UI) is shown from start to finish. It wakes an open approval
+or retry wait at once, and no model call, tool step, or output write starts
+after it; a model call or command already running may finish first, but its
+answer isn't used. Lessons aren't recorded for a stopped run. Outputs already
+written stay; nothing is rolled back. A Stop names its run, so an old tab can't
+stop a later run, and a new run can't start until the stopped one has finished.
 
 Hard limits that stay in code:
 - One run-wide hard stop that no retry path can reset: 30 minutes of
