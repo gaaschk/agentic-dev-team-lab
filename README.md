@@ -146,23 +146,95 @@ Every decision and its reason is logged with an `[operations]` prefix.
 
 In the web UI, each run starts with the Project Manager. It sees the whole
 roster and assigns an agent to each release job (`plan`, `design`, `qa_plan`,
-`implement`, `review`), plus any optional phase assignments the goal needs, each with a task.
-Before you approve that team (autonomous runs approve it automatically), its
-panel shows the exact run order, starting with the Project Manager step and the
-team approval you're being asked for. Each row says why it's there:
-bootstrapped controller, staff assignment, optional phase, approval gate, or
-policy check. Those same steps then run. The saved team-plan document keeps
+`implement`, `review`). It also compares delivery patterns from a versioned
+catalog (`team_agents/sdlc_catalog.py`) against the brief. It gives each one a
+decision (use, reject, defer) and a reason, then composes extra **steps** from
+the used patterns' recipes. Before you approve that team (autonomous runs
+approve it automatically), its panel shows the exact run order, starting with
+the Project Manager step and the team approval you're being asked for. Each row
+says why it's there: bootstrapped controller, staff assignment, composed step,
+composed gate, approval gate, or policy check. Composed rows also carry their
+pattern and task. Those same steps then run. The saved team-plan document keeps
 the Project Manager's plan as returned, without this order.
 
-- **Discovery** assignments run first; their reports reach the plan and design jobs.
-- **Assurance** assignments run after QA; their reports reach the implement job.
-- **Readiness** assignments run after review.
+**Patterns.** Each entry has fit, poor fit, tradeoffs, the evidence it needs,
+source links, and what this lab can actually do with it. The sources are
+background only; they don't authorize any action.
+
+| Pattern | Support here | What runs |
+|---|---|---|
+| `direct_delivery` | executable | The jobs alone, plus optional advice |
+| `test_first_fix` | executable with a host checker | A check that must fail on the baseline, implement revising against the checker's real failures, and a retest |
+| `discovery_prototype` | executable | Advice, then a throwaway prototype that a person accepts at a gate before the plan job |
+| `independent_review` | executable, sequential | Extra reviewers of the final exact proposal, one after another (not concurrent); each must PASS to publish |
+| `thin_slices` | partial | One slice per run; the next slice is a new run |
+| `rehearsed_migration` | partial | A rehearsal plan only: a host check on synthetic data when one exists, then a person's gate. It never touches real data and never rolls out |
+| `incident_to_intent` | partial | Advice that restates an incident from the brief as criteria for the plan |
+| `canary_rollout` | knowledge only | Nothing; it can only be rejected or deferred |
+
+Sources: [Anthropic artifact gates](https://assets.claude.com/5f640b0ae71b855ddd9989d43952da707f62866f.pdf),
+[Building effective agents](https://www.anthropic.com/research/building-effective-agents),
+[Scrum Guide](https://scrumguides.org/scrum-guide.html),
+[Canarying releases](https://sre.google/workbook/canarying-releases/),
+[Design Sprint](https://designsprintkit.withgoogle.com/methodology/overview),
+[Test-Driven Development: By Example](https://www.pearson.com/en-us/subject-catalog/p/test-driven-development-by-example/P200000009421/9780321146533).
+
+**Steps.** There are five registered step types, and the host refuses anything else:
+
+- `advise`: a report.
+- `prototype`: a file preview that is never run or published.
+- `gate`: a person accepts one artifact.
+- `review`: an extra review of the final proposal.
+- `check`: the run's host checker.
+
+Each step names its inputs: `goal`, approved artifacts, `qa_plan`, `proposal`,
+`review`, or an earlier step. It runs as soon as they exist; ties keep the job
+order, then the Project Manager's order. An `advise` or `gate` step can feed
+its output to the plan, design, or implement job as advice, but only if its
+inputs exist before that job. The host refuses a plan, and the Project
+Manager's stage fails through the usual retry prompt, when:
+
+- the comparison is missing, or a reason just repeats the catalog;
+- it selects a knowledge-only pattern;
+- a step is of an unknown type, has unknown or later inputs, or feeds a job it would have to wait for;
+- an agent appears twice, or sits outside its `## Crew Phase`;
+- a gate or check names an agent;
+- a gate reads `review` or anything after it. Publication follows the last
+  passing check, right after review, so a later gate couldn't hold anything back;
+- a prototype reads anything beyond the brief and earlier pre-plan steps, or
+  lacks a gate that reads it and feeds the plan job;
+- a used pattern lacks its evidence, for example a test-first fix without a failing baseline check;
+- the plan exceeds a limit: 8 steps, 4 inputs per step, a check budget of 3, or the text lengths;
+- the assembled run fails the runner's own handoff check.
+
+**Gates the Project Manager adds always ask a person**, even in autonomous runs.
+
+**Checkers.** A checker is host code supplied to a run (`ManagedRelease(checker=...)`), never
+named or written by a model. It reads the proposal's declarative files (JSON)
+and computes its result in host code. **No proposed code, shell command, or
+migration is ever executed.** When a run has a checker:
+
+1. Implement gets the checker's real failures and revises, up to the plan's budget.
+2. That budget counts every attempt in the run, so a retry or re-entry doesn't reset it.
+3. A retest of the final exact proposal must PASS before anything is published.
+4. When the budget is exhausted, the run stops before review and nothing is published.
+
+Web UI runs have no checker yet, so the Project Manager has to defer check-based
+patterns there. The offline fixtures in `examples/sdlc_fixtures.py` cover
+three synthetic briefs: a shipping-fee bug, an ambiguous saved-carts feature,
+and a customer-field migration. Two of them have host checkers.
+`tests/test_composed_sdlc.py` drives all three through the same Project Manager entry point with scripted
+answers. That proves what the host builds and runs, not how a live model
+chooses.
+
+- Advice from `advise` steps never changes approved scope. With the same inputs, a step
+  placed in PR #13's discovery, assurance, or readiness phase still runs in the
+  same position.
 
 The jobs, their contracts, and their approvals are the same in every run;
 only who does them changes. Any roster agent can fill a job, including the
 Project Manager's own profile. Each agent holds one seat per run, and the agent
-that implements can't review. Phase assignments advise: their reports don't change
-approved scope. Selecting any agent whose Markdown has `## Policy` with
+that implements can't review. Selecting any agent whose Markdown has `## Policy` with
 `- defensive_security_review` (the Chief Security Officer does) adds a
 **Security Review** of the proposed code after the Reviewer. A selected marked
 agent that didn't implement runs it; if the only marked agent is the
@@ -174,7 +246,9 @@ command-line release (`plan_release.py`) runs each job's default agent.
 To add an agent, create a snake_case Markdown file in `team_agents/roles/`
 with a heading and instructions; nothing needs registering. `## Goal` is what
 the Project Manager reads, and `## Crew Phase` (`discovery`, `assurance`, or
-`readiness`) limits where it can be placed in an optional phase. `## Default For`
+`readiness`) limits which composed steps it can take, by what they read: only
+the brief (discovery), the approved plan or design or the QA plan (assurance),
+or the proposal (readiness). `## Default For`
 lists the jobs it does when nobody else is chosen; each job, plus the
 `team_plan` and `operations` controllers, needs exactly one default. To run one
 on its own:
