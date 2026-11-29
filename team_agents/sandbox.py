@@ -91,11 +91,14 @@ def run(command, own, shared=None, *, timeout):
 
 
 def run_offline(argv, own, *, stdin, stdout, stderr, timeout):
-    """Exec argv directly (no shell) with no network, reading and writing only own.
+    """Exec argv directly (no shell) with no network, reading and writing only own
+    and its sidecar own.home, which holds HOME and TMPDIR so own stays exact.
     stdout/stderr are open files outside own. Returns the exit code; on a timeout,
     the whole process group is killed and TimeoutExpired is raised."""
     own = Path(own).resolve()
-    env = _environment(own, own)
+    home = own.with_name(own.name + ".home")
+    home.mkdir(exist_ok=True)
+    env = _environment(home, own)
     program = shutil.which(argv[0], path=env["PATH"])
     if not program:
         raise FileNotFoundError(f"{argv[0]} is not on the sandbox's PATH")
@@ -104,7 +107,7 @@ def run_offline(argv, own, *, stdin, stdout, stderr, timeout):
     embedded = program.parent.parent / "Resources/Python.app/Contents/MacOS/Python"
     if embedded.is_file():
         program = embedded.resolve()
-    command = _wrap([str(program), *argv[1:]], own, own, OFFLINE_PROFILE)
+    command = _wrap([str(program), *argv[1:]], own, home, OFFLINE_PROFILE)
     command[1:1] = ["-D", f"QA_PYTHON={program}"]
     with subprocess.Popen(command, cwd=own,
                           env=env, stdin=subprocess.PIPE, stdout=stdout,

@@ -345,3 +345,22 @@ class RealSandboxTests(TestCase):
         self.assertEqual(result["verdict"], "CHANGES_REQUIRED", json.dumps(result, indent=2))
         self.assertIn("exit 3, expected 0", result["checks"][0]["invocations"][0]["problems"])
         self.assertEqual(result["checks"][1]["status"], "PASS")
+
+    def test_home_and_tmpdir_live_beside_the_exact_candidate(self):
+        probe = ("import os\n"
+                 "home, tmp = os.environ['HOME'], os.environ['TMPDIR']\n"
+                 "kept = os.path.exists(os.path.join(home, 'h'))\n"
+                 "open(os.path.join(home, 'h'), 'w').close()\n"
+                 "open(os.path.join(tmp, 't'), 'w').close()\n"
+                 "inside = any(p.startswith(os.getcwd() + os.sep) for p in (home, tmp))\n"
+                 "print(sorted(os.listdir('.')), open('.tmp').read(), inside, kept)\n")
+        candidate = {"files": [{"path": "notes.py", "content": probe},
+                               {"path": ".tmp", "content": "mine"}]}
+        mapping = {"checks": [{"check_index": 1, "supported": True, "reason": "", "invocations": [
+            invocation([], "['.tmp', 'notes.py'] mine False False", "equals"),
+            invocation([], "['.tmp', 'notes.py'] mine False True", "equals")]}]}
+        with patch.dict(os.environ, {"LAB_AGENT_SHELL": "1"}):
+            result = verify(None, self.plan, DESIGN, {"checks": self.qa_plan["checks"][:1]}, candidate,
+                            decide=lambda *args, **kwargs: json.dumps(mapping),
+                            profile=load_profiles()["qa"])
+        self.assertEqual(result["verdict"], "PASS", json.dumps(result, indent=2))
