@@ -587,8 +587,9 @@ class KeepRetryingAndStopTests(TestCase):
             preview = staticmethod(lambda plan: plan)
         return Managed
 
-    def start_recorded_run(self, tmp, managed, ask_role):
-        """Run start_run end to end with local history in tmp; wait for it to end."""
+    def start_recorded_run(self, tmp, managed, ask_role, autonomous=True, during=None):
+        """Run start_run end to end with local history in tmp; wait for it to end.
+        `during(io)` runs while the run is live, e.g. to answer the browser's prompts."""
         from team_agents.project_history import ProjectHistory
         webapp = self.webapp
         self.addCleanup(webapp.run_state.update, io=None)
@@ -597,9 +598,11 @@ class KeepRetryingAndStopTests(TestCase):
                 patch.object(webapp, "ask_role", ask_role), \
                 patch.object(webapp, "ManagedRelease", managed), \
                 patch.object(webapp, "project_history", ProjectHistory(Path(tmp) / "history.sqlite3")):
-            self.assertEqual(webapp.start_run("g", autonomous=True, output_dir=tmp,
+            self.assertEqual(webapp.start_run("g", autonomous=autonomous, output_dir=tmp,
                                               keep_retrying=True, record=True), (True, None))
             io = webapp.run_state["io"]
+            if during:
+                during(io)
             self.wait_for(lambda: io.done and webapp.project_history.get(io.run_id)["status"] != "running")
             return io, webapp.project_history.get(io.run_id)["status"]
 
@@ -639,6 +642,72 @@ class KeepRetryingAndStopTests(TestCase):
             self.assertEqual(list((run_dir / "workspace").glob(".proposal-*")), [])
         self.assertTrue(any("Could not stage the proposal" in line for line in io.log))
         self.assertEqual((io.outcome, status), ("failed", "failed"))
+
+    def pm_gate_delivery(self, proposals, reviews):
+        """Implement, the real host check, a real Project Manager gate on its
+        result, then review: the composed shape of a rehearsed migration."""
+        from examples.sdlc_fixtures import MIGRATION_CHECKER
+        from workflows.managed import _node
+        from workflows.runner import Step
+
+        def composed(sid, kind, inputs):
+            return _node({"id": sid, "type": kind, "pattern": "rehearsed_migration", "task": "Do it.",
+                          "inputs": inputs}, decide=None, review=None, roster=None,
+                         checker=MIGRATION_CHECKER, budget_note="")
+
+        def review(_failure, proposal):
+            reviews.append(proposal)
+            return {"verdict": "PASS", "blockers": []}
+
+        return lambda _decide: (
+            Step("Implementer", ("goal",), "proposal",
+                 lambda _f, goal, feedback=None: proposals.pop(0), job="implement"),
+            composed("rehearsal", "check", ["proposal"]),
+            composed("signoff", "gate", ["rehearsal"]),
+            Step("Reviewer", ("proposal",), "review", review, job="review", kind="check"))
+
+    def test_manual_pm_gate_waits_and_rejects_and_autonomous_runs_it_without_asking(self):
+        from examples.sdlc_fixtures import MAPPING
+        from tests.test_composed_sdlc import GOOD_MAPPING, WRONG_MAPPING
+        gate = "PM gate signoff: accept rehearsal? [y/N] "
+        plan = lambda role, task, *, stage, **kw: "plan"
+        client = self.webapp.app.test_client()
+
+        def click(io, prompt, value):
+            self.wait_for(lambda: io.pending_prompt == prompt)
+            self.assertTrue(client.post("/answer", json={"run_id": io.run_id, "prompt_id": io.pending_id,
+                                                         "value": value}).get_json()["ok"])
+
+        def manual_person(io):
+            click(io, "Approve this team? [y/N] ", "y")
+            self.wait_for(lambda: io.pending_prompt == gate)
+            self.assertFalse(io.done)  # the run waits on the person
+            click(io, gate, "n")
+
+        reviews = []
+        with TemporaryDirectory() as tmp:
+            io, status = self.start_recorded_run(
+                tmp, self.managed("Plan", self.pm_gate_delivery([GOOD_MAPPING], reviews)), plan,
+                autonomous=False, during=manual_person)
+            self.assertEqual(list(Path(tmp).glob("*/implementation")), [])
+        self.assertEqual(reviews, [])
+        self.assertTrue(any("Stopped at gate signoff" in line for line in io.log))
+        self.assertEqual((io.outcome, status), ("failed", "failed"))
+
+        # Autonomous: no prompt opens, but the failing check still forces a revision.
+        reviews = []
+        with TemporaryDirectory() as tmp, \
+                patch.object(self.webapp.WebIO, "prompt", side_effect=AssertionError("asked a person")):
+            io, status = self.start_recorded_run(
+                tmp, self.managed("Plan", self.pm_gate_delivery([WRONG_MAPPING, GOOD_MAPPING], reviews)),
+                plan)
+            published, = Path(tmp).glob(f"*/implementation/{MAPPING}")
+            self.assertEqual(published.read_text(), GOOD_MAPPING["files"][0]["content"])
+        self.assertEqual(reviews, [GOOD_MAPPING])  # the wrong mapping never got past the check
+        self.assertTrue(any("migration rehearsal retest requested changes" in line for line in io.log))
+        self.assertTrue(any(f"[autonomous] approved without asking: {gate.strip()}" in line
+                            for line in io.log))
+        self.assertEqual((io.outcome, status), ("completed", "completed"))
 
     def test_stop_during_lessons_after_delivery_still_reports_completed(self):
         from team_agents.workbench import agent_stages

@@ -292,7 +292,10 @@ Manager's stage fails through the usual retry prompt, when:
 - the plan exceeds a limit: 8 steps, 4 inputs per step, a check budget of 3, or the text lengths;
 - the assembled run fails the runner's own handoff check.
 
-**Gates the Project Manager adds always ask a person**, even in autonomous runs.
+**Gates the Project Manager adds** ask a person in interactive runs (and in the
+CLI); rejecting one stops the run. In an autonomous web run they are accepted
+without asking, like the team, plan, and design approvals. Checks, QA, reviews,
+and security limits still apply.
 
 **Checkers.** A checker is host code supplied to a run (`ManagedRelease(checker=...)`), never
 named or written by a model. It reads the proposal's declarative files (JSON)

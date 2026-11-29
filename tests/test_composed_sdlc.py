@@ -158,13 +158,13 @@ class SameEntryDifferentBriefsTests(TestCase):
             "Reviewer"])
         self.assertEqual(feature_run[1], [
             PM, TEAM, ROLE["ceo"], ROLE["design_explorer"],
-            "gate: PM gate pick (always asks a person): accept sketch? [y/N] ", ROLE["spec_author"],
+            "gate: PM gate pick: accept sketch? [y/N] ", ROLE["spec_author"],
             "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, QA_PLAN_STEP, "Implementer",
             QA_VERIFY_STEP, "Reviewer"])
         self.assertEqual(migration_run[1], [
             PM, TEAM, "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, ROLE["staff_engineer"],
             QA_PLAN_STEP, "Implementer", QA_VERIFY_STEP, "migration rehearsal retest",
-            "gate: PM gate signoff (always asks a person): accept rehearsal? [y/N] ",
+            "gate: PM gate signoff: accept rehearsal? [y/N] ",
             ROLE["release_engineer"], "Reviewer"])
         for team in (bug, feature, migration):
             self.assertEqual(team.calls[0][0], "Project Manager")  # the same planning entry
@@ -289,7 +289,7 @@ class PublicationTests(TestCase):
         self.assertIsNone(published)
         self.assertFalse(drafted)
 
-    def test_composed_gates_always_ask_a_person(self):
+    def test_autonomous_approves_composed_gates_and_manual_still_asks(self):
         asked = []
 
         class Person:
@@ -303,10 +303,12 @@ class PublicationTests(TestCase):
                 asked.append(text)
                 return "n"
 
-        prompt = self.webapp().make_approval_prompt(Person(), autonomous=True)
-        self.assertEqual(prompt("Approve this plan? [y/N] "), "y")
-        gate = "PM gate signoff (always asks a person): accept rehearsal? [y/N] "
-        self.assertEqual(prompt(gate), "n")
+        gate = "PM gate signoff: accept rehearsal? [y/N] "
+        autonomous = self.webapp().make_approval_prompt(Person(), autonomous=True)
+        self.assertEqual((autonomous("Approve this plan? [y/N] "), autonomous(gate)), ("y", "y"))
+        self.assertEqual(asked, [])
+        manual = self.webapp().make_approval_prompt(Person(), autonomous=False)
+        self.assertEqual(manual(gate), "n")
         self.assertEqual(asked, [gate])
 
 
