@@ -562,8 +562,113 @@ class KeepRetryingAndStopTests(TestCase):
         self.assertEqual(io.stages[0]["status"], "failed")
         self.assertIn("Stopped by request", io.log[-1])
         self.assertFalse(any("recording lessons" in line for line in io.log))
+        self.assertEqual(io.outcome, "stopped")
         client = webapp.app.test_client()
         self.assertEqual(client.get("/state").get_json()["stopping"], True)
+
+    def managed(self, stage, delivery):
+        """A ManagedRelease whose plan is decided by `stage` and whose approved
+        team runs the `delivery(decide)` nodes."""
+        from workflows.runner import Approval, Step
+
+        class Managed:
+            def __init__(self, *, decide, **_):
+                self.decide = decide
+
+            def planning(self):
+                return (Step("Plan", ("goal",), "team_plan",
+                             lambda _f, goal: self.decide("role", goal, stage=stage, model="m"),
+                             job="team_plan"),
+                        Approval("team_plan", "approved_team", "Approve this team? [y/N] ", "No."))
+
+            def approved_nodes(self, _team):
+                return delivery(self.decide)
+
+            preview = staticmethod(lambda plan: plan)
+        return Managed
+
+    def start_recorded_run(self, tmp, managed, ask_role):
+        """Run start_run end to end with local history in tmp; wait for it to end."""
+        from team_agents.project_history import ProjectHistory
+        webapp = self.webapp
+        self.addCleanup(webapp.run_state.update, io=None)
+        with patch.object(webapp, "operations_preflight", return_value=None), \
+                patch.object(webapp, "list_routes", return_value=[]), \
+                patch.object(webapp, "ask_role", ask_role), \
+                patch.object(webapp, "ManagedRelease", managed), \
+                patch.object(webapp, "project_history", ProjectHistory(Path(tmp) / "history.sqlite3")):
+            self.assertEqual(webapp.start_run("g", autonomous=True, output_dir=tmp,
+                                              keep_retrying=True, record=True), (True, None))
+            io = webapp.run_state["io"]
+            self.wait_for(lambda: io.done and webapp.project_history.get(io.run_id)["status"] != "running")
+            return io, webapp.project_history.get(io.run_id)["status"]
+
+    def test_an_incompletely_staged_revision_is_never_reviewed_or_published(self):
+        from workflows.runner import Step
+        reviews = []
+        good = {"files": [{"path": "app.py", "content": "print(1)"}]}
+        revised = {"files": [{"path": "app.py", "content": "print(2)"},
+                             {"path": "extra.py", "content": "x"}]}
+        proposals = [good, revised]
+        write_text = Path.write_text
+
+        def fail_staging_only(path, *args, **kwargs):
+            if path.name == "extra.py" and path.parent.name == "proposal":
+                raise OSError("simulated review copy write error")
+            return write_text(path, *args, **kwargs)
+
+        def review(_failure, proposal):
+            reviews.append(proposal)
+            if proposal == good:
+                return {"verdict": "CHANGES_REQUIRED", "blockers": ["fix it"]}
+            return {"verdict": "PASS", "blockers": []}
+
+        def delivery(_decide):
+            return (Step("Implementer", ("goal",), "proposal",
+                         lambda _f, goal, feedback=None: proposals.pop(0), job="implement"),
+                    Step("Reviewer", ("proposal",), "review", review, job="review", kind="check"))
+
+        with TemporaryDirectory() as tmp, patch.object(Path, "write_text", fail_staging_only):
+            io, status = self.start_recorded_run(tmp, self.managed("Plan", delivery),
+                                                 lambda role, task, *, stage, **kw: "plan")
+            run_dir, = (path.parent for path in Path(tmp).glob("*/workspace"))
+            self.assertEqual(reviews, [good])  # the incomplete revision was never reviewed
+            self.assertFalse((run_dir / "workspace" / "proposal").exists())  # no stale copy either
+            self.assertFalse((run_dir / "implementation").exists())
+            self.assertEqual((run_dir / "draft-2" / "extra.py").read_text(), "x")
+            self.assertEqual(list((run_dir / "workspace").glob(".proposal-*")), [])
+        self.assertTrue(any("Could not stage the proposal" in line for line in io.log))
+        self.assertEqual((io.outcome, status), ("failed", "failed"))
+
+    def test_stop_during_lessons_after_delivery_still_reports_completed(self):
+        from team_agents.workbench import agent_stages
+        from workflows.runner import Step
+        webapp = self.webapp
+        stage = sorted(agent_stages())[0]  # a real agent, so it reflects
+
+        def ask_role(role, task, *, stage, **kwargs):
+            self.calls.append(stage)
+            if stage.endswith(" memory"):  # recording lessons
+                io = webapp.run_state["io"]
+                io.request_stop(io.run_id)
+            return "plan"
+
+        def delivery(_decide):
+            return (Step("Implementer", ("goal",), "proposal",
+                         lambda _f, goal: {"files": [{"path": "app.py", "content": "x"}]},
+                         job="implement"),
+                    Step("Reviewer", ("proposal",), "review",
+                         lambda _f, proposal: {"verdict": "PASS", "blockers": []},
+                         job="review", kind="check"))
+
+        with TemporaryDirectory() as tmp:
+            io, status = self.start_recorded_run(tmp, self.managed(stage, delivery), ask_role)
+            run_dir, = (path.parent for path in Path(tmp).glob("*/workspace"))
+            self.assertEqual((run_dir / "implementation" / "app.py").read_text(), "x")
+        self.assertIn(f"{stage} memory", self.calls)  # Stop was pressed during reflection
+        self.assertTrue(io.stop_event.is_set())
+        self.assertEqual((io.outcome, status), ("completed", "completed"))
+        self.assertEqual(webapp.app.test_client().get("/state").get_json()["outcome"], "completed")
 
     def test_a_stale_stop_cannot_stop_another_run(self):
         webapp = self.webapp

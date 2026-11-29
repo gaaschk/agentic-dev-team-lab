@@ -336,6 +336,25 @@ def publish_implementation(run_dir, proposal, io):
             io.log.append("[operations] Published the reviewed implementation.")
 
 
+def share_proposal(shared, result):
+    """Give the team the whole proposal as its review copy, or none at all:
+    stage it privately beside the copy, then rename it into place."""
+    if shared.is_symlink():
+        raise OSError("the shared workspace is a link")
+    proposal_dir = shared / "proposal"
+    # Whatever happens next, the previous round's copy must not pass for this one.
+    # Only the link itself is removed, never what it points at.
+    if proposal_dir.is_symlink() or proposal_dir.is_file():
+        proposal_dir.unlink()
+    elif proposal_dir.is_dir():
+        shutil.rmtree(proposal_dir)
+    with tempfile.TemporaryDirectory(prefix=".proposal-", dir=shared) as tmp:
+        if not write_implementation_files(Path(tmp), result, lambda text: None, folder="proposal"):
+            raise OSError("not every proposed file could be staged")
+        # A rename never follows a link planted meanwhile; it fails instead.
+        (Path(tmp) / "proposal").rename(proposal_dir)
+
+
 def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None, *, publish=True):
     """The runner's on_output for one workflow's nodes. Proposed code goes to
     draft/, and reaches implementation/ only after every check node in the run
@@ -352,17 +371,17 @@ def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None, *, publ
         io.finish_stage(name, rendered, ok, shown)
         if io.stop_event.is_set():
             return  # stopped: show it, but share, save, or publish nothing more
+        save(name, job, result, rendered, ok)
         if shared and ok and result is not None and job == "implement":
-            # A copy the rest of the team can read and run, whether or not
-            # outputs are kept. Never published from.
+            # Save the draft for diagnosis, but never review or publish an unstaged candidate.
+            io.check_stop()
             try:
-                proposal_dir = shared / "proposal"
-                # Replace only the host-owned review copy, not the agents' working files.
-                if not shared.is_symlink() and not proposal_dir.is_symlink() and proposal_dir.is_dir():
-                    shutil.rmtree(proposal_dir)
-                write_implementation_files(shared, result, lambda text: None, folder="proposal")
+                share_proposal(shared, result)
             except OSError as exc:
-                io.emit(f"[operations] Could not share the proposal with the team: {exc}")
+                raise SystemExit(f"[operations] Could not stage the proposal for review ({exc}). "
+                                 "This proposal was not reviewed or published.") from exc
+
+    def save(name, job, result, rendered, ok):
         if not run_dir:
             return
         try:
@@ -511,7 +530,10 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     shutil.rmtree(scratch, ignore_errors=True)
                 del _thread_io[threading.get_ident()]
                 with io.lock:
-                    io.outcome = "stopped" if io.stop_event.is_set() else outcome
+                    # A Stop after delivery only cuts the optional lessons short.
+                    if outcome != "completed" and io.stop_event.is_set():
+                        outcome = "stopped"
+                    io.outcome = outcome
                     io.done = True
                 record_status(io.outcome)
 
