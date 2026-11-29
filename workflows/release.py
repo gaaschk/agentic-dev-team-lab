@@ -47,14 +47,16 @@ def default_team(roster=None):
     return team
 
 
-def release_workflow(*, decide, review, artifact_runner=run_agent, team=None):
-    """team maps each job to a Profile; without one, the Markdown defaults run it."""
+def release_workflow(*, decide, review, artifact_runner=run_agent, team=None, runtime=None):
+    """team maps each job to a Profile; without one, the Markdown defaults run it.
+    runtime (managed runs) makes QA Plan classify its checks for that host and block
+    before implementation on any it cannot run; the CLI preview passes none."""
     team = default_team() if team is None else team
     planner, designer, tester, implementer, reviewer = (team[job] for job in JOBS)
 
     def qa(failure, plan, design):
         return request_qa(plan, design, decide=decide, failure=failure,
-                          artifact_runner=artifact_runner, profile=tester)
+                          artifact_runner=artifact_runner, profile=tester, runtime=runtime)
 
     def review_preview(_failure, plan, design, proposal):
         return reviewed_preview(review, plan, design, proposal, profile=reviewer)

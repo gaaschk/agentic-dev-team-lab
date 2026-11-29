@@ -15,6 +15,9 @@ QA_PLAN = {"checks": [{
     "action": "Save an item, restart the app, and list items.",
     "expected": "The original item is present.",
 }]}
+# The same plan as a managed run's QA Plan returns it: classified for this host.
+RUNNABLE_QA_PLAN = {"checks": [{**QA_PLAN["checks"][0], "feasibility": "host_runnable",
+                                "feasibility_reason": ""}]}
 # A QA Verify answer that maps QA_PLAN's one check as unsupported: NOT_RUN, nothing executes.
 NOT_MAPPED = {"checks": [{"check_index": 1, "supported": False, "reason": "Needs a browser.",
                           "invocations": []}]}
@@ -33,6 +36,19 @@ class QAAgentTests(TestCase):
         ):
             with self.assertRaises(RetryableAgentError):
                 parse_plan(json.dumps(invalid), 1)
+
+    def test_a_managed_plan_is_classified_and_validated(self):
+        self.assertEqual(parse_plan(json.dumps(RUNNABLE_QA_PLAN), 1, classified=True), RUNNABLE_QA_PLAN)
+        check = RUNNABLE_QA_PLAN["checks"][0]
+        for invalid in (
+            QA_PLAN,  # unclassified
+            {"checks": [{**check, "feasibility": "probably"}]},
+            {"checks": [{**check, "feasibility": "manual_evidence", "feasibility_reason": " "}]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RetryableAgentError):
+                parse_plan(json.dumps(invalid), 1, classified=True)
+        with self.assertRaises(RetryableAgentError):  # the CLI preview's plan is unchanged
+            parse_plan(json.dumps(RUNNABLE_QA_PLAN), 1)
 
     def test_retry_keeps_inputs_independent_of_candidate(self):
         read = '{"action":"read:requirements"}'

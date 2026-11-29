@@ -21,11 +21,11 @@ from unittest.mock import patch
 from team_agents import sandbox
 from team_agents.agent_retry import AgentRetry, RetryableAgentError
 from team_agents.profiles import load_profiles
-from team_agents.qa_verify import LAUNCH, parse_mapping, verify
+from team_agents.qa_verify import LAUNCH, parse_mapping, runtime_problem, source_problems, verify
 from team_agents.reviewer_agent import ask_agent_reviewer
 from tests.test_managed import PASS, team
 from tests.test_plan_release import DESIGN, PLAN
-from tests.test_qa_agent import NOT_MAPPED, QA_PLAN
+from tests.test_qa_agent import NOT_MAPPED, QA_PLAN, RUNNABLE_QA_PLAN
 from workflows.managed import assemble
 from workflows.revisions import run_delivery
 
@@ -58,8 +58,8 @@ def fake_process(argv, own, *, stdin, stdout, stderr, timeout):
 class Scripted:
     """Scripted answers by output format; the Implementer answers from a queue."""
 
-    def __init__(self, *proposals, mapping=MAPPED):
-        self.proposals, self.mapping, self.calls = list(proposals), mapping, []
+    def __init__(self, *proposals, mapping=MAPPED, qa_plan=RUNNABLE_QA_PLAN):
+        self.proposals, self.mapping, self.qa_plan, self.calls = list(proposals), mapping, qa_plan, []
 
     def decide(self, role, task, *, stage, response_format=None, **_):
         self.calls.append((stage, task))
@@ -73,7 +73,7 @@ class Scripted:
     def artifacts(self, *, stage, output_format, **_):
         self.calls.append((stage, ""))
         return {"release_plan": json.dumps(PLAN), "technical_design": json.dumps(DESIGN),
-                "qa_test_plan": json.dumps(QA_PLAN),
+                "qa_runtime_test_plan": json.dumps(self.qa_plan),
                 "review_verdict": PASS}[output_format["json_schema"]["name"]]
 
     def nodes(self, plan=None):
@@ -96,10 +96,10 @@ def sandboxed(available=True, shell="1", process=fake_process):
     return stack
 
 
-def deliver(scripted, *, revise=True):
+def deliver(scripted, *, revise=True, retry="s"):
     """The web UI's delivery loop. Returns (final state or None, stop message, revisions)."""
     revised, outputs = [], {}
-    controls = dict(retry=AgentRetry(prompt=lambda text: "s"), prompt=lambda text: "y",
+    controls = dict(retry=AgentRetry(prompt=lambda text: retry), prompt=lambda text: "y",
                     emit=lambda text: None,
                     on_output=lambda name, result, rendered, ok: outputs.update({name: result}))
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -150,7 +150,8 @@ class ManagedQAVerifyTests(TestCase):
                          (["python3", "notes.py", "add", "milk"], 0, "saved: milk\n", []))
         # The Implementer had the structured QA plan; the verifier saw names, not contents.
         request = json.loads(scripted.tasks("Implementer")[0].split("\n\n", 1)[1])
-        self.assertEqual(request["qa_plan"], QA_PLAN)
+        self.assertEqual(request["qa_plan"], RUNNABLE_QA_PLAN)
+        self.assertNotIn("prior_failure", request)
         verifier = scripted.tasks("QA — QA Verify")[0]
         self.assertIn('"candidate_files": ["notes.py"]', verifier)
         self.assertNotIn("saved: milk')", verifier)
@@ -249,9 +250,98 @@ class ManagedQAVerifyTests(TestCase):
                          ["timed out after 10s"])
 
 
+CONFIG_ONLY = {"files": [{"path": "config/settings.toml", "content": 'store = "books.json"\n'}]}
+MALFORMED = {"files": [{"path": "notes.py", "content": "def add(:\n"}]}
+
+
+def must_not_run(*args, **kwargs):
+    raise AssertionError("nothing may execute")
+
+
+class FeasibilityAndHandoffTests(TestCase):
+    """Managed runs: QA Plan classifies its checks for this host before any code
+    exists, and only a handoff with runnable Python source reaches QA Verify."""
+
+    def test_unsupported_or_manual_checks_block_before_the_implementer(self):
+        check = RUNNABLE_QA_PLAN["checks"][0]
+        qa_plan = {"checks": [
+            check,
+            {**check, "name": "Reading list page", "feasibility": "unsupported_runtime",
+             "feasibility_reason": "Needs a browser to open the reading list page."},
+            {**check, "name": "Printed list sign-off", "feasibility": "manual_evidence",
+             "feasibility_reason": "A person must check the printed reading list."}]}
+        scripted = Scripted(GOOD, qa_plan=qa_plan)
+        with sandboxed(process=must_not_run):
+            _, stopped, revised, _ = deliver(scripted, retry="r")
+        self.assertIn("Blocked before implementation", stopped)
+        self.assertIn("Check 2 (criterion 1, Reading list page): needs a runtime this host does not "
+                      "support: Needs a browser", stopped)
+        self.assertIn("Check 3 (criterion 1, Printed list sign-off): needs manual evidence from a person",
+                      stopped)
+        self.assertNotIn("Check 1", stopped)
+        # Not retried, not implemented, not verified.
+        self.assertEqual(scripted.stages(), ["Product Lead", "Architect", "QA"])
+        self.assertEqual(revised, [])
+
+    def test_an_incomplete_handoff_is_retried_with_its_reason_before_qa_verify(self):
+        for bad, reason in ((CONFIG_ONLY, "only: config/settings.toml"),
+                            (MALFORMED, "notes.py does not parse as Python")):
+            with self.subTest(reason=reason):
+                scripted = Scripted(bad, GOOD)
+                with sandboxed():
+                    state, stopped, revised, _ = deliver(scripted, retry="r")
+                self.assertIsNone(stopped)
+                self.assertEqual(scripted.stages(), ["Product Lead", "Architect", "QA", "Implementer",
+                                                     "Implementer", "QA — QA Verify", "Reviewer"])
+                first, second = (json.loads(task.split("\n\n", 1)[1])
+                                 for task in scripted.tasks("Implementer"))
+                self.assertIn("Incomplete implementation handoff", second["prior_failure"])
+                self.assertIn(reason, second["prior_failure"])
+                del second["prior_failure"]
+                self.assertEqual(second, first)  # the original requirements, unchanged
+                self.assertEqual(state["qa_verify"]["verdict"], "PASS")  # real runs on the exact retry
+                self.assertEqual(state["proposal"], GOOD)
+                self.assertEqual(revised, [])
+
+    def test_without_a_retry_an_incomplete_handoff_never_reaches_qa_verify(self):
+        scripted = Scripted(CONFIG_ONLY)
+        with sandboxed(process=must_not_run):
+            _, stopped, _, outputs = deliver(scripted)
+        self.assertIn("Stopped. Implementer not retried.", stopped)
+        self.assertNotIn("QA — QA Verify", scripted.stages())
+        self.assertNotIn("QA — QA Verify", outputs)
+
+    def test_only_parseable_nonempty_python_counts_as_runnable_source(self):
+        self.assertEqual(source_problems(GOOD), [])
+        self.assertEqual(source_problems(BROKEN), [])  # it runs and fails: QA Verify judges that
+        for bad in (CONFIG_ONLY, MALFORMED, {"files": [{"path": "main.py", "content": "# later\n"}]}):
+            with self.subTest(bad=bad):
+                self.assertTrue(source_problems(bad))
+
+    def test_runtime_problems_are_reported_without_running_a_candidate(self):
+        def no_python(argv, own, **kwargs):
+            raise FileNotFoundError("python3 is not on the sandbox's PATH")
+
+        for setup, reason in ((dict(available=False), "sandbox is not available"),
+                              (dict(shell="0"), "LAB_AGENT_SHELL=0"),
+                              (dict(process=no_python), "Python 3 could not start")):
+            with self.subTest(reason=reason), sandboxed(**setup):
+                self.assertIn(reason, runtime_problem())
+        with sandboxed():
+            self.assertIsNone(runtime_problem())
+
+
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
 class WebPublicationTests(TestCase):
     """Through start_run: only a candidate QA Verify passed is published."""
+
+    def test_preflight_refuses_a_run_qa_verify_could_not_finish(self):
+        from tests.test_webapp import _import_webapp
+        webapp = _import_webapp()
+        env = {"SMART_ROUTER_URL": "http://router.test", "SMART_ROUTER_API_KEY": "k"}
+        with patch.dict(os.environ, env), patch.object(webapp.socket, "create_connection"), \
+                sandboxed(available=False):
+            self.assertIn("QA Verify cannot run on this host", webapp.operations_preflight())
 
     def run_web(self, scripted, tmp):
         from tests.test_webapp import _import_webapp

@@ -5,6 +5,7 @@ CLI invocations. The host runs them without a shell, in a fresh copy of the
 candidate inside an offline macOS sandbox, and only the processes' real
 results decide the verdict. A model never writes a command line."""
 
+import ast
 import json
 import os
 import subprocess
@@ -30,6 +31,10 @@ LAUNCH = ("import os, resource, runpy, sys\n"
           "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 ENVIRONMENT = (f"Host-run: python3 on a fresh copy of the candidate per check, in the macOS sandbox "
                f"with no network and no shell, {TIMEOUT}s per process.")
+# What QA Plan classifies each check against, before any code exists.
+RUNTIME = ("`python3 <entrypoint.py> <args...>` with optional stdin, run by the host on a fresh copy "
+           "of the candidate in an offline macOS sandbox with only the Python standard library: no "
+           "shell, network, installed packages, browser, database server, other service, or person.")
 SUMMARY = {
     "PASS": "Every planned check ran against this exact candidate and passed.",
     "CHANGES_REQUIRED": "A planned check failed when run against this candidate.",
@@ -162,12 +167,51 @@ def request_mapping(failure, plan, design, qa_plan, proposal, *, decide, profile
     return parse_mapping(raw, len(checks), set(files))
 
 
+def source_problems(proposal):
+    """Why this candidate gives QA Verify nothing to run, or []. It needs at least
+    one non-empty Python file, and every Python file must parse. Parsing never runs it."""
+    problems, runnable = [], False
+    for file in proposal["files"]:
+        if not file["path"].endswith(".py"):
+            continue
+        try:
+            runnable |= bool(ast.parse(file["content"], file["path"]).body)
+        except SyntaxError as exc:
+            problems.append(f"{file['path']} does not parse as Python ({exc.msg}, line {exc.lineno})")
+        except (ValueError, RecursionError, MemoryError) as exc:
+            problems.append(f"{file['path']} does not parse as Python ({type(exc).__name__})")
+    if not runnable and not problems:
+        paths = ", ".join(file["path"] for file in proposal["files"][:20])
+        problems.append("it has no non-empty Python source file for `python3 <file>.py` to run, only: "
+                        f"{paths}. Return the complete implementation of the approved plan and "
+                        "design, not only configuration")
+    return problems
+
+
 def unavailable():
     """Why nothing can run here, or None. There is no fallback to the host shell."""
     if os.getenv("LAB_AGENT_SHELL") == "0":
         return "Shell commands are disabled (LAB_AGENT_SHELL=0)."
     if not sandbox.available():
         return "The macOS sandbox is not available here."
+    return None
+
+
+def runtime_problem(check_stop=lambda: None):
+    """Why python3 cannot start in the offline sandbox here, or None. Its scratch
+    folder is never a candidate copy."""
+    blocked = unavailable()
+    if blocked:
+        return blocked
+    with tempfile.TemporaryDirectory(prefix="lab-qa-runtime-") as tmp:
+        (Path(tmp) / "runtime").mkdir()
+        try:
+            check_stop()
+            code, _, err = _process(["python3", "-I", "-S", "-c", "pass"], Path(tmp) / "runtime")
+        except OSError as exc:
+            code, err = 1, str(exc)
+    if code != 0:
+        return "Python 3 could not start in the sandbox: " + (err.strip()[:200] or f"exit {code}")
     return None
 
 
@@ -232,19 +276,10 @@ def verify(failure, plan, design, qa_plan, proposal, *, decide, profile, check_s
     CHANGES_REQUIRED, for the Implementer; anything that could not run is
     NOT_RUN, which no revision can fix, so it stops the run."""
     mappings = request_mapping(failure, plan, design, qa_plan, proposal, decide=decide, profile=profile)
-    blocked = unavailable()
+    blocked = runtime_problem(check_stop) if any(m["supported"] for m in mappings) else None
     results = []
     with tempfile.TemporaryDirectory(prefix="lab-qa-verify-") as tmp:
         root = Path(tmp)
-        if not blocked and any(m["supported"] for m in mappings):
-            (root / "runtime").mkdir()
-            try:
-                check_stop()
-                code, _, err = _process(["python3", "-I", "-S", "-c", "pass"], root / "runtime")
-            except OSError as exc:
-                code, err = 1, str(exc)
-            if code != 0:
-                blocked = "Python 3 could not start in the sandbox: " + (err.strip()[:200] or f"exit {code}")
         for mapping, check in zip(mappings, qa_plan["checks"]):
             check_stop()
             row = {"check_index": mapping["check_index"], "criterion_id": check["criterion_id"],

@@ -73,7 +73,7 @@ def parse_files(raw):
     return data
 
 
-def implement(_failure, goal, plan, design, qa_plan, *reports, decide, profile=None):
+def implement(failure, goal, plan, design, qa_plan, *reports, decide, profile=None):
     profile = profile or job_profile("implement")
     implementation_request = json.dumps({
         "goal": goal,
@@ -83,11 +83,15 @@ def implement(_failure, goal, plan, design, qa_plan, *reports, decide, profile=N
         "qa_plan": qa_plan,
         # Advice from specialists, or review feedback on a rejected draft; it never widens the approved scope.
         **({"specialist_advice": reports} if reports else {}),
+        # Why the previous answer was rejected (malformed or incomplete), on a retry.
+        **({"prior_failure": str(failure).split(" (request ID:", 1)[0]} if failure is not None else {}),
     })
+    retry = (" Your previous answer was rejected: fix prior_failure while still meeting every "
+             "approved requirement." if failure is not None else "")
     raw = decide(
         profile.instructions(),
         "Propose file paths and file contents for the approved product below. "
-        "Each path must be relative, inside the project, and contain no '..' segment.\n\n"
+        "Each path must be relative, inside the project, and contain no '..' segment." + retry + "\n\n"
         + implementation_request,
         response_format=FILE_FORMAT,
         model=agent_model(profile, "LAB_IMPLEMENTER_MODEL"), stage=profile.role,

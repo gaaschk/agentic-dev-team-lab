@@ -15,7 +15,7 @@ from team_agents.model_config import agent_model
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_manager_agent import (
     available_slots, check, policy_reviewer, project_plan, step_ranks)
-from team_agents.qa_verify import verify
+from team_agents.qa_verify import RUNTIME, source_problems, verify
 from team_agents.reviewer_agent import REVIEW_FORMAT, parse_review, review_artifacts, reviewed_preview
 from team_agents.role_agents import run as run_agent
 
@@ -82,6 +82,22 @@ def revising(action, checker, budget):
                 "checker": checker.name, "attempt": used[0], "failures": failures,
                 "rejected_files": proposal["files"]}})
             failure = None
+
+    return run
+
+
+def runnable(action):
+    """QA Verify can only run Python source, so a handoff without it (configuration
+    only, empty, or unparseable Python) is incomplete, never complete. It is refused
+    before QA Verify and retried under the run's recovery policy, with the exact
+    reason handed back to the Implementer alongside the unchanged requirements."""
+    def run(failure, *inputs):
+        proposal = action(failure, *inputs)
+        problems = source_problems(proposal)
+        if problems:
+            raise RetryableAgentError("Incomplete implementation handoff, not sent to QA Verify: "
+                                      + "; ".join(problems) + ".")
+        return proposal
 
     return run
 
@@ -158,7 +174,8 @@ def assemble(team_plan, *, decide, review, artifact_runner=run_agent, roster=Non
     check(team_plan, slots=available_slots(roster), jobs=JOBS, roster=roster,
           independent=INDEPENDENT, checker=checker)
     team = {job: roster[key] for job, key in team_plan["assignments"].items()}
-    release = release_workflow(decide=decide, review=review, artifact_runner=artifact_runner, team=team)
+    release = release_workflow(decide=decide, review=review, artifact_runner=artifact_runner, team=team,
+                               runtime=RUNTIME)
     steps = team_plan["steps"]
     ranks = step_ranks(steps)
     retest = next((s for s in steps if s["type"] == "check" and s["inputs"] == ["proposal"]), None)
@@ -175,6 +192,8 @@ def assemble(team_plan, *, decide, review, artifact_runner=run_agent, roster=Non
         job = getattr(node, "job", None)
         if feeds.get(job):
             node = replace(node, inputs=node.inputs + feeds[job])
+        if job == "implement":
+            node = replace(node, action=runnable(node.action))
         if job == "implement" and retest:
             node = replace(node, action=revising(node.action, checker, retest["budget"]),
                            note=f"Revises against {checker.name} with its real failures; {budget_note}")
