@@ -17,8 +17,8 @@ STEP_TYPES = {
     "prototype": "The agent proposes a throwaway file preview to retire uncertainty before plan, "
                  "reading only goal or earlier pre-plan steps. It is never reviewed, run, or "
                  "published; only a gate may take it as input, and that gate must feed plan.",
-    "gate": "A person accepts or rejects exactly one input; rejecting stops the run. It always asks "
-            "a person, even in autonomous runs. It may not read review or anything after it. "
+    "gate": "A person accepts or rejects exactly one input; rejecting stops the run. An "
+            "autonomous web run accepts it without asking, like every project approval. It may not read review or anything after it. "
             "Host step: agent must be empty.",
     "review": "The agent reviews the final exact proposal against the approved plan and design; its "
               "PASS is required to publish. Inputs must be exactly [\"proposal\"]. Reviews run one "

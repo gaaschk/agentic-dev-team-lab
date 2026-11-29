@@ -116,7 +116,7 @@ def _node(step, *, decide, review, roster, checker, budget_note):
     sid, kind, task, inputs = step["id"], step["type"], step["task"], tuple(step["inputs"])
     note = f"{step['pattern']}: {task}"
     if kind == "gate":
-        return Approval(inputs[0], sid, f"PM gate {sid} (always asks a person): accept {inputs[0]}? [y/N] ",
+        return Approval(inputs[0], sid, f"PM gate {sid}: accept {inputs[0]}? [y/N] ",
                         f"Stopped at gate {sid}. Nothing after it ran.", note=note)
     if kind == "check" and inputs == ("baseline",):
         return Step(f"{checker.name} on baseline", (), sid, partial(_baseline, checker=checker),

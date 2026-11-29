@@ -200,12 +200,13 @@ project_history = ProjectHistory()
 
 
 def make_approval_prompt(io, autonomous):
-    """Auto-approve the plan/design gates when autonomous mode is on; retries still ask."""
+    """Autonomous mode approves every project approval gate (team, plan, design,
+    and the Project Manager's gates) without asking; retries use their own prompt."""
 
     def prompt(text):
         io.check_stop()
-        if autonomous and text.startswith("Approve"):
-            io.emit(f"[autonomous] {text.strip()} y")
+        if autonomous:
+            io.emit(f"[autonomous] approved without asking: {text.strip()} y")
             return "y"
         return io.prompt(text)
 
@@ -630,7 +631,8 @@ PAGE = """
   <label><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
     (network errors, malformed answers) until the run-wide limit; Stop run ends it.
     Off: you decide each retry, or Operations does in an autonomous run.</label>
-  <label><input type="checkbox" id="autonomous"> Run autonomously (auto-approve plan &amp; design gates)</label>
+  <label><input type="checkbox" id="autonomous"> Run autonomously (no project approval prompts: team, plan, design, and
+    Project Manager gates are approved for you; checks and reviews still apply)</label>
   <label>Write outputs to (optional, e.g. ./runs):
     <input type="text" id="output_dir" placeholder="leave blank to not write files">
   </label>
