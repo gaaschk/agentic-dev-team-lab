@@ -19,8 +19,8 @@ from team_agents.reviewer_agent import ask_agent_reviewer
 from team_agents.sdlc_catalog import VERSION
 from team_agents.workbench import agent_stages
 from tests.test_plan_release import DESIGN, PLAN, PROPOSAL
-from tests.test_qa_agent import QA_PLAN
-from workflows.managed import ManagedRelease, assemble, describe, security_review
+from tests.test_qa_agent import NOT_MAPPED, QA_PLAN
+from workflows.managed import QA_VERIFY_NOTE, ManagedRelease, assemble, describe, security_review
 from workflows.release import INDEPENDENT, JOBS, release_workflow
 from workflows.runner import Step, run
 
@@ -107,6 +107,7 @@ class FakeTeam:
         name = response_format["json_schema"]["name"]
         return {"managed_release_plan": json.dumps(self.pm_plan),
                 "implementation_files": json.dumps(PROPOSAL),
+                "qa_verify_mapping": json.dumps(NOT_MAPPED),
                 "specialist_report": json.dumps(REPORT)}[name]
 
     def artifacts(self, *, role, stage, output_format, model, **_):
@@ -150,9 +151,10 @@ class ManagedTeamTests(TestCase):
         nodes = assemble(plan, decide=None, review=None)
         profiles = load_profiles()
         names = [node.name for node in nodes if isinstance(node, Step)]
-        self.assertEqual(names, [profiles["ceo"].role, "Product Lead", "Architect", "QA",
+        self.assertEqual(names, [profiles["ceo"].role, "Product Lead", "Architect", "QA — QA Plan",
                                  profiles["cso"].role, profiles["debugger"].role,
-                                 "Implementer", "Reviewer", "Security Review", profiles["sre"].role])
+                                 "Implementer", "QA — QA Verify", "Reviewer", "Security Review",
+                                 profiles["sre"].role])
         architect = next(node for node in nodes if getattr(node, "job", None) == "design")
         self.assertIn("discovery_1", architect.inputs)
 
@@ -180,8 +182,9 @@ class ManagedTeamTests(TestCase):
         product_plan(None, "g", state["discovery_1"], decide=None, artifact_runner=runner)
         self.assertEqual(seen["brief"]["specialist_advice"], (REPORT,))
         decide_files = lambda role, task, **kw: seen.update(impl=task) or json.dumps(PROPOSAL)
-        implement(None, "g", {}, {}, REPORT, decide=decide_files)
+        implement(None, "g", {}, {}, QA_PLAN, REPORT, decide=decide_files)
         self.assertIn('"specialist_advice"', seen["impl"])
+        self.assertIn('"qa_plan"', seen["impl"])
 
     def test_a_security_blocker_ends_the_run_without_a_retry(self):
         calls = []
@@ -228,15 +231,17 @@ class DynamicIdentityTests(TestCase):
             {"step": 5, "kind": "agent", "reason": "staff assignment", "name": "Architect",
              "job": "design", "agent": "architect"},
             {"step": 6, "kind": "gate", "reason": "approval gate", "name": "Human approval of the design"},
-            {"step": 7, "kind": "agent", "reason": "staff assignment", "name": "QA",
+            {"step": 7, "kind": "agent", "reason": "staff assignment", "name": "QA — QA Plan",
              "job": "qa_plan", "agent": "qa"},
             {"step": 8, "kind": "agent", "reason": "composed step", "name": "Chief Security Officer",
              "job": "assurance_1", "agent": "cso", "note": "direct_delivery: Advise as cso."},
             {"step": 9, "kind": "agent", "reason": "staff assignment", "name": "Implementer",
              "job": "implement", "agent": "implementer"},
-            {"step": 10, "kind": "check", "reason": "staff assignment", "name": "Independent Auditor",
+            {"step": 10, "kind": "check", "reason": "staff assignment (QA Plan seat)",
+             "name": "QA — QA Verify", "job": "qa_verify", "agent": "qa", "note": QA_VERIFY_NOTE},
+            {"step": 11, "kind": "check", "reason": "staff assignment", "name": "Independent Auditor",
              "job": "review", "agent": "auditor"},
-            {"step": 11, "kind": "check", "reason": "policy check", "name": "Security Review",
+            {"step": 12, "kind": "check", "reason": "policy check", "name": "Security Review",
              "job": "security_review", "agent": "cso"},
         ]
         self.assertEqual(shown, [expected])  # shown at the team approval, before any delivery
@@ -253,7 +258,8 @@ class DynamicIdentityTests(TestCase):
             quiet_run(nodes, state)
         stages = [call[0] for call in fake.calls]
         self.assertEqual(stages[1:], ["Product Lead", "Architect", "QA", "Chief Security Officer",
-                                      "Implementer", "Independent Auditor", "Chief Security Officer"])
+                                      "Implementer", "QA — QA Verify", "Independent Auditor",
+                                      "Chief Security Officer"])
         _, role, model = fake.calls[-2]
         self.assertIn("meticulous auditor", role)
         self.assertIn("the contract wins", role)
@@ -297,7 +303,8 @@ class DynamicIdentityTests(TestCase):
         plan = checked(team({"review": "project_manager", "qa_plan": "operations"}))
         nodes = assemble(plan, decide=None, review=None)
         jobs = {node.job: node.name for node in nodes if isinstance(node, Step)}
-        self.assertEqual((jobs["review"], jobs["qa_plan"]), ("Project Manager", "Operations"))
+        self.assertEqual((jobs["review"], jobs["qa_plan"], jobs["qa_verify"]),
+                         ("Project Manager", "Operations — QA Plan", "Operations — QA Verify"))
         planning = ManagedRelease(decide=None, review=None).planning()
         self.assertNotIn(planning[0].name, jobs.values())
 

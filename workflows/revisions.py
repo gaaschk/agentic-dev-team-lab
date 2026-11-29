@@ -34,6 +34,9 @@ def run_delivery(nodes, initial, *, revise=None, **controls):
             verdict = state[node.output].get("verdict")
             if verdict == "PASS":
                 continue
+            if verdict == "NOT_RUN":  # no revision can make a missing runtime or unsupported check pass
+                raise SystemExit(f"{node.name}: a required check could not run (NOT_RUN). "
+                                 "Nothing was published.")
             if verdict != "CHANGES_REQUIRED":
                 raise SystemExit(f"No valid verdict from {node.name}. Nothing was published.")
             if revise is None or "proposal" not in state:

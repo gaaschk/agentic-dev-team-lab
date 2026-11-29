@@ -36,7 +36,8 @@ RANKS = {"goal": 0, "baseline": 0, "approved_plan": 1, "approved_design": 2, "qa
 FEEDS = {"plan": 0, "design": 1, "implement": 3}
 LIMITS = {"steps": 8, "inputs": 4, "budget": 3, "task": 800, "reason": 600,
           "rationale": 1500, "tradeoffs": 1000}
-RESERVED = {*RANKS, "plan", "design", "implement", "security_review", "team_plan", "approved_team"}
+RESERVED = {*RANKS, "plan", "design", "implement", "qa_verify", "security_review", "team_plan",
+            "approved_team"}
 STEP_ID = re.compile(r"[a-z][a-z0-9_]{0,23}\Z")
 
 
@@ -329,7 +330,8 @@ def project_plan(failure, goal, *, decide, profile, jobs, roster, independent, c
         "with a reason tied to this brief; at least one must be used. Knowledge-only patterns can "
         "only be rejected or deferred. Assign one roster agent to every release job; the defaults "
         "are suggestions. The jobs always run in order with their approvals: plan, human approval, "
-        "design, human approval, qa_plan, implement, review. Add steps only where a used pattern "
+        "design, human approval, qa_plan, implement, QA Verify (by the qa_plan agent), review. "
+        "Add steps only where a used pattern "
         "needs them, each from that pattern's recipe; an empty steps array is valid. A step's "
         "inputs come from goal, approved_plan, approved_design, qa_plan, proposal, review, "
         + ("baseline, " if checker is not None and checker.baseline is not None else "")

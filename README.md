@@ -24,17 +24,22 @@ python3 -B plan_release.py --example reading-list
 
 1. The **Product Lead** reads your brief and proposes release scope and acceptance criteria.
 2. After you approve the plan, the **Architect** proposes a design. Approve it separately.
-3. **QA** reads the approved scope, numbered acceptance criteria, and public
+3. **QA Plan**: QA reads the approved scope, numbered acceptance criteria, and public
    interface, but not the implementation. It proposes at least one black-box
    check per criterion: setup, action, and observable expected result.
-4. The **Implementer** proposes a structured list of files (path and content each),
-   validated so every path is relative and can't escape the output location.
-5. The **Reviewer** reads the exact proposal and approved criteria and reports code blockers.
+4. The **Implementer** gets the approved plan, design, and the QA plan, and proposes a
+   structured list of files (path and content each), validated so every path is
+   relative and can't escape the output location.
+5. **QA Verify** (web UI only, see below): the host runs the QA plan's checks on
+   the exact candidate.
+6. The **Reviewer** reads the exact proposal and approved criteria and reports code blockers.
 
-QA plans are **not test results**. The generic workflow never runs model-proposed
-commands or code. Actual pass/fail evidence must come from a separately wired,
-deterministic check. The [reading-list example](examples/reading_list/README.md)
-shows that separation with its own sandboxed runner and execution approval.
+A QA plan is **not a test result**. The CLI and the `openai`/`crewai` runtimes
+are previews: they never run model-proposed commands or code, so they have no
+QA Verify step. In the web UI, QA Verify produces real pass/fail evidence under
+the narrow limits described in [QA Verify](#qa-verify). The
+[reading-list example](examples/reading_list/README.md) has its own sandboxed
+runner and execution approval.
 
 The baseline runner is linear, synchronous, and in memory. It doesn't save
 checkpoints or resume after the process exits. No agent decides whether to
@@ -98,10 +103,53 @@ either check is skipped with a logged reason instead of written anywhere.
 
 ### Previous projects and revisions
 
-When automatic retries are on and a quality review requests changes, the
-Implementer gets the rejected draft and review findings. It revises, and the
-revised candidate goes through fresh checks. Earlier approved planning is
-kept. Approval rejections and policy blocks still stop the run.
+When automatic retries are on and a quality review or QA Verify requests changes, the
+Implementer gets the rejected draft and the findings (for QA Verify, the real
+process results). It revises, and the revised candidate goes through fresh
+checks. Earlier approved planning is kept. Approval rejections, policy blocks,
+and a QA Verify `NOT_RUN` still stop the run.
+
+### QA Verify
+
+Every web UI run verifies the candidate right after the Implementer, before
+any review, and nothing is published unless it passes. The agent in the
+`qa_plan` seat does it; there is no extra seat to staff. The pipeline shows
+the two stages as `<agent> — QA Plan` and `<agent> — QA Verify`.
+
+1. The QA agent maps every planned check, by its index, to Python command-line
+   runs of the candidate: a relative `.py` entrypoint from the candidate,
+   arguments, optional stdin, the expected exit code, and one or more stdout
+   assertions (`equals`, `contains`, `not_contains`). It sees the approved
+   criteria and interface, the QA plan, and the candidate's file names, not
+   its contents. It can't change the checks. A check that can't be expressed
+   this way is marked unsupported, with a reason.
+2. The host runs each mapped check's invocations in order in a fresh,
+   disposable copy of the exact in-memory candidate, so state carries over
+   within a check but never between checks. Each invocation runs as
+   `python3 <entrypoint> <args>`, with no shell, in the macOS sandbox with **no
+   network**. It can read the system's tools and nothing else outside its copy:
+   not the shared workspace, your home folder, other project files, or local
+   services. It gets 10s per process, and any file it writes, stdout included,
+   is capped at 256 KB. The real exit codes and output decide the result.
+3. The result lists each check with its status and the real exit code,
+   stdout, and stderr:
+   - `PASS`: every check ran and passed.
+   - `CHANGES_REQUIRED`: a check really failed (wrong exit code, missing
+     output, or a timeout). This goes to the Implementer through the revision
+     loop above, within the run's usual limits.
+   - `NOT_RUN`: something couldn't run. The causes are a check marked
+     unsupported, `LAB_AGENT_SHELL=0`, no sandbox (for example off macOS),
+     `python3` unable to start inside it, or the copy couldn't be made.
+     `NOT_RUN` is never a pass. No revision can fix it, so the run stops with
+     nothing published.
+
+**Scope.** This covers only behavior visible from a Python CLI using the
+standard library. Nothing is installed, and there's no browser, database
+server, or other service, so checks that need those are reported `NOT_RUN`,
+never faked. `LAB_AGENT_SHELL=host` doesn't widen this: QA Verify never runs
+outside the sandbox. The mapping is a model's translation of the approved
+checks. The reviewer and the shown results let a person judge it, but the host
+can't prove that a mapping fully captures a check.
 
 **Previous projects** lists work started in the web UI after this feature
 was added. **Retry** starts a fresh run with the same brief and run options.
@@ -248,8 +296,8 @@ Manager's stage fails through the usual retry prompt, when:
 
 **Checkers.** A checker is host code supplied to a run (`ManagedRelease(checker=...)`), never
 named or written by a model. It reads the proposal's declarative files (JSON)
-and computes its result in host code. **No proposed code, shell command, or
-migration is ever executed.** When a run has a checker:
+and computes its result in host code. **A checker never executes proposed code,
+shell commands, or migrations.** (QA Verify, above, is separate.) When a run has a checker:
 
 1. Implement gets the checker's real failures and revises, up to the plan's budget.
 2. That budget counts every attempt in the run, so a retry or re-entry doesn't reset it.
@@ -351,7 +399,8 @@ is not a boundary. `sandbox-exec` is deprecated by Apple, though it still ships.
 (for example off macOS), the shell is off. `LAB_AGENT_SHELL=host` explicitly
 opts in to an **unsandboxed** shell with your full access to files and network;
 only variables ending in `_KEY`, `_TOKEN`, `_SECRET`, or `_PASSWORD` are held
-back from it.
+back from it. Both settings also govern QA Verify: `0` makes it `NOT_RUN`, and
+`host` does not apply to it. It always uses the offline sandbox.
 
 Each agent's title must be unique, since it names the agent's stage and memory.
 

@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 
 from examples.sdlc_fixtures import (BUG, FEATURE, MAPPING, MIGRATION, MIGRATION_CHECKER, SHIPPING,
                                     SHIPPING_CHECKER)
@@ -22,7 +23,7 @@ from team_agents.reviewer_agent import ask_agent_reviewer
 from team_agents.sdlc_catalog import PATTERNS, SOURCES, VERSION
 from tests.test_managed import DEFAULTS, PASS, REPORT
 from tests.test_plan_release import DESIGN, PLAN, PROPOSAL
-from tests.test_qa_agent import QA_PLAN
+from tests.test_qa_agent import NOT_MAPPED, QA_PLAN
 from workflows.managed import Checker, ManagedRelease, assemble, revising
 from workflows.release import INDEPENDENT, JOBS
 from workflows.runner import Step, run
@@ -95,7 +96,8 @@ class Team:
             return json.dumps(next(p for brief, p in PLANS.items() if json.dumps(brief) in task))
         if name == "implementation_files" and stage == "Implementer":
             return json.dumps(self.proposals.pop(0) if self.proposals else PROPOSAL)
-        return json.dumps({"implementation_files": PROPOSAL, "specialist_report": REPORT}[name])
+        return json.dumps({"implementation_files": PROPOSAL, "specialist_report": REPORT,
+                           "qa_verify_mapping": NOT_MAPPED}[name])
 
     def artifacts(self, *, stage, output_format, artifacts, **_):
         self.calls.append((stage, ""))
@@ -139,6 +141,7 @@ def drive(brief, team, checker=None, on_output=None, composed_gates="y"):
 
 
 PM, TEAM = "Project Manager — team plan", "gate: Approve this team? [y/N] "
+QA_PLAN_STEP, QA_VERIFY_STEP = "QA — QA Plan", "QA — QA Verify"
 PLAN_GATE, DESIGN_GATE = "gate: Approve this plan? [y/N] ", "gate: Approve this design? [y/N] "
 
 
@@ -151,14 +154,16 @@ class SameEntryDifferentBriefsTests(TestCase):
 
         self.assertEqual(bug_run[1], [
             PM, TEAM, "shipping rules check on baseline", "Product Lead", PLAN_GATE, "Architect",
-            DESIGN_GATE, "QA", "Implementer", "shipping rules check retest", "Reviewer"])
+            DESIGN_GATE, QA_PLAN_STEP, "Implementer", QA_VERIFY_STEP, "shipping rules check retest",
+            "Reviewer"])
         self.assertEqual(feature_run[1], [
             PM, TEAM, ROLE["ceo"], ROLE["design_explorer"],
             "gate: PM gate pick (always asks a person): accept sketch? [y/N] ", ROLE["spec_author"],
-            "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, "QA", "Implementer", "Reviewer"])
+            "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, QA_PLAN_STEP, "Implementer",
+            QA_VERIFY_STEP, "Reviewer"])
         self.assertEqual(migration_run[1], [
-            PM, TEAM, "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, ROLE["staff_engineer"], "QA",
-            "Implementer", "migration rehearsal retest",
+            PM, TEAM, "Product Lead", PLAN_GATE, "Architect", DESIGN_GATE, ROLE["staff_engineer"],
+            QA_PLAN_STEP, "Implementer", QA_VERIFY_STEP, "migration rehearsal retest",
             "gate: PM gate signoff (always asks a person): accept rehearsal? [y/N] ",
             ROLE["release_engineer"], "Reviewer"])
         for team in (bug, feature, migration):
@@ -254,7 +259,12 @@ class PublicationTests(TestCase):
                     write(name, result, rendered, ok)
                 return on_output
 
-            self.stopped = drive(brief, team, checker, on_output=writer, composed_gates=composed_gates)[3]
+            # These candidates are JSON data with no Python entrypoint; QA Verify has its own
+            # tests (test_qa_verify), so here it passes and the other gates decide.
+            passed = lambda *_a, **_k: {"verdict": "PASS", "checks": []}
+            with patch("workflows.managed.verify", passed):
+                self.stopped = drive(brief, team, checker, on_output=writer,
+                                     composed_gates=composed_gates)[3]
             published = run_dir / "implementation" / path
             return published.read_text() if published.exists() else None, (run_dir / "draft").exists()
 
