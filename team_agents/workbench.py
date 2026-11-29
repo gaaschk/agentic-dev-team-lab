@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from . import sandbox
+from .agent_retry import RunStopped
 from .implementer_agent import is_safe_relative_path
 from .profiles import load_profiles
 
@@ -337,6 +338,8 @@ class Team:
             step, observations = bench.loop(self._ask(stage, self.models[stage]), role, context,
                                             fmt=PREP_FORMAT, emit=self.emit, label=stage,
                                             require="run_command" if verify else None)
+        except RunStopped:
+            raise
         except (SystemExit, Exception) as exc:
             self.memory_down = True
             self.emit(f"[{stage}] Skipped memory check ({exc}); memory is off for the rest of this run.")
@@ -374,6 +377,8 @@ class Team:
                     fmt=REFLECT_FORMAT, emit=self.emit, label=stage, require="write_file")
                 if not used(observations, "write_file"):
                     self.emit(f"[{stage}] Recorded nothing to memory this run.")
+            except RunStopped:
+                raise
             except (SystemExit, Exception) as exc:
                 self.memory_down = True
                 self.emit(f"[{stage}] Couldn't record lessons ({exc}); skipping the rest.")

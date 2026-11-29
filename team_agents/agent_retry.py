@@ -12,6 +12,11 @@ class TransientTimeout(RetryableAgentError):
     retry automatically, and only for a stage explicitly marked safe to repeat."""
 
 
+class RunStopped(SystemExit):
+    """A person pressed Stop. Never retried, and never swallowed by a catch-all
+    that keeps the run going: re-raise it wherever SystemExit is caught."""
+
+
 class AgentRetry:
     def __init__(self, *, prompt=None, emit=None, auto_retries=0, ask_again=False):
         self.retry_all = False
