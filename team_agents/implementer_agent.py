@@ -73,13 +73,15 @@ def parse_files(raw):
     return data
 
 
-def implement(_failure, goal, plan, design, *reports, decide, profile=None):
+def implement(_failure, goal, plan, design, qa_plan, *reports, decide, profile=None):
     profile = profile or job_profile("implement")
     implementation_request = json.dumps({
         "goal": goal,
         "approved_plan": plan,
         "approved_design": design,
-        # Advice from specialists; it never widens the approved scope.
+        # The black-box checks QA will hold the result to; not a widening of scope.
+        "qa_plan": qa_plan,
+        # Advice from specialists, or review feedback on a rejected draft; it never widens the approved scope.
         **({"specialist_advice": reports} if reports else {}),
     })
     raw = decide(

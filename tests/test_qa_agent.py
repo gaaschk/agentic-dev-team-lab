@@ -15,6 +15,9 @@ QA_PLAN = {"checks": [{
     "action": "Save an item, restart the app, and list items.",
     "expected": "The original item is present.",
 }]}
+# A QA Verify answer that maps QA_PLAN's one check as unsupported: NOT_RUN, nothing executes.
+NOT_MAPPED = {"checks": [{"check_index": 1, "supported": False, "reason": "Needs a browser.",
+                          "invocations": []}]}
 
 
 class QAAgentTests(TestCase):

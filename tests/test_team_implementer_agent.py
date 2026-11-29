@@ -54,7 +54,13 @@ class ParseFilesTests(TestCase):
 class ImplementTests(TestCase):
     def test_returns_the_parsed_file_list(self):
         decide = Mock(return_value=json.dumps({"files": [{"path": "app.py", "content": "x"}]}))
-        result = implement(None, "goal", {"plan": 1}, {"design": 1}, decide=decide)
+        feedback = {"review_feedback": {"reviewer": "QA — QA Verify"}}
+        result = implement(None, "goal", {"plan": 1}, {"design": 1}, {"checks": ["c"]}, feedback,
+                           decide=decide)
         self.assertEqual(result, {"files": [{"path": "app.py", "content": "x"}]})
         self.assertEqual(decide.call_args.kwargs["stage"], "Implementer")
         self.assertIn("response_format", decide.call_args.kwargs)
+        # The QA plan has its own field; revision feedback stays with the other reports.
+        request = json.loads(decide.call_args.args[1].split("\n\n", 1)[1])
+        self.assertEqual(request["qa_plan"], {"checks": ["c"]})
+        self.assertEqual(request["specialist_advice"], [feedback])

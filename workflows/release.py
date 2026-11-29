@@ -21,7 +21,8 @@ from .runner import Approval, Step
 JOBS = {
     "plan": "Propose the smallest useful release plan with observable acceptance criteria; a human approves it.",
     "design": "Turn the approved plan into a concrete technical design; a human approves it.",
-    "qa_plan": "Plan black-box acceptance checks from the approved criteria before any code exists.",
+    "qa_plan": "Plan black-box acceptance checks from the approved criteria before any code exists; "
+               "in web runs, the same agent then maps them to checks the host runs on the candidate (QA Verify).",
     "implement": "Propose file paths and contents for the approved plan and design.",
     "review": "Review the exact proposal for blocking defects; the verdict gates publication.",
 }
@@ -73,11 +74,11 @@ def release_workflow(*, decide, review, artifact_runner=run_agent, team=None):
              job="design", agent=designer.key),
         Approval("design", "approved_design", "Approve this design? [y/N] ",
                  f"Stopped. {implementer.role} not called."),
-        Step(tester.role, ("approved_plan", "approved_design"), "qa_plan", qa,
+        Step(f"{tester.role} — QA Plan", ("approved_plan", "approved_design"), "qa_plan", qa,
              before="\nPlanning independent QA checks before implementation…\n",
              render=lambda result: pretty(result) + "\nQA plan only. No tests have run.",
              auto_retryable=True, job="qa_plan", agent=tester.key),
-        Step(implementer.role, ("goal", "approved_plan", "approved_design"), "proposal",
+        Step(implementer.role, ("goal", "approved_plan", "approved_design", "qa_plan"), "proposal",
              partial(implement, decide=decide, profile=implementer),
              before=f"\nAsking the {implementer.role} to propose file paths and contents…\n",
              render=pretty, auto_retryable=True, job="implement", agent=implementer.key),

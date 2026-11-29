@@ -395,7 +395,7 @@ def make_output_writer(run_dir, io, shared=None, nodes=(), preview=None, *, publ
                 if result["verdict"] == "PASS":
                     seen["passed"].add(job)
                 else:
-                    io.emit(f"[operations] {name} requires changes: the code stays in draft/.")
+                    io.emit(f"[operations] {name} returned {result['verdict']}: the code stays in draft/.")
             try:
                 write_stage_document(run_dir, name, result)
             except OSError as exc:
@@ -475,7 +475,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                                              keep_retrying=keep_retrying)
             # The roster is read once; the nodes approved with the team are the ones that run.
             managed = ManagedRelease(decide=team, review=partial(ask_agent_reviewer, decide=team),
-                                     artifact_runner=native_artifacts)
+                                     artifact_runner=native_artifacts, qa_decide=ops,
+                                     check_stop=io.check_stop)
             planning = managed.planning()
             def start_stage(name):  # between steps: nothing new starts after Stop
                 io.check_stop()

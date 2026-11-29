@@ -3,6 +3,8 @@ only its own workspace and the run's shared one, reach the internet but not
 this machine's local services, and sees none of the operator's credentials."""
 
 import os
+import shutil
+import signal
 from functools import lru_cache
 from pathlib import Path
 import subprocess
@@ -42,6 +44,13 @@ PROFILE = "\n".join((
     '(deny network-outbound (remote ip "localhost:*"))',
     "(allow mach-lookup " + " ".join(f'(global-name "{name}")' for name in _SERVICES) + ")",
 ))
+# QA gets an offline Python process, not a shell or permission to spawn children.
+OFFLINE_PROFILE = "\n".join(
+    [line for line in PROFILE.splitlines()
+     if not any(rule in line for rule in
+                ("system-socket", "network-outbound", "mach-lookup", "process-fork"))]
+    + ['(allow process-exec (literal (param "QA_PYTHON")))']
+)
 
 
 def _wrap(argv, own, shared, profile=PROFILE):
@@ -58,14 +67,12 @@ def available():
         return False
 
 
-def run(command, own, shared=None, *, timeout):
-    own = Path(own).resolve()
-    shared = Path(shared).resolve() if shared else own
+def _environment(own, shared):
     temp = own / ".tmp"
     temp.mkdir(exist_ok=True)
     developer = next((d for d in _DEVELOPER_DIRS if os.path.isdir(d)), "")
     # A fresh environment: nothing of the operator's is passed through.
-    env = {
+    return {
         # The developer tools come before /usr/bin, whose stand-ins need more access.
         "PATH": ":".join(filter(None, ["/opt/homebrew/bin", developer and f"{developer}/usr/bin",
                                        "/usr/bin", "/bin", "/usr/sbin", "/sbin"])),
@@ -73,5 +80,44 @@ def run(command, own, shared=None, *, timeout):
         "RUN_WORKSPACE": str(shared),
         **({"DEVELOPER_DIR": developer} if developer else {}),
     }
-    return subprocess.run(_wrap(["/bin/sh", "-c", command], own, shared), cwd=own, env=env,
+
+
+def run(command, own, shared=None, *, timeout):
+    own = Path(own).resolve()
+    shared = Path(shared).resolve() if shared else own
+    return subprocess.run(_wrap(["/bin/sh", "-c", command], own, shared), cwd=own,
+                          env=_environment(own, shared),
                           capture_output=True, text=True, errors="replace", timeout=timeout)
+
+
+def run_offline(argv, own, *, stdin, stdout, stderr, timeout):
+    """Exec argv directly (no shell) with no network, reading and writing only own
+    and its sidecar own.home, which holds HOME and TMPDIR so own stays exact.
+    stdout/stderr are open files outside own. Returns the exit code; on a timeout,
+    the whole process group is killed and TimeoutExpired is raised."""
+    own = Path(own).resolve()
+    home = own.with_name(own.name + ".home")
+    home.mkdir(exist_ok=True)
+    env = _environment(home, own)
+    program = shutil.which(argv[0], path=env["PATH"])
+    if not program:
+        raise FileNotFoundError(f"{argv[0]} is not on the sandbox's PATH")
+    program = Path(program).resolve()
+    # The framework shim spawns the real interpreter; launch that binary directly.
+    embedded = program.parent.parent / "Resources/Python.app/Contents/MacOS/Python"
+    if embedded.is_file():
+        program = embedded.resolve()
+    command = _wrap([str(program), *argv[1:]], own, home, OFFLINE_PROFILE)
+    command[1:1] = ["-D", f"QA_PYTHON={program}"]
+    with subprocess.Popen(command, cwd=own,
+                          env=env, stdin=subprocess.PIPE, stdout=stdout,
+                          stderr=stderr, start_new_session=True) as process:
+        try:
+            process.communicate(stdin, timeout=timeout)
+            return process.returncode
+        finally:
+            try:  # anything it left running in the background goes too
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()

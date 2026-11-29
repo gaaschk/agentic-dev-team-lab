@@ -15,6 +15,7 @@ from team_agents.model_config import agent_model
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_manager_agent import (
     available_slots, check, policy_reviewer, project_plan, step_ranks)
+from team_agents.qa_verify import verify
 from team_agents.reviewer_agent import REVIEW_FORMAT, parse_review, review_artifacts, reviewed_preview
 from team_agents.role_agents import run as run_agent
 
@@ -30,6 +31,9 @@ _SECURITY_TASK = (
     "For each blocker give the file, the relevant expression, and the consequence. "
     "Return PASS with no blockers if there is none."
 )
+QA_VERIFY_NOTE = ("Runs the approved QA plan's checks as Python CLI processes on the exact candidate, "
+                  "in an offline sandbox. A failure goes back to implement; a check that cannot run "
+                  "is NOT_RUN and blocks publication.")
 
 
 @dataclass(frozen=True)
@@ -144,7 +148,8 @@ def _node(step, *, decide, review, roster, checker, budget_note):
     return Step(profile.role, inputs, sid, advise, note=note, **common)
 
 
-def assemble(team_plan, *, decide, review, artifact_runner=run_agent, roster=None, checker=None):
+def assemble(team_plan, *, decide, review, artifact_runner=run_agent, roster=None, checker=None,
+             qa_decide=None, check_stop=lambda: None):
     """Build the delivery run for a plan: each job by its assigned agent, and each
     composed step right after the last artifact it reads exists (the job order
     breaks ties, then the PM's order). Gates and checks are added, never removed.
@@ -174,6 +179,15 @@ def assemble(team_plan, *, decide, review, artifact_runner=run_agent, roster=Non
             node = replace(node, action=revising(node.action, checker, retest["budget"]),
                            note=f"Revises against {checker.name} with its real failures; {budget_note}")
         nodes.append(node)
+        if job == "implement":
+            # The QA Plan seat verifies; executing its checks is host code, never the model's.
+            tester = team["qa_plan"]
+            nodes.append(Step(f"{tester.role} — QA Verify",
+                              ("approved_plan", "approved_design", "qa_plan", "proposal"), "qa_verify",
+                              partial(verify, decide=qa_decide or decide, profile=tester, check_stop=check_stop),
+                              before="\nRunning the approved QA checks on the exact candidate…\n",
+                              render=pretty, auto_retryable=True, job="qa_verify", agent=tester.key,
+                              kind="check", note=QA_VERIFY_NOTE))
         if node.output == "review":
             reviewer = policy_reviewer(team_plan, roster)
             if reviewer:
@@ -197,6 +211,8 @@ def _reason(node):
         return "bootstrapped controller"
     if node.job == "security_review":
         return "policy check"
+    if node.job == "qa_verify":
+        return "staff assignment (QA Plan seat)"
     return "staff assignment" if node.job in JOBS else "composed step"
 
 
@@ -220,11 +236,13 @@ class ManagedRelease:
     """One run's frozen roster, checker, and nodes. The planning nodes and the
     delivery nodes previewed before team approval are the same objects that run."""
 
-    def __init__(self, *, decide, review, artifact_runner=run_agent, roster=None, checker=None):
+    def __init__(self, *, decide, review, artifact_runner=run_agent, roster=None, checker=None,
+                 qa_decide=None, check_stop=lambda: None):
         self.roster = load_profiles() if roster is None else roster
         self.controller = self.roster[default_agent("team_plan", self.roster)]
         self.decide, self.review, self.artifact_runner = decide, review, artifact_runner
         self.checker = checker
+        self.qa_decide, self.check_stop = qa_decide, check_stop
         self.proposed = None  # (raw PM plan, delivery nodes, execution order)
         self._planning = (
             # Named for the job too: the controller may also hold a delivery seat.
@@ -243,7 +261,7 @@ class ManagedRelease:
                             checker=self.checker)
         nodes = assemble(plan, decide=self.decide, review=self.review,
                          artifact_runner=self.artifact_runner, roster=self.roster,
-                         checker=self.checker)
+                         checker=self.checker, qa_decide=self.qa_decide, check_stop=self.check_stop)
         try:  # the exact run a person approves must be runnable as shown
             prepare(nodes, {"goal": goal})
         except ValueError as exc:
