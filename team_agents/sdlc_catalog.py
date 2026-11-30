@@ -5,9 +5,12 @@ actually run: "executable" (the host can build every step), "partial" (only the
 part named in `limits` runs), or "knowledge_only" (the PM may weigh or defer it,
 never select it). `steps` lists the registered step types a pattern may use."""
 
-VERSION = "2026-11.1"
+VERSION = "2026-11.2"
 
 SOURCES = {
+    "asdlc_spec": "https://asdlc.io/patterns/the-spec/",
+    "asdlc_pbi": "https://asdlc.io/patterns/the-pbi/",
+    "asdlc_gates": "https://asdlc.io/patterns/context-gates/",
     "anthropic_artifact_gates": "https://assets.claude.com/5f640b0ae71b855ddd9989d43952da707f62866f.pdf",
     "building_effective_agents": "https://www.anthropic.com/research/building-effective-agents",
     "scrum_guide": "https://scrumguides.org/scrum-guide.html",
@@ -18,6 +21,20 @@ SOURCES = {
 }
 
 PATTERNS = {
+    "spec_anchored_change": {
+        "support": "partial",
+        "limits": "The brief must supply the baseline spec and scoped change. The managed "
+                  "runtime does not fetch repositories or enforce spec/patch publication.",
+        "steps": ("advise",),
+        "summary": "Separate the lasting behavior contract from this run's delta; "
+                   "verify new behavior and preserved invariants.",
+        "fit": "A bounded change to an existing feature with an observable baseline contract.",
+        "poor_fit": "Greenfield exploration or an existing project with no trusted baseline context.",
+        "tradeoffs": "Makes continuity reviewable at the cost of maintaining one small living spec.",
+        "evidence": "The supplied baseline spec, a scoped delta, and separate evidence for new "
+                    "behavior and preserved behavior.",
+        "sources": ("asdlc_spec", "asdlc_pbi", "asdlc_gates"),
+    },
     "direct_delivery": {
         "support": "executable",
         "steps": ("advise",),

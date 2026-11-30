@@ -272,6 +272,7 @@ background only; they don't authorize any action.
 
 | Pattern | Support here | What runs |
 |---|---|---|
+| `spec_anchored_change` | partial | Baseline spec and scoped change supplied in the brief; the [reading-list pilot](examples/reading_list/README.md#asdlc-pilot-evolve-a-verified-baseline) independently checks continuity |
 | `direct_delivery` | executable | The jobs alone, plus optional advice |
 | `test_first_fix` | executable with a host checker | A check that must fail on the baseline, implement revising against the checker's real failures, and a retest |
 | `discovery_prototype` | executable | Advice, then a throwaway prototype that a person accepts at a gate before the plan job |

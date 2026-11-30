@@ -37,3 +37,37 @@ No inherited credentials and no fallback to unrestricted execution.
   artifact-reading Reviewer on two fixed examples, one of which is missing an
   import. Use `--runtime both` with the optional SDK installed to compare the
   same fixed candidates. Neither Reviewer runs either example.
+
+## ASDLC pilot: evolve a verified baseline
+
+This pilot separates an enduring [behavior spec](asdlc/spec.md) from a scoped
+[search change](asdlc/PBI-001.md). It is an example, not a hardcoded crew or a
+general repository importer.
+
+1. Use the managed web lab with the baseline spec as the brief. In this
+   example the contract is the two-file menu-driven Python CLI described in
+   the spec. Use only the published `implementation/` from a passing run.
+2. From the lab root, run the host-owned preparation command. It independently
+   tests the baseline under the macOS sandbox, then prints its fingerprint and
+   a complete second-run brief. Copy the `brief` value into the managed lab
+   to get a second candidate. Keep the original baseline unchanged.
+
+   ```sh
+   python3 -B -m examples.reading_list.asdlc_pilot prepare /path/to/baseline
+   ```
+
+3. Verify the published second candidate. The same harness rechecks both
+   snapshots, creates test data using the baseline, and checks title/author
+   search, no matches, and read-only behavior on the actual candidate. It
+   emits the source patch, updated spec, exact digests and requirement-level
+   results only if the checks pass.
+
+   ```sh
+   python3 -B -m examples.reading_list.asdlc_pilot verify /path/to/baseline /path/to/candidate --base-sha <baseline_sha256>
+   ```
+
+The module reads only the two contract files and executes private snapshots
+with synthetic data and no network. It does not change the inputs, publish to
+GitHub, or execute candidate-supplied test instructions. The PM's
+`spec_anchored_change` catalog entry is partial: the managed runner can reason
+from supplied context, while this separate harness performs pilot validation.
