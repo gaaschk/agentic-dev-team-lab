@@ -8,7 +8,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from team_agents.agent_retry import AgentRetry, RetryableAgentError, TransientTimeout
+from team_agents.agent_retry import (AgentRetry, LocalInferenceTimeout, RetryableAgentError,
+                                     TransientTimeout)
 from team_agents.model_config import resolve_model
 from team_agents.role_agents import run as native_artifacts
 from examples import EXAMPLES, load_brief
@@ -75,7 +76,7 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             error = SystemExit
         raise error(diagnostic(f"router returned HTTP {exc.code}")) from None
     except TimeoutError:
-        raise TransientTimeout(diagnostic("request timed out")) from None
+        raise LocalInferenceTimeout(diagnostic("request timed out")) from None
     except URLError as exc:
         if isinstance(exc.reason, TimeoutError):
             raise TransientTimeout(diagnostic("connection timed out")) from None

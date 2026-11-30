@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from team_agents.agent_retry import RetryableAgentError, TransientTimeout
+from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
 from team_agents.operations import FALLBACK_ATTEMPTS, MAX_FAILURES, Operations
 
 
@@ -185,12 +185,68 @@ class OperationsTests(TestCase):
         advisor.assert_not_called()
         self.assertEqual(ops.reroute, {})
 
+    def test_advisor_timeout_learns_p95_on_each_route(self):
+        now = [0.0]
+        times = iter([10, 18, 23, 25, 50, 10, 10])
+
+        def answer(*_args, **_kwargs):
+            now[0] += next(times)
+            return decision("keep")
+
+        advisor = Mock(side_effect=answer)
+        ops, _ = make(Mock(), advisor, clock=lambda: now[0])
+        with patch.dict(os.environ, {"LAB_OPERATIONS_MODEL": "smart-auto"}):
+            for _ in range(6):
+                self.assertEqual(ops.think({"situation": "slow_success"})["action"], "keep")
+            ops.switch("smart-auto", "smart-anthropic", "test")
+            ops.think({"situation": "slow_success"})
+        self.assertEqual([c.kwargs["timeout"] for c in advisor.call_args_list],
+                         [60, 60, 60, 60, 60, 68, 60])
+
+    def test_advisor_only_grows_for_local_deadlines_and_stays_bounded(self):
+        now = [0.0]
+        elapsed = iter([(60, TransientTimeout), (60, LocalInferenceTimeout),
+                        (80, LocalInferenceTimeout), (105, LocalInferenceTimeout),
+                        (120, LocalInferenceTimeout)])
+
+        def fail(*_args, **_kwargs):
+            seconds, error = next(elapsed)
+            now[0] += seconds
+            raise error("timeout")
+
+        advisor = Mock(side_effect=fail)
+        ops, _ = make(Mock(), advisor, clock=lambda: now[0])
+        for _ in range(5):
+            self.assertIsNone(ops.think({"situation": "call_failed"}))
+        self.assertEqual([c.kwargs["timeout"] for c in advisor.call_args_list],
+                         [60, 60, 80, 105, 120])
+
+    def test_advisor_tool_loop_shares_remaining_recovery_allowance(self):
+        now = [0.0]
+
+        def list_files(*_args, **kwargs):
+            now[0] += kwargs["timeout"]
+            return step("list_files")
+
+        advisor = Mock(side_effect=list_files)
+        ops, log = make(Mock(), advisor, clock=lambda: now[0])
+        ops.recovery_seconds = ops.recovery_limit - 75
+        self.assertIsNone(ops.think({"situation": "stage_failed"}))
+        self.assertEqual([c.kwargs["timeout"] for c in advisor.call_args_list], [60, 15])
+        self.assertIn("consultation time budget reached", log[-1])
+
     def test_slow_success_can_trigger_a_proactive_reroute(self):
-        times = iter([0, 0, 90, 100, 100, 101])
-        decide = Mock(return_value="ok")
+        now = [0.0]
+        durations = iter([90, 1])
+
+        def answer(*_args, **_kwargs):
+            now[0] += next(durations)
+            return "ok"
+
+        decide = Mock(side_effect=answer)
         advisor = Mock(return_value=decision("switch_route", "smart-anthropic"))
         ops = Operations(decide, advisor=advisor, routes=["smart-auto", "smart-anthropic"],
-                         emit=lambda t: None, sleep=lambda s: None, clock=lambda: next(times),
+                         emit=lambda t: None, sleep=lambda s: None, clock=lambda: now[0],
                          workspace=tempfile.mkdtemp(), shell=False)
         ops("r", "t", model="smart-auto")
         ops("r", "t", model="smart-auto")

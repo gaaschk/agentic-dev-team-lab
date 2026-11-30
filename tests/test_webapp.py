@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def _import_webapp():
@@ -444,6 +444,14 @@ class KeepRetryingAndStopTests(TestCase):
         thread = threading.Thread(target=go, daemon=True)
         thread.start()
         return thread, outcome
+
+    def test_runtime_passes_adaptive_advisor_timeout_to_router(self):
+        io = self.webapp.WebIO()
+        ask = Mock(return_value=_ops_decision("keep"))
+        ops, _, _ = self.webapp.build_runtime(io, True, ask=ask)
+        self.assertEqual(ops.think({"situation": "slow_success"})["action"], "keep")
+        self.assertEqual(ask.call_args.kwargs["stage"], "Operations")
+        self.assertEqual(ask.call_args.kwargs["timeout"], 60)
 
     def test_an_invalid_plan_is_retried_alone_even_with_operations_unavailable(self):
         from workflows.runner import Approval, Step, run
