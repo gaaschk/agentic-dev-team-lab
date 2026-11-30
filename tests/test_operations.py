@@ -162,6 +162,29 @@ class OperationsTests(TestCase):
             ops("r", "t", model="m")
         advisor.assert_not_called()
 
+    def test_subminute_latency_spike_is_scoped_and_does_not_call_the_advisor(self):
+        now = [0.0]
+        durations = iter([3, 4, 5, 9, 9, 7, 8, 12])
+
+        def decide(*_args, **_kwargs):
+            now[0] += next(durations)
+            return "ok"
+
+        advisor = Mock()
+        ops, log = make(decide, advisor, clock=lambda: now[0])
+        for stage, route in [
+            ("QA", "smart-auto"), ("QA", "smart-auto"), ("QA", "smart-auto"),
+            ("Review", "smart-auto"), ("QA", "smart-google"),
+            ("QA", "smart-auto"), ("QA", "smart-auto"), ("QA", "smart-auto"),
+        ]:
+            self.assertEqual(ops("role", "task", model=route, stage=stage), "ok")
+
+        self.assertEqual(log, [
+            "[operations] Latency spike: QA on smart-auto took 12s vs. 6s recent median.",
+        ])
+        advisor.assert_not_called()
+        self.assertEqual(ops.reroute, {})
+
     def test_slow_success_can_trigger_a_proactive_reroute(self):
         times = iter([0, 0, 90, 100, 100, 101])
         decide = Mock(return_value="ok")
