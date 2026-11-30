@@ -9,6 +9,8 @@ import json
 import os
 import sys
 import time
+from collections import defaultdict, deque
+from statistics import median
 from urllib.request import Request, urlopen
 
 from .agent_retry import RetryableAgentError, RunStopped
@@ -72,6 +74,7 @@ class Operations:
         self.memory_seconds = 0.0  # the part of recovery_seconds spent on memory steps
         self.recovery_limit = float(os.getenv("LAB_OPERATIONS_RECOVERY_SECONDS") or RECOVERY_SECONDS)
         self.history = []
+        self._latency_samples = defaultdict(lambda: deque(maxlen=4))
         self.reroute = {}  # failing route -> replacement, for the rest of the run
 
     def use_tool(self, step):
@@ -141,6 +144,18 @@ class Operations:
             model = self.reroute[model]
         return model
 
+    def _observe_latency(self, stage, route, seconds):
+        # Compare like calls within this run. A spike is diagnostic only; don't
+        # call the advisor or retry an otherwise successful request for it.
+        samples = self._latency_samples[stage, route]
+        if len(samples) >= 3 and seconds >= 5:
+            baseline = median(samples)
+            if seconds >= 2 * baseline:
+                self.emit(f"[operations] Latency spike: {stage} on {route} took "
+                          f"{seconds:g}s vs. {baseline:g}s recent median.")
+                return
+        samples.append(seconds)
+
     # --- the wrapped model call --------------------------------------------
 
     def __call__(self, role, task, *, model=None, stage="Model", **kwargs):
@@ -208,6 +223,7 @@ class Operations:
                 continue
             seconds = round(self.clock() - started, 1)
             self.history.append({"stage": stage, "route": route, "seconds": seconds, "outcome": "ok"})
+            self._observe_latency(stage, route, seconds)
             if attempt > 1:
                 self.think({"situation": "recovered", "stage": stage, "route": route,
                             "seconds": seconds, "attempts": attempt,

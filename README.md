@@ -191,6 +191,10 @@ override a real blocker or substitute for an approval.
 In the web UI, an **Operations agent** (`team_agents/operations.py`, prompt in
 `team_agents/roles/operations.md`, model via `LAB_OPERATIONS_MODEL`) handles runtime
 problems by reasoning about them, not by following a fixed rule.
+It also logs successful calls that take at least five seconds and twice the
+recent median, after at least three successful calls on the same stage and
+route. This alert alone does not retry the call, change the route, or consult
+the Operations model.
 
 **Interactive runs (Autonomous unchecked)** keep the behavior above, plus one
 automatic retry per run for a genuine timeout on a stage marked
