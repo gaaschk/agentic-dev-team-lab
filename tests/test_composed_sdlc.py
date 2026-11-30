@@ -23,7 +23,7 @@ from team_agents.reviewer_agent import ask_agent_reviewer
 from team_agents.sdlc_catalog import PATTERNS, SOURCES, VERSION
 from tests.test_managed import DEFAULTS, PASS, REPORT
 from tests.test_plan_release import DESIGN, PLAN, PROPOSAL
-from tests.test_qa_agent import NOT_MAPPED, QA_PLAN
+from tests.test_qa_agent import NOT_MAPPED, RUNNABLE_QA_PLAN
 from workflows.managed import Checker, ManagedRelease, assemble, revising
 from workflows.release import INDEPENDENT, JOBS
 from workflows.runner import Step, run
@@ -32,7 +32,9 @@ ROLE = {key: profile.role for key, profile in load_profiles().items()}
 
 
 def files(path, data):
-    return {"files": [{"path": path, "content": json.dumps(data)}]}
+    # Managed runs need Python source for QA Verify; the host checkers read only the JSON file.
+    return {"files": [{"path": path, "content": json.dumps(data)},
+                      {"path": "show.py", "content": f"print(open({path!r}).read())"}]}
 
 
 GOOD_RULES = files(SHIPPING, {"fee_cents": 500, "free_from_cents": 5000})
@@ -107,7 +109,7 @@ class Team:
         if name == "release_plan":
             self.plan_briefs.append(deepcopy(artifacts["brief"].value))
         return {"release_plan": json.dumps(PLAN), "technical_design": json.dumps(DESIGN),
-                "qa_test_plan": json.dumps(QA_PLAN), "review_verdict": PASS}[name]
+                "qa_runtime_test_plan": json.dumps(RUNNABLE_QA_PLAN), "review_verdict": PASS}[name]
 
     def review(self):
         return partial(ask_agent_reviewer, decide=self.decide, artifact_runner=self.artifacts)

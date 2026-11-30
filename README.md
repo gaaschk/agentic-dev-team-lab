@@ -116,6 +116,28 @@ any review, and nothing is published unless it passes. The agent in the
 `qa_plan` seat does it; there is no extra seat to staff. The pipeline shows
 the two stages as `<agent> — QA Plan` and `<agent> — QA Verify`.
 
+Before any of that, three host checks stop work that could never pass:
+
+- **Runtime preflight.** A web run isn't started if QA Verify can't run on
+  this host (`LAB_AGENT_SHELL=0`, no macOS sandbox, or `python3` unable to
+  start inside it).
+- **Feasibility, before the Implementer.** In the same QA Plan call, the QA
+  agent classifies every planned check as `host_runnable`,
+  `unsupported_runtime` (needs a browser, network, database server, installed
+  package, or other service), or `manual_evidence` (needs a person's
+  judgment, clickthrough, or sign-off), with a reason for anything not
+  runnable. If any check isn't `host_runnable`, the run stops before the
+  Implementer and lists each blocked check and why. Checks aren't dropped,
+  weakened, turned into optional notes, or retried unchanged. You change the
+  approved plan, or run it where those checks are supported. The CLI preview
+  (`plan_release.py`) doesn't classify, so its QA plan is unchanged.
+- **Runnable source, before QA Verify.** A handoff with no non-empty `.py`
+  file (configuration only, for example), or with a `.py` file that doesn't
+  parse, is incomplete. It never reaches QA Verify. The host parses the
+  Python without running it. The Implementer step fails as a recoverable
+  error under the run's usual retry policy, and the retry gets the exact
+  reason as `prior_failure` along with the original request.
+
 1. The QA agent maps every planned check, by its index, to Python command-line
    runs of the candidate: a relative `.py` entrypoint from the candidate,
    arguments, optional stdin, the expected exit code, and one or more stdout
@@ -143,10 +165,12 @@ the two stages as `<agent> — QA Plan` and `<agent> — QA Verify`.
      `NOT_RUN` is never a pass. No revision can fix it, so the run stops with
      nothing published.
 
-**Scope.** This covers only behavior visible from a Python CLI using the
-standard library. Nothing is installed, and there's no browser, database
-server, or other service, so checks that need those are reported `NOT_RUN`,
-never faked. `LAB_AGENT_SHELL=host` doesn't widen this: QA Verify never runs
+**Scope.** Supported: projects whose every approved check is visible from a
+Python CLI using only the standard library, on macOS with the offline sandbox.
+Not supported: web or browser UIs, HTTP APIs, database servers, installed
+dependencies, other services, and acceptance that needs a person's evidence.
+Plans that need those are blocked before implementation, as above. A check
+that still turns out unrunnable at QA Verify is reported `NOT_RUN`, never faked. `LAB_AGENT_SHELL=host` doesn't widen this: QA Verify never runs
 outside the sandbox. The mapping is a model's translation of the approved
 checks. The reviewer and the shown results let a person judge it, but the host
 can't prove that a mapping fully captures a check.
@@ -402,8 +426,9 @@ is not a boundary. `sandbox-exec` is deprecated by Apple, though it still ships.
 (for example off macOS), the shell is off. `LAB_AGENT_SHELL=host` explicitly
 opts in to an **unsandboxed** shell with your full access to files and network;
 only variables ending in `_KEY`, `_TOKEN`, `_SECRET`, or `_PASSWORD` are held
-back from it. Both settings also govern QA Verify: `0` makes it `NOT_RUN`, and
-`host` does not apply to it. It always uses the offline sandbox.
+back from it. Both settings also govern QA Verify: `0` stops web runs from
+starting (the runtime preflight), and `host` does not apply to it. It always
+uses the offline sandbox.
 
 Each agent's title must be unique, since it names the agent's stage and memory.
 

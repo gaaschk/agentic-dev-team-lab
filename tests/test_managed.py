@@ -19,7 +19,7 @@ from team_agents.reviewer_agent import ask_agent_reviewer
 from team_agents.sdlc_catalog import VERSION
 from team_agents.workbench import agent_stages
 from tests.test_plan_release import DESIGN, PLAN, PROPOSAL
-from tests.test_qa_agent import NOT_MAPPED, QA_PLAN
+from tests.test_qa_agent import NOT_MAPPED, QA_PLAN, RUNNABLE_QA_PLAN
 from workflows.managed import QA_VERIFY_NOTE, ManagedRelease, assemble, describe, security_review
 from workflows.release import INDEPENDENT, JOBS, release_workflow
 from workflows.runner import Step, run
@@ -113,7 +113,7 @@ class FakeTeam:
     def artifacts(self, *, role, stage, output_format, model, **_):
         self.calls.append((stage, role, model))
         return {"release_plan": json.dumps(PLAN), "technical_design": json.dumps(DESIGN),
-                "qa_test_plan": json.dumps(QA_PLAN),
+                "qa_test_plan": json.dumps(QA_PLAN), "qa_runtime_test_plan": json.dumps(RUNNABLE_QA_PLAN),
                 "review_verdict": PASS}[output_format["json_schema"]["name"]]
 
     def review(self):

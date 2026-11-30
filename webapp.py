@@ -29,6 +29,7 @@ from team_agents.markdown import render_document, to_html
 from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_history import ProjectHistory
+from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
@@ -273,6 +274,10 @@ def operations_preflight():
             pass
     except OSError as exc:
         return f"[operations] Can't reach the Smart AI Router at {host}:{port} ({exc})."
+    # Every web run ends in QA Verify; without its runtime nothing could pass, so start nothing.
+    blocked = qa_runtime_problem()
+    if blocked:
+        return f"[operations] QA Verify cannot run on this host: {blocked} No run was started."
     return None
 
 
