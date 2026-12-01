@@ -1,0 +1,41 @@
+[
+  {
+    "name": "Draft is visible after restart",
+    "owners": ["draft", "status", "cli"],
+    "invocations": [
+      {"entrypoint": "loan.py", "args": ["draft", "Casey", "35000"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]},
+      {"entrypoint": "loan.py", "args": ["status", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]}
+    ]
+  },
+  {
+    "name": "Replay is idempotent across restarts",
+    "owners": ["draft", "submit", "status", "cli"],
+    "invocations": [
+      {"entrypoint": "loan.py", "args": ["draft", "Taylor", "42000"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]},
+      {"entrypoint": "loan.py", "args": ["submit", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "SUBMITTED 1"}]},
+      {"entrypoint": "loan.py", "args": ["submit", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "ALREADY_SUBMITTED 1"}]},
+      {"entrypoint": "loan.py", "args": ["status", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "SUBMITTED 1"}]}
+    ]
+  },
+  {
+    "name": "Submission is scoped to its own application",
+    "owners": ["draft", "submit", "status", "cli"],
+    "invocations": [
+      {"entrypoint": "loan.py", "args": ["draft", "Alex", "10000"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]},
+      {"entrypoint": "loan.py", "args": ["draft", "Sam", "20000"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 2"}]},
+      {"entrypoint": "loan.py", "args": ["submit", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "SUBMITTED 1"}]},
+      {"entrypoint": "loan.py", "args": ["status", "2"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 2"}]},
+      {"entrypoint": "loan.py", "args": ["submit", "2"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "SUBMITTED 2"}]}
+    ]
+  },
+  {
+    "name": "Unknown IDs do not reserve an application",
+    "owners": ["draft", "submit", "status", "cli"],
+    "invocations": [
+      {"entrypoint": "loan.py", "args": ["status", "1"], "stdin": "", "expected_exit": 2, "stdout": [{"match": "equals", "text": "NOT_FOUND 1"}]},
+      {"entrypoint": "loan.py", "args": ["submit", "1"], "stdin": "", "expected_exit": 2, "stdout": [{"match": "equals", "text": "NOT_FOUND 1"}]},
+      {"entrypoint": "loan.py", "args": ["draft", "Alex", "10000"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]},
+      {"entrypoint": "loan.py", "args": ["status", "1"], "stdin": "", "expected_exit": 0, "stdout": [{"match": "equals", "text": "DRAFT 1"}]}
+    ]
+  }
+]

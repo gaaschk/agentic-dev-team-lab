@@ -586,3 +586,22 @@ observed failure and one opportunity to revise their own files. The host
 then reruns the entire suite. There is no host-shell fallback, publication
 or deployment; without the sandbox, the result is `NOT_RUN`. The optional
 flag exits nonzero for `NOT_RUN` or a failed final suite.
+
+### Try the feature crews on a fictional loan application
+
+```sh
+DEFAULT_MODEL=smart-auto python3 -B plan_release.py --feature-crews --example loan-crew-pilot
+```
+
+This opt-in pilot supplies both the brief and its host-owned integration
+checks. The brief gives the crews a shared CLI contract. Draft owns storage,
+Submit and Status build against it in parallel, and CLI joins the features.
+The offline checks exercise persistence, repeated submission, isolation
+between applications, and unknown IDs. There is no real lending or external
+service. Answer the two approval prompts to continue; any final status other
+than `PASS` exits nonzero after a candidate has been built.
+
+The model sees the brief and required feature IDs, not the check invocations
+before its initial build. Look at the reported collaboration and evidence to
+see what happened; a green check proves the tested CLI behavior, not every
+possible loan scenario. The previous `loan-submission` example is unchanged.

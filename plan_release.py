@@ -13,7 +13,7 @@ from team_agents.agent_retry import (AgentRetry, LocalInferenceTimeout, Retryabl
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
 from team_agents.role_agents import run as native_artifacts
-from examples import EXAMPLES, load_brief
+from examples import EXAMPLES, load_brief, load_integration_checks
 from runtimes import select_reviewer
 from runtimes.workflow import WORKFLOW_RUNTIMES
 from workflows.release import release_workflow
@@ -107,14 +107,18 @@ def main():
     if not goal.strip():
         parser.error("prompt cannot be blank")
 
+    bundled_checks = load_integration_checks(args.example) if args.example else None
+    if bundled_checks is not None and not args.feature_crews:
+        parser.error(f"--example {args.example} requires --feature-crews")
     if args.integration_checks and not args.feature_crews:
         parser.error("--integration-checks requires --feature-crews")
     if args.feature_crews:
         if args.workflow_runtime != "native":
             parser.error("--feature-crews uses the native runtime")
         try:
-            suite = (IntegrationSuite(json.loads(args.integration_checks.read_text(encoding="utf-8")))
-                     if args.integration_checks else None)
+            checks = (json.loads(args.integration_checks.read_text(encoding="utf-8"))
+                      if args.integration_checks else bundled_checks)
+            suite = IntegrationSuite(checks) if checks is not None else None
             preview = run_feature_crews(goal, decide=ask_role, integration=suite,
                                         approve=lambda prompt: input(prompt).strip().lower() == "y")
         except (OSError, ValueError, RetryableAgentError) as exc:
