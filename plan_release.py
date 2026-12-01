@@ -2,6 +2,7 @@ import argparse
 import http.client
 import json
 import os
+from pathlib import Path
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,7 @@ from runtimes import select_reviewer
 from runtimes.workflow import WORKFLOW_RUNTIMES
 from workflows.release import release_workflow
 from workflows.feature_crews import run as run_feature_crews
+from workflows.integration_qa import IntegrationSuite
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -94,6 +96,8 @@ def main():
                         help="runtime for the release workflow (default: native)")
     parser.add_argument("--feature-crews", action="store_true",
                         help="preview a collaborative multi-feature delivery run")
+    parser.add_argument("--integration-checks", type=Path,
+                        help="trusted JSON acceptance checks for --feature-crews")
     brief = parser.add_mutually_exclusive_group(required=True)
     brief.add_argument("prompt", nargs="?", help="custom product brief")
     brief.add_argument("--example", choices=EXAMPLES, help="use a bundled product brief")
@@ -103,16 +107,22 @@ def main():
     if not goal.strip():
         parser.error("prompt cannot be blank")
 
+    if args.integration_checks and not args.feature_crews:
+        parser.error("--integration-checks requires --feature-crews")
     if args.feature_crews:
         if args.workflow_runtime != "native":
             parser.error("--feature-crews uses the native runtime")
         try:
-            preview = run_feature_crews(goal, decide=ask_role,
+            suite = (IntegrationSuite(json.loads(args.integration_checks.read_text(encoding="utf-8")))
+                     if args.integration_checks else None)
+            preview = run_feature_crews(goal, decide=ask_role, integration=suite,
                                         approve=lambda prompt: input(prompt).strip().lower() == "y")
-        except (ValueError, RetryableAgentError) as exc:
+        except (OSError, ValueError, RetryableAgentError) as exc:
             raise SystemExit(f"Feature crews stopped: {exc}") from None
         if preview is not None:
             print(json.dumps(preview, indent=2))
+            if suite is not None and preview["verification"] != "PASS":
+                raise SystemExit(1)
         return
 
     engine = WORKFLOW_RUNTIMES[args.workflow_runtime]

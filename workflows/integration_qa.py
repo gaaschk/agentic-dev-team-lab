@@ -1,0 +1,61 @@
+"""Host-supplied integration checks for feature crew previews."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from team_agents import qa_verify
+
+
+class IntegrationSuite:
+    def __init__(self, checks):
+        if not isinstance(checks, list) or not 1 <= len(checks) <= 12:
+            raise ValueError("Integration suite needs 1–12 checks.")
+        names = set()
+        self.checks = []
+        for index, check in enumerate(checks, 1):
+            if not isinstance(check, dict) or set(check) != {"name", "owners", "invocations"}:
+                raise ValueError("Integration checks need name, owners, and invocations.")
+            name, owners, runs = check["name"], check["owners"], check["invocations"]
+            if (not isinstance(name, str) or not name.strip() or len(name) > 100 or name in names
+                    or not isinstance(owners, list) or not 1 <= len(owners) <= 6
+                    or any(not isinstance(owner, str) or not owner.strip() for owner in owners)
+                    or len(set(owners)) != len(owners)
+                    or not isinstance(runs, list)):
+                raise ValueError("Invalid or duplicate integration check name or owners.")
+            names.add(name)
+            entrypoints = {r["entrypoint"] for r in runs if isinstance(r, dict)
+                           and isinstance(r.get("entrypoint"), str)}
+            mapping = {"check_index": index, "supported": True, "reason": "", "invocations": runs}
+            # Use the same input contract as the existing offline Python verifier.
+            qa_verify.parse_mapping(json.dumps({"checks": [
+                {**mapping, "check_index": 1}]}), 1, entrypoints)
+            self.checks.append((name, tuple(owners), entrypoints, mapping))
+
+    @property
+    def owners(self):
+        return {owner for _, owners, _, _ in self.checks for owner in owners}
+
+    def run(self, files):
+        blocked = qa_verify.runtime_problem()
+        if blocked:
+            return {"verdict": "NOT_RUN", "reason": blocked, "checks": []}
+
+        paths = {file["path"] for file in files}
+        results = []
+        with TemporaryDirectory(prefix="lab-feature-integration-") as directory:
+            for name, owners, entrypoints, mapping in self.checks:
+                row = {"name": name, "owners": owners}
+                missing = sorted(entrypoints - paths)
+                if missing:
+                    row.update(status="FAIL", reason="Missing entrypoints: " + ", ".join(missing))
+                else:
+                    try:
+                        status, invocations = qa_verify._run_check(
+                            mapping, {"files": files}, Path(directory), lambda: None)
+                        row.update(status=status, invocations=invocations)
+                    except OSError as exc:
+                        row.update(status="NOT_RUN", reason=f"Could not run check: {exc}")
+                results.append(row)
+        statuses = {row["status"] for row in results}
+        verdict = "NOT_RUN" if "NOT_RUN" in statuses else "CHANGES_REQUIRED" if "FAIL" in statuses else "PASS"
+        return {"verdict": verdict, "checks": results}

@@ -80,8 +80,8 @@ def _combine(proposals):
     return files
 
 
-def run(goal, *, decide, approve, emit=print, roster=None):
-    """Return an in-memory preview, never execute, publish, or write model output."""
+def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
+    """Return a preview. Only an explicit host suite may execute it in offline QA."""
     roster = load_profiles() if roster is None else roster
 
     def call(role, label, instructions, payload, schema=None):
@@ -102,10 +102,12 @@ def run(goal, *, decide, approve, emit=print, roster=None):
         _validate(artifact, schema)
         return artifact
 
+    required_ids = sorted(integration.owners) if integration else []
     backlog = call(default_agent("plan", roster), "Product backlog",
                    "Break the product brief into epics and 1 to 6 thin features total. "
                    "Use unique snake_case feature IDs, observable acceptance criteria, "
-                   "and explicit dependency IDs. Leave out unrelated scope.", {"goal": goal}, BACKLOG)
+                   "and explicit dependency IDs. Include all required feature IDs when supplied. Leave out unrelated scope.",
+                   {"goal": goal, "required_feature_ids": required_ids}, BACKLOG)
     features = [f for epic in backlog["epics"] for f in epic["features"]]
     if (not 1 <= len(features) <= 6 or any(not epic["features"] for epic in backlog["epics"])
             or len({f["id"] for f in features}) != len(features)
@@ -115,6 +117,8 @@ def run(goal, *, decide, approve, emit=print, roster=None):
     waves = list(_batches(features))
     by_id = {f["id"]: f for f in features}
     ids = list(by_id)
+    if set(required_ids) - by_id.keys():
+        raise ValueError("Backlog does not include every integration-check owner.")
     emit(json.dumps(backlog, indent=2))
     if not approve("Approve this feature backlog? [y/N] "):
         return None
@@ -183,5 +187,34 @@ def run(goal, *, decide, approve, emit=print, roster=None):
             {"feature": by_id[f], "designs": agreed,
              "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}},
             None)))
-    return {"backlog": backlog, "collaboration": collaboration,
-            "implementation_preview": {"files": _combine(proposals)}, "verification": "NOT_RUN"}
+    files = _combine(proposals)
+    result = {"backlog": backlog, "collaboration": collaboration,
+              "implementation_preview": {"files": files}, "verification": "NOT_RUN"}
+    if integration is None:
+        return result
+
+    evidence = [integration.run(files)]
+    if evidence[0]["verdict"] == "CHANGES_REQUIRED":
+        failed = [check for check in evidence[0]["checks"] if check["status"] == "FAIL"]
+        owners = [f for f in ids if any(f in check["owners"] for check in failed)]
+        emit("Integration checks failed. Giving the owning crews one repair round.")
+
+        def repair(f):
+            mine = proposals[f]["files"]
+            revised = call(
+                crews[f]["builder"], f"{f}: integration repair",
+                "Use the failing host observations to repair only your feature's files. "
+                "Return every original file path with its final content. Do not change paths or checks.",
+                {"feature": by_id[f], "failures": [c for c in failed if f in c["owners"]],
+                 "owned_files": mine, "peer_designs": agreed})
+            if sorted(file["path"] for file in revised["files"]) != sorted(
+                    file["path"] for file in mine):
+                raise ValueError(f"{f} integration repair changed file ownership.")
+            return revised
+
+        proposals.update(_parallel(owners, repair))
+        files = _combine(proposals)
+        evidence.append(integration.run(files))
+    result.update(implementation_preview={"files": files},
+                  verification=evidence[-1]["verdict"], integration_evidence=evidence)
+    return result

@@ -566,6 +566,23 @@ Review the full exchange and revised designs at the second gate.
 Builders see all revised interfaces. Independent features get up to three
 concurrent builder calls; dependent features receive the proposals of their
 declared prerequisites. Conflicting file paths stop integration rather than
-silently overwriting another crew's work. This is a bounded preview with no
-shell, writes, Git operations, or verification. The existing CLI and web
-workflow remain unchanged; never treat a feature-crew preview as a QA pass.
+silently overwriting another crew's work. By default this is an in-memory
+preview: no shell, execution, output files, or Git operations. The existing
+CLI and web workflow remain unchanged; a preview without checks is not a QA pass.
+
+### Optional offline integration QA
+
+Add `--integration-checks <path.json>` to the feature-crew command. Supply a
+trusted, host-authored JSON array of checks. Each check has a unique `name`,
+one or more feature IDs in `owners`, and an ordered array of `invocations`.
+An invocation has `entrypoint` (a relative candidate Python file), `args`,
+`stdin`, `expected_exit`, and `stdout` assertions such as
+`{"match":"equals","text":"draft"}`. The Product Lead gets the required owner
+IDs, not the assertions. Use a brief that describes the intended public CLI.
+
+The verifier runs the combined candidate on macOS, with no shell or network,
+in a fresh copy per check. If a check fails, only its named crews get the
+observed failure and one opportunity to revise their own files. The host
+then reruns the entire suite. There is no host-shell fallback, publication
+or deployment; without the sandbox, the result is `NOT_RUN`. The optional
+flag exits nonzero for `NOT_RUN` or a failed final suite.
