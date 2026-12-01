@@ -549,3 +549,23 @@ LAB_REVIEW_MODEL=smart-sonnet .venv/bin/python -B -m examples.reading_list.revie
 
 Add `--loan-regression` to either command to test the draft that was incorrectly
 treated as an already-submitted application.
+
+## Experimental feature crews (CLI preview)
+
+```sh
+python3 -B plan_release.py --feature-crews "Create a fictional loan application with draft, submission, and status lookup."
+```
+
+The product lead proposes epics, thin features, acceptance criteria, and
+dependencies. After approval, the PM staffs each feature from the Markdown
+roster. Separate crews design in parallel. Critics see the other designs and
+send concrete questions directly to the owning crews. Each lead must respond
+to every finding and report unresolved blockers before any build preview.
+Review the full exchange and revised designs at the second gate.
+
+Builders see all revised interfaces. Independent features get up to three
+concurrent builder calls; dependent features receive the proposals of their
+declared prerequisites. Conflicting file paths stop integration rather than
+silently overwriting another crew's work. This is a bounded preview with no
+shell, writes, Git operations, or verification. The existing CLI and web
+workflow remain unchanged; never treat a feature-crew preview as a QA pass.
