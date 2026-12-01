@@ -220,12 +220,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     if any(len(messages) > MAX_ITEMS for messages in inbox.values()):
         raise ValueError("Too many findings for one round. Narrow the brief.")
 
-    def resolve(f, *, phase="reply and revise", peer_designs=initial, contract=None,
-                messages=None, requests=None):
+    def peer_requests(f):
+        return array(obj(target={**STR, "enum": [peer for peer in ids if peer != f]}, concern=STR))
+
+    def resolve(f, *, phase="reply and revise", peer_designs=initial, contract=None, messages=None):
         messages = inbox[f] if messages is None else messages
         targets = [peer for peer in ids if peer != f]
-        schema = (obj(**RESOLUTION["properties"], requests=array(obj(
-            target={**STR, "enum": targets}, concern=STR))) if targets else RESOLUTION)
+        schema = obj(**RESOLUTION["properties"], requests=peer_requests(f)) if targets else RESOLUTION
         guidance = ("Reply to every finding by ID, and revise your plan and interface. "
                     "Preserve existing commitments and acceptance criteria. "
                     "List conflicts with no clear owning crew or requiring a scope decision in blockers.")
@@ -236,11 +237,6 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                          "Keep requests empty if nothing is missing.")
         context = {"feature": by_id[f], "design": peer_designs[f], "peer_designs": peer_designs,
                    "inbox": messages}
-        if requests is not None:
-            guidance += (" Check your requests against the owners' updated designs. "
-                         "Drop a request only if the updated design meets it. Keep unresolved requests "
-                         "separate and use the same wording unless the remaining need changed.")
-            context["your_requests"] = requests
         if contract is not None:
             guidance += (" Use the shared contract as the source of truth for cross-feature "
                          "interfaces and ownership. If you cannot align without changing the "
@@ -283,10 +279,21 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             f, phase=f"answer crew requests {number}", messages=incoming[f], peer_designs=snapshot))
         agreed.update(owner_replies)
         snapshot = agreed.copy()
-        rechecks = _parallel(list(outbound), lambda f: resolve(
-            f, phase=f"recheck crew requests {number}", messages=incoming[f], peer_designs=snapshot,
-            requests=outbound[f]))
-        agreed.update(rechecks)
+        def recheck(f):
+            return call(
+                crews[f]["lead"], f"{f}: recheck crew requests {number}",
+                "Check your previous requests against the owners' updated designs. "
+                "Drop a request only if the updated design meets it. Keep unresolved requests "
+                "separate and include any new concrete needs discovered in the updated designs. "
+                "This step does not revise designs or answer incoming requests.",
+                {"feature": by_id[f], "peer_designs": snapshot, "your_requests": outbound[f]},
+                obj(requests=peer_requests(f)))
+
+        rechecks = _parallel(list(outbound), recheck)
+        for f, result in rechecks.items():
+            new_requests = [r for r in snapshot[f].get("requests", []) if r not in outbound[f]]
+            requests = result["requests"]
+            agreed[f] = {**snapshot[f], "requests": requests + [r for r in new_requests if r not in requests]}
         open_issues = sum(len(blocked(d)) for d in agreed.values())
         exchanges.append({"requests": outbound, "owner_replies": owner_replies,
                           "requester_rechecks": rechecks, "open_issues": open_issues})

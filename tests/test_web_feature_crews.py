@@ -55,8 +55,7 @@ class WebFeatureCrewTests(TestCase):
                             "requests": [], "answers": [
                                 {"finding_id": "followup:1:usage:1", "answer": "Use lookup(id)"}]}
                 elif phase == "recheck crew requests 1":
-                    data = {"interface": "reads by ID", "plan": "Use lookup(id)", "blockers": [],
-                            "requests": [], "answers": []}
+                    data = {"requests": []}
                 elif phase == "build preview":
                     parallel.wait(timeout=4)
                     data = {"files": [{"path": f"{feature}.py", "content": "pass"}]}

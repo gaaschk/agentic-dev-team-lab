@@ -110,8 +110,7 @@ class FeatureCrewTests(unittest.TestCase):
                                else [] if "update_status(" in interface else needs)
                     if progressive:
                         self.assertIn(needs[number - 1]["concern"], interface)
-                    result = {"interface": "revised interface", "plan": "Use the storage API",
-                              "requests": waiting, "answers": [], "blockers": []}
+                    result = {"requests": waiting}
                 elif phase == "adopt shared contract":
                     self.assertEqual(payload["shared_contract"], [decision])
                     result = {"interface": "revised interface", "plan": decision, "requests": [],
@@ -278,3 +277,53 @@ class FeatureCrewTests(unittest.TestCase):
                         events.index("draft: build preview"))
         self.assertEqual([step["open_issues"] for step in result["collaboration"]["crew_followups"]],
                          [3, 2, 1, 0])
+
+    def test_reciprocal_requests_preserve_both_owner_revisions(self):
+        ids = ("draft", "submit")
+        revisions = {"draft": "update_status(path, app_id, status)", "submit": "SUBMITTED status enum"}
+        builder_inputs = {}
+
+        def decide(_, task, *, stage, response_format, **kwargs):
+            payload = json.loads(task.rsplit("\n", 1)[-1])
+            if stage == "Product backlog":
+                return json.dumps({"epics": [{"title": "Fictional loans", "features": [
+                    {"id": f, "title": f, "depends_on": [], "acceptance": [f"{f} works"]} for f in ids
+                ]}]})
+            if stage == "Feature crew staffing":
+                return json.dumps({"crews": [
+                    {"feature": f, "lead": "architect", "critic": "qa", "builder": "implementer"} for f in ids
+                ]})
+            feature, phase = stage.split(": ", 1)
+            peer = next(f for f in ids if f != feature)
+            if phase == "design":
+                result = {"interface": "initial", "plan": "initial plan"}
+            elif phase == "cross-crew challenge":
+                result = {"findings": []}
+            elif phase == "reply and revise":
+                result = {"interface": "initial", "plan": "initial plan", "answers": [], "blockers": [],
+                          "requests": [{"target": peer, "concern": revisions[peer]}]}
+            elif phase == "answer crew requests 1":
+                self.assertEqual(len(payload["inbox"]), 1)
+                item = payload["inbox"][0]
+                self.assertEqual((item["from_feature"], item["concern"]), (peer, revisions[feature]))
+                result = {"interface": revisions[feature], "plan": "Publish " + revisions[feature],
+                          "answers": [{"finding_id": item["finding_id"], "answer": "Added"}],
+                          "blockers": [], "requests": []}
+            elif phase == "recheck crew requests 1":
+                self.assertNotIn("inbox", payload)
+                self.assertEqual(set(response_format["json_schema"]["schema"]["properties"]), {"requests"})
+                self.assertEqual(payload["peer_designs"][peer]["interface"], revisions[peer])
+                result = {"requests": []}
+            else:
+                self.assertEqual(phase, "build preview")
+                builder_inputs[feature] = payload["designs"]
+                result = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
+            return json.dumps(result)
+
+        run("Build a fictional loan workflow", decide=decide, approve=lambda _: True, emit=lambda _: None)
+        for feature in ids:
+            for owner in ids:
+                design = builder_inputs[feature][owner]
+                self.assertEqual(design["interface"], revisions[owner])
+                self.assertEqual(design["plan"], "Publish " + revisions[owner])
+                self.assertEqual(len(design["answers"]), 1)
