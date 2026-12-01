@@ -16,11 +16,13 @@ import tempfile
 import threading
 import time
 from functools import partial
-from pathlib import Path
+from io import BytesIO
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from urllib.parse import urlparse
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request, send_file
 
 from examples import EXAMPLES, load_brief, load_integration_checks
 from plan_release import ask_role
@@ -109,6 +111,7 @@ class WebIO:
         self.outcome = "running"
         self.workflow = "release"
         self.verification = None
+        self.project_files = ()
         self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
         self.stop_event = threading.Event()
 
@@ -517,7 +520,10 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 progress("Combined implementation preview", "done",
                          {"verification": verification, **result["implementation_preview"]})
                 with io.lock:
+                    io.check_stop()
                     io.verification = verification
+                    io.project_files = tuple((f["path"], f["content"])
+                                             for f in result["implementation_preview"]["files"])
                 outcome = "completed" if verification == "PASS" or checks is None else "failed"
                 return
             if run_dir:
@@ -618,6 +624,7 @@ PAGE = """
     margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 1rem;
   }
   #runbar { border: 1px solid #ddd; background: #fafafa; }
+  #download-project { white-space: nowrap; margin-inline-start: auto; }
   #stop-btn { background: #c33; color: #fff; border: 1px solid #a22; font-weight: bold; }
   #gatebar { background: #fff3cd; border: 1px solid #e0c36a; }
   #gatebar.stop { background: #f8d7da; border-color: #e0a1a8; }
@@ -674,6 +681,7 @@ PAGE = """
   <div id="runbar">
     <span id="run-status" role="status"></span>
     <button id="stop-btn" onclick="stopRun()">Stop run</button>
+    <a id="download-project" download hidden>Download project</a>
   </div>
   <div id="gatebar" role="alert">
     <span id="gatebar-text"></span>
@@ -800,6 +808,14 @@ async function stopRun() {
 function renderRunBar(state) {
   runId = state.run_id;
   document.getElementById('runbar').style.display = runId ? 'flex' : 'none';
+  const download = document.getElementById('download-project');
+  download.hidden = !state.download_url;
+  if (state.download_url) {
+    download.href = state.download_url;
+    download.textContent = state.verification === 'PASS' ? 'Download project' : 'Download draft';
+  } else {
+    download.removeAttribute('href');
+  }
   const button = document.getElementById('stop-btn');
   button.style.display = state.done ? 'none' : '';
   button.disabled = state.stopping;
@@ -1131,7 +1147,57 @@ def state():
         return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
                         pending_id=io.pending_id, done=io.done, run_id=io.run_id,
                         stopping=io.stop_event.is_set(), outcome=io.outcome,
-                        workflow=io.workflow, verification=io.verification)
+                        workflow=io.workflow, verification=io.verification,
+                        download_url=f"/runs/{io.run_id}/download"
+                        if io.done and io.project_files and io.outcome != "stopped" else None)
+
+
+DOWNLOAD_LABELS = {
+    "PASS": ("verified", "Integration QA passed for this candidate."),
+    "CHANGES_REQUIRED": ("draft", "Integration QA failed. This is an unverified draft."),
+    "NOT_RUN": ("draft", "Integration QA did not run. This is an unverified draft."),
+}
+WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
+
+
+@app.route("/runs/<run_id>/download")
+def download_project(run_id):
+    # The ZIP is made from the completed in-memory candidate, never from a
+    # browser-provided path or a filesystem scan.
+    io = run_state["io"]
+    if io is None:
+        return jsonify(error="That project is no longer available."), 404
+    with io.lock:
+        if (io.run_id != run_id or not io.done or not io.project_files
+                or io.outcome == "stopped"):
+            return jsonify(error="That project is not available to download."), 404
+        files, verdict = io.project_files, io.verification
+
+    label, note = DOWNLOAD_LABELS.get(verdict, DOWNLOAD_LABELS["NOT_RUN"])
+    archive = BytesIO()
+    size = 0
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
+        bundle.writestr("QA-STATUS.txt", f"{verdict or 'NOT_RUN'}\n{note}\n")
+        for path, content in files:
+            if not is_safe_relative_path(path):
+                return jsonify(error="The candidate contains an unsafe archive path."), 422
+            parts = PurePosixPath(path).parts
+            if any(p.endswith((" ", ".")) or WINDOWS_DEVICE.match(p)
+                   or any(ord(c) < 32 or c in '<>:"|?*' for c in p) for p in parts):
+                return jsonify(error="The candidate contains a nonportable archive path."), 422
+            try:
+                data = content.encode("utf-8")
+            except UnicodeEncodeError:
+                return jsonify(error="The candidate contains invalid UTF-8 text."), 422
+            size += len(data)
+            if size > 10 * 1024 * 1024:
+                return jsonify(error="The candidate exceeds the 10 MiB download limit."), 413
+            bundle.writestr("project/" + "/".join(parts), data)
+    archive.seek(0)
+    response = send_file(archive, mimetype="application/zip", as_attachment=True,
+                         download_name=f"feature-crews-{run_id[:8]}-{label}.zip")
+    response.cache_control.no_store = True
+    return response
 
 
 @app.route("/stop", methods=["POST"])
