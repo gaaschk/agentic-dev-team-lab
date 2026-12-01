@@ -560,7 +560,13 @@ The product lead proposes epics, thin features, acceptance criteria, and
 dependencies. After approval, the PM staffs each feature from the Markdown
 roster. Separate crews design in parallel. Critics see the other designs and
 send concrete questions directly to the owning crews. Each lead must respond
-to every finding and report unresolved blockers before any build preview.
+to every finding before any build preview. If a crew needs a peer to change its
+interface, it sends a targeted request. The owner revises, then the requester
+checks the revision. Follow-ups continue while the crews reach a new low in
+open requests and blockers. Two rounds without a new low trigger PM escalation,
+even if agents rewrite their plans. The run can still be stopped by the user.
+If crews report incompatible designs, the PM proposes one shared contract
+and every crew gets one round to adopt it. Remaining blockers stop the run.
 Review the full exchange and revised designs at the second gate.
 
 Builders see all revised interfaces. Independent features get up to three

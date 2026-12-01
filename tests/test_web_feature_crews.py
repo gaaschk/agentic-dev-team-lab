@@ -46,8 +46,16 @@ class WebFeatureCrewTests(TestCase):
                             if feature == "usage" else []}
                 elif phase == "reply and revise":
                     data = {"interface": "stable ID", "plan": "Revised", "blockers": [],
+                            "requests": [{"target": "storage", "concern": "Add an ID lookup"}]
+                            if feature == "usage" else [],
                             "answers": [{"finding_id": "usage:1", "answer": "Will return the ID"}]
                             if feature == "storage" else []}
+                elif phase == "answer crew requests 1":
+                    data = {"interface": "lookup(id)", "plan": "Add a lookup", "blockers": [],
+                            "requests": [], "answers": [
+                                {"finding_id": "followup:1:usage:1", "answer": "Use lookup(id)"}]}
+                elif phase == "recheck crew requests 1":
+                    data = {"requests": []}
                 elif phase == "build preview":
                     parallel.wait(timeout=4)
                     data = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
@@ -76,6 +84,8 @@ class WebFeatureCrewTests(TestCase):
             self.assertIn("storage", stages["Feature dependencies and build waves"]["output"])
             self.assertIn("Return a stable ID", stages["usage: cross-crew challenge"]["output"])
             self.assertIn("Will return the ID", stages["storage: reply and revise"]["output"])
+            self.assertIn("Use lookup(id)", stages["storage: answer crew requests 1"]["output"])
+            self.assertEqual(stages["usage: recheck crew requests 1"]["status"], "done")
             for f in ids:
                 self.assertEqual(stages[f"{f}: build preview"]["status"], "done")
             download = client.get(state["download_url"])
