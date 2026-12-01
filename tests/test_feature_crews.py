@@ -1,12 +1,14 @@
 import json
 from threading import Barrier
+from unittest.mock import Mock
 import unittest
 
 from workflows.feature_crews import run
 
 
 class FeatureCrewTests(unittest.TestCase):
-    def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False):
+    def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
+                 integration=None, foreign_repair=False):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -41,6 +43,11 @@ class FeatureCrewTests(unittest.TestCase):
                               "answers": [{"finding_id": m["finding_id"], "answer": "Fixed"}
                                           for m in payload["inbox"]] if not ignore else [],
                               "blockers": []}
+                elif phase == "integration repair":
+                    self.assertEqual(feature, "submit")
+                    self.assertEqual(payload["failures"][0]["name"], "restart")
+                    result = {"files": [{"path": "draft.py" if foreign_repair else "submit.py",
+                                         "content": "print('repaired')"}]}
                 else:
                     self.assertEqual(phase, "build preview")
                     self.assertEqual(payload["designs"]["draft"]["interface"], "revised interface")
@@ -54,7 +61,8 @@ class FeatureCrewTests(unittest.TestCase):
 
         answers = iter([True, not reject])
         return run("Create a fictional loan application", decide=decide,
-                   approve=lambda _: next(answers), emit=lambda _: None), events
+                   approve=lambda _: next(answers), emit=lambda _: None,
+                   integration=integration), events
 
     def test_parallel_collaboration_then_dependency_order(self):
         result, events = self.simulate()
@@ -79,3 +87,37 @@ class FeatureCrewTests(unittest.TestCase):
         result, events = self.simulate(reject=True)
         self.assertIsNone(result)
         self.assertFalse(any("build preview" in stage for stage in events))
+
+
+    def test_failed_check_sends_observations_to_owner_and_rechecks_merged_candidate(self):
+        suite = Mock(owners={"submit"})
+        suite.run.side_effect = [
+            {"verdict": "CHANGES_REQUIRED",
+             "checks": [{"name": "restart", "status": "FAIL", "owners": ["submit"]}]},
+            {"verdict": "PASS", "checks": [{"name": "restart", "status": "PASS"}]},
+        ]
+        result, events = self.simulate(integration=suite)
+        self.assertEqual(result["verification"], "PASS")
+        self.assertEqual(len(result["integration_evidence"]), 2)
+        self.assertEqual([s for s in events if "integration repair" in s],
+                         ["submit: integration repair"])
+        first, second = [call.args[0] for call in suite.run.call_args_list]
+        self.assertIn({"path": "submit.py", "content": "pass"}, first)
+        self.assertIn({"path": "submit.py", "content": "print('repaired')"}, second)
+        self.assertIn({"path": "draft.py", "content": "pass"}, second)
+
+    def test_repair_cannot_write_another_crews_path(self):
+        suite = Mock(owners={"submit"})
+        suite.run.return_value = {"verdict": "CHANGES_REQUIRED",
+            "checks": [{"name": "restart", "status": "FAIL", "owners": ["submit"]}]}
+        with self.assertRaisesRegex(ValueError, "changed file ownership"):
+            self.simulate(integration=suite, foreign_repair=True)
+        suite.run.assert_called_once()
+
+    def test_unavailable_integration_runtime_does_not_trigger_repairs_or_pass(self):
+        suite = Mock(owners={"submit"})
+        suite.run.return_value = {"verdict": "NOT_RUN", "checks": []}
+        result, events = self.simulate(integration=suite)
+        self.assertEqual(result["verification"], "NOT_RUN")
+        self.assertFalse(any("integration repair" in s for s in events))
+        suite.run.assert_called_once()
