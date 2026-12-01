@@ -6,6 +6,7 @@ repeating one never repeats other work. Its workspace and tools come from
 the shared Workbench (team_agents/workbench.py)."""
 
 import json
+import math
 import os
 import sys
 import time
@@ -13,7 +14,7 @@ from collections import defaultdict, deque
 from statistics import median
 from urllib.request import Request, urlopen
 
-from .agent_retry import RetryableAgentError, RunStopped
+from .agent_retry import LocalInferenceTimeout, RetryableAgentError, RunStopped
 from .model_config import agent_model, resolve_model
 from .profiles import job_profile
 from .workbench import Workbench, home_for, step_format
@@ -28,6 +29,9 @@ STAGE_BACKOFF = (5, 120)  # first and longest stage-retry wait when operations c
 SLOW_SECONDS = 60
 HISTORY_LIMIT = 20
 DEFAULT_TIMEOUT = 120
+ADVISOR_DEFAULT_TIMEOUT = 60
+ADVISOR_MIN_TIMEOUT = 45
+ADVISOR_MAX_SECONDS = 120  # per consultation, including follow-up inference steps
 
 TOOL_FORMAT = step_format("operations_step", {
     "action": {"type": "string", "enum": ["retry", "switch_route", "give_up", "keep"]},
@@ -75,10 +79,23 @@ class Operations:
         self.recovery_limit = float(os.getenv("LAB_OPERATIONS_RECOVERY_SECONDS") or RECOVERY_SECONDS)
         self.history = []
         self._latency_samples = defaultdict(lambda: deque(maxlen=4))
+        self._advisor_samples = defaultdict(lambda: deque(maxlen=HISTORY_LIMIT))
         self.reroute = {}  # failing route -> replacement, for the rest of the run
 
     def use_tool(self, step):
         return self.bench.use_tool(step)
+
+    def _advisor_timeout(self, route):
+        samples = self._advisor_samples[route]
+        completed = sorted(seconds for seconds, timed_out in samples if not timed_out)
+        estimate = ADVISOR_DEFAULT_TIMEOUT
+        if len(completed) >= 5:
+            p95 = completed[math.ceil(0.95 * len(completed)) - 1]
+            estimate = math.ceil(1.25 * p95 + 5)
+        # A local deadline that expired is only a lower bound, not a completion.
+        last_bound = max((seconds for seconds, timed_out in samples if timed_out), default=0)
+        return min(ADVISOR_MAX_SECONDS, max(ADVISOR_MIN_TIMEOUT, estimate,
+                                           math.ceil(1.25 * last_bound + 5)))
 
     def think(self, situation):
         """Let the operations model investigate with its tools, then decide.
@@ -101,10 +118,27 @@ class Operations:
                                   "memory_recovery_seconds_limit": self.recovery_limit * MEMORY_SHARE},
                    "available_routes": self.routes}
 
+        remaining = self.recovery_limit - self.recovery_seconds
+        if situation.get("optional_step"):
+            remaining = min(remaining, self.recovery_limit * MEMORY_SHARE - self.memory_seconds)
+        deadline = self.clock() + min(ADVISOR_MAX_SECONDS, remaining)
+
         def ask(system, task, **kwargs):
-            return self.advisor(system, task, stage="Operations",
-                                model=self.route_for(agent_model(profile, "LAB_OPERATIONS_MODEL")),
-                                **kwargs)
+            route = self.route_for(agent_model(profile, "LAB_OPERATIONS_MODEL"))
+            started = self.clock()
+            learned = self._advisor_timeout(route)
+            timeout = min(learned, math.floor(deadline - started))
+            if timeout < 1:
+                raise RetryableAgentError("Operations consultation time budget reached.")
+            try:
+                result = self.advisor(system, task, stage="Operations", model=route,
+                                      timeout=timeout, **kwargs)
+            except LocalInferenceTimeout:
+                if timeout == learned and self.clock() - started >= timeout:
+                    self._advisor_samples[route].append((timeout, True))
+                raise
+            self._advisor_samples[route].append((self.clock() - started, False))
+            return result
 
         try:
             step, _ = self.bench.loop(ask, role, context, fmt=TOOL_FORMAT, emit=self.emit,

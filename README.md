@@ -195,6 +195,13 @@ It also logs successful calls that take at least five seconds and twice the
 recent median, after at least three successful calls on the same stage and
 route. This alert alone does not retry the call, change the route, or consult
 the Operations model.
+The Operations advisor starts with a 60-second inference
+timeout. After five successes on the same advisor route, it uses the 95th
+percentile of recent successful calls plus 25% and five seconds of headroom,
+bounded to 45–120 seconds. A full local timeout temporarily raises the next
+deadline on that route; quick upstream errors do not. A consultation shares
+one 120-second budget across its inference steps, clipped to any remaining
+recovery allowance. Other agents' inference timeouts are unchanged.
 
 **Interactive runs (Autonomous unchecked)** keep the behavior above, plus one
 automatic retry per run for a genuine timeout on a stage marked

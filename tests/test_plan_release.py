@@ -248,7 +248,7 @@ class GatewayErrorTests(unittest.TestCase):
         """Regression: a live run died on HTTP 524 because only 5xx up to 504
         were retryable, so the operations agent never got to recover it."""
         from urllib.error import HTTPError
-        from team_agents.agent_retry import RetryableAgentError, TransientTimeout
+        from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
         env = {"SMART_ROUTER_URL": "https://example.invalid", "SMART_ROUTER_API_KEY": "test"}
         cases = {524: TransientTimeout, 522: TransientTimeout, 504: TransientTimeout,
                  520: RetryableAgentError, 503: RetryableAgentError}
@@ -256,8 +256,12 @@ class GatewayErrorTests(unittest.TestCase):
             for code, kind in cases.items():
                 build.return_value.open.side_effect = HTTPError("https://example.invalid", code,
                                                                 "x", {}, None)
-                with self.assertRaises(kind):
+                with self.assertRaises(kind) as timeout:
                     plan_release.ask_role("Role", "Goal", stage="Implementer")
+                self.assertNotIsInstance(timeout.exception, LocalInferenceTimeout)
+            build.return_value.open.side_effect = TimeoutError()
+            with self.assertRaises(LocalInferenceTimeout):
+                plan_release.ask_role("Role", "Goal", stage="Implementer")
             build.return_value.open.side_effect = HTTPError("https://example.invalid", 401,
                                                             "x", {}, None)
             with self.assertRaises(SystemExit) as caught:

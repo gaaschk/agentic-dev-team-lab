@@ -12,6 +12,10 @@ class TransientTimeout(RetryableAgentError):
     retry automatically, and only for a stage explicitly marked safe to repeat."""
 
 
+class LocalInferenceTimeout(TransientTimeout):
+    """The native client timed out waiting for its response, not an HTTP 504."""
+
+
 class RunStopped(SystemExit):
     """A person pressed Stop. Never retried, and never swallowed by a catch-all
     that keeps the run going: re-raise it wherever SystemExit is caught."""

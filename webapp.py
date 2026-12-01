@@ -239,8 +239,7 @@ def build_runtime(io, autonomous, *, ask, routes=(), sleep=time.sleep, shared=No
     ask = io.guard(ask)
     recovers = autonomous or keep_retrying
     ops = Operations(ask, emit=io.emit, routes=routes, sleep=sleep, autonomous=recovers,
-                     keep_retrying=keep_retrying,
-                     advisor=lambda role, task, **kw: ask(role, task, timeout=30, **kw))
+                     keep_retrying=keep_retrying, advisor=ask)
     team = Team(ops, emit=io.emit, shared=shared)
     retry = AgentRetry(prompt=make_retry_prompt(io, recovers, ops), emit=io.emit,
                        auto_retries=0 if recovers else 1, ask_again=recovers)
