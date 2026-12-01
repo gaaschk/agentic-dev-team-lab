@@ -1,4 +1,5 @@
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
@@ -7,6 +8,7 @@ import time
 from threading import Barrier
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from team_agents.project_history import ProjectHistory
 from test_webapp import _import_webapp
@@ -76,10 +78,18 @@ class WebFeatureCrewTests(TestCase):
             self.assertIn("Will return the ID", stages["storage: reply and revise"]["output"])
             for f in ids:
                 self.assertEqual(stages[f"{f}: build preview"]["status"], "done")
+            download = client.get(state["download_url"])
+            self.assertEqual(download.status_code, 200)
+            self.assertIn("-draft.zip", download.headers["Content-Disposition"])
+            with ZipFile(BytesIO(download.data)) as archive:
+                self.assertEqual(archive.read("project/storage.py"), b"pass")
+                self.assertEqual(archive.read("project/usage.py"), b"pass")
+                self.assertIn(b"NOT_RUN", archive.read("QA-STATUS.txt"))
             sequential.assert_not_called()
             self.assertEqual(client.post("/retry", json={"run_id": state["run_id"]}).status_code, 200)
             again = self.wait(client, lambda s: s["done"])
             self.assertEqual(again["verification"], "NOT_RUN")
+            self.assertEqual(client.get(state["download_url"]).status_code, 404)
             newest = client.get("/history").get_json()["projects"][0]
             self.assertEqual((newest["workflow"], newest["parent_id"]), ("feature-crews", state["run_id"]))
 
@@ -127,3 +137,37 @@ class WebFeatureCrewTests(TestCase):
             row = history.get("old")
             self.assertEqual((row["workflow"], row["example"]), ("release", None))
             self.assertEqual(history.get(history.retry("old"))["workflow"], "release")
+
+
+    def test_download_requires_finished_candidate_and_labels_it_using_real_verdict(self):
+        web = _import_webapp()
+        io = web.WebIO()
+        io.workflow = "feature-crews"
+        url = f"/runs/{io.run_id}/download"
+        with patch.object(web, "run_state", {"io": io}):
+            client = web.app.test_client()
+            io.project_files = (("src/example.py", "print('hello')"),)
+            io.verification = "PASS"
+            self.assertEqual(client.get(url).status_code, 404)
+            io.done, io.outcome = True, "completed"
+            response = client.get(url)
+            self.assertTrue(response.cache_control.no_store)
+            self.assertIn("-verified.zip", response.headers["Content-Disposition"])
+            with ZipFile(BytesIO(response.data)) as archive:
+                self.assertIn(b"PASS", archive.read("QA-STATUS.txt"))
+                self.assertEqual(archive.read("project/src/example.py"), b"print('hello')")
+            io.verification, io.outcome = "CHANGES_REQUIRED", "failed"
+            response = client.get(url)
+            self.assertIn("-draft.zip", response.headers["Content-Disposition"])
+            with ZipFile(BytesIO(response.data)) as archive:
+                self.assertIn(b"unverified draft", archive.read("QA-STATUS.txt"))
+            io.outcome = "stopped"
+            self.assertEqual(client.get(url).status_code, 404)
+
+    def test_download_rejects_nonportable_paths(self):
+        web = _import_webapp()
+        io = web.WebIO()
+        io.done, io.outcome, io.workflow = True, "completed", "feature-crews"
+        io.project_files = (("note:stream.txt", ""),)
+        with patch.object(web, "run_state", {"io": io}):
+            self.assertEqual(web.app.test_client().get(f"/runs/{io.run_id}/download").status_code, 422)

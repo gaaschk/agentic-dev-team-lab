@@ -613,7 +613,12 @@ example. The project backlog, crew assignments, dependency waves, direct
 challenges, replies, and build previews appear in the run sidebar. Select a
 stage to inspect its artifact. The loan crew pilot also shows the real integration
 QA results and any repair round. With a custom brief, the UI explicitly
-reports that integration QA did not run; it does not publish any files.
+reports that integration QA did not run. Once there is a combined candidate,
+**Download project** exports a ZIP after a QA pass. **Download draft** exports
+an unverified candidate if QA did not run or did not pass. The archive includes
+the exact files under `project/` and the verdict in `QA-STATUS.txt`. No server
+output folder is needed. Download before starting another run or restarting the
+server; the download is only for the current run.
 
 The normal sequential release still defaults to its existing behavior. Feature
 crews use the same approval and Stop controls. To retry a failed feature-crew
