@@ -8,7 +8,7 @@ from workflows.feature_crews import run
 
 class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
-                 integration=None, foreign_repair=False, invalid_target=0):
+                 integration=None, foreign_repair=False, invalid_target=0, invalid_design=0):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -31,6 +31,14 @@ class FeatureCrewTests(unittest.TestCase):
                 if phase == "design":
                     if feature != "submit":
                         design_barrier.wait(timeout=3)
+                    if feature == "submit" and invalid_design:
+                        attempts = events.count(stage)
+                        self.assertIn("at most 2000 characters", _)
+                        if attempts == 2:
+                            self.assertEqual(payload["prior_validation_error"],
+                                             "artifact.plan has 2001 characters; limit is 2000.")
+                        if attempts <= invalid_design:
+                            return json.dumps({"interface": "initial interface", "plan": "x" * 2001})
                     result = {"interface": "initial interface", "plan": f"Build {feature}"}
                 elif phase == "cross-crew challenge":
                     self.assertEqual(set(payload["designs"]), {"draft", "status", "submit"})
@@ -143,3 +151,15 @@ class FeatureCrewTests(unittest.TestCase):
     def test_still_invalid_target_fails_after_one_correction(self):
         with self.assertRaisesRegex(ValueError, "Draft ID Allocation"):
             self.simulate(invalid_target=2)
+
+
+    def test_oversized_design_gets_one_targeted_correction_with_field_and_limit(self):
+        result, events = self.simulate(invalid_design=1)
+        self.assertEqual(events.count("submit: design"), 2)
+        for peer in ("draft", "status"):
+            self.assertEqual(events.count(f"{peer}: design"), 1)
+        self.assertEqual(result["collaboration"]["initial_designs"]["submit"]["plan"], "Build submit")
+
+    def test_second_oversized_design_reports_the_failing_field(self):
+        with self.assertRaisesRegex(ValueError, r"artifact\.plan has 2001 characters"):
+            self.simulate(invalid_design=2)
