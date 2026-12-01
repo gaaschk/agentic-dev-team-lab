@@ -16,6 +16,7 @@ from examples import EXAMPLES, load_brief
 from runtimes import select_reviewer
 from runtimes.workflow import WORKFLOW_RUNTIMES
 from workflows.release import release_workflow
+from workflows.feature_crews import run as run_feature_crews
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -91,6 +92,8 @@ def main():
     parser = argparse.ArgumentParser(description="Plan, design, and review a product brief.")
     parser.add_argument("--workflow-runtime", choices=WORKFLOW_RUNTIMES, default="native",
                         help="runtime for the release workflow (default: native)")
+    parser.add_argument("--feature-crews", action="store_true",
+                        help="preview a collaborative multi-feature delivery run")
     brief = parser.add_mutually_exclusive_group(required=True)
     brief.add_argument("prompt", nargs="?", help="custom product brief")
     brief.add_argument("--example", choices=EXAMPLES, help="use a bundled product brief")
@@ -99,6 +102,18 @@ def main():
     goal = load_brief(args.example) if args.example else args.prompt
     if not goal.strip():
         parser.error("prompt cannot be blank")
+
+    if args.feature_crews:
+        if args.workflow_runtime != "native":
+            parser.error("--feature-crews uses the native runtime")
+        try:
+            preview = run_feature_crews(goal, decide=ask_role,
+                                        approve=lambda prompt: input(prompt).strip().lower() == "y")
+        except (ValueError, RetryableAgentError) as exc:
+            raise SystemExit(f"Feature crews stopped: {exc}") from None
+        if preview is not None:
+            print(json.dumps(preview, indent=2))
+        return
 
     engine = WORKFLOW_RUNTIMES[args.workflow_runtime]
     reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask_role)
