@@ -605,3 +605,16 @@ The model sees the brief and required feature IDs, not the check invocations
 before its initial build. Look at the reported collaboration and evidence to
 see what happened; a green check proves the tested CLI behavior, not every
 possible loan scenario. The previous `loan-submission` example is unchanged.
+
+### Feature crews in the web UI
+
+Choose **Workflow → Feature crews**, then pick **Custom brief** or a bundled
+example. The project backlog, crew assignments, dependency waves, direct
+challenges, replies, and build previews appear in the run sidebar. Select a
+stage to inspect its artifact. The loan crew pilot also shows the real integration
+QA results and any repair round. With a custom brief, the UI explicitly
+reports that integration QA did not run; it does not publish any files.
+
+The normal sequential release still defaults to its existing behavior. Feature
+crews use the same approval and Stop controls. To retry a failed feature-crew
+run, choose **Retry** under **Previous projects**; the mode and example are kept.

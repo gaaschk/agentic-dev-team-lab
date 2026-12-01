@@ -12,12 +12,13 @@ from pathlib import Path
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / ".agents" / "project_history.sqlite3"
 STATUSES = ("started", "running", "completed", "stopped", "failed")
 FIELDS = ("id", "parent_id", "brief", "output_root", "autonomous", "auto_retry",
-          "status", "run_path", "created_at", "updated_at")
+          "status", "run_path", "created_at", "updated_at", "workflow", "example")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, parent_id TEXT, brief TEXT NOT NULL, output_root TEXT NOT NULL,
     autonomous INTEGER NOT NULL, auto_retry INTEGER NOT NULL, status TEXT NOT NULL,
-    run_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+    run_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    workflow TEXT NOT NULL DEFAULT 'release', example TEXT)"""
 
 
 def _now():
@@ -31,23 +32,39 @@ class ProjectHistory:
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path)
-        db.execute(SCHEMA)
-        return db
+        try:
+            db.execute(SCHEMA)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if not {"workflow", "example"} <= columns:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+                    if "workflow" not in columns:
+                        db.execute("ALTER TABLE runs ADD COLUMN workflow TEXT NOT NULL DEFAULT 'release'")
+                    if "example" not in columns:
+                        db.execute("ALTER TABLE runs ADD COLUMN example TEXT")
+            return db
+        except sqlite3.Error:
+            db.close()
+            raise
 
     def _row(self, values):
         row = dict(zip(FIELDS, values))
         row["autonomous"], row["auto_retry"] = bool(row["autonomous"]), bool(row["auto_retry"])
         return row
 
-    def start(self, brief, output_root, autonomous=False, auto_retry=False, parent_id=None):
+    def start(self, brief, output_root, autonomous=False, auto_retry=False, parent_id=None,
+              *, workflow="release", example=None):
         """Record a fresh run and return its new ID. Pass parent_id for a retry."""
         if parent_id is not None and self.get(parent_id) is None:
             raise KeyError(parent_id)
         run_id, now = str(uuid.uuid4()), _now()
         with closing(self._connect()) as db, db:
-            db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, 'started', NULL, ?, ?)",
-                       (run_id, parent_id, brief, str(output_root),
-                        bool(autonomous), bool(auto_retry), now, now))
+            db.execute(
+                "INSERT INTO runs (" + ", ".join(FIELDS) + ")"
+                " VALUES (?, ?, ?, ?, ?, ?, 'started', NULL, ?, ?, ?, ?)",
+                (run_id, parent_id, brief, str(output_root), bool(autonomous),
+                 bool(auto_retry), now, now, workflow, example))
         return run_id
 
     def retry(self, run_id):
@@ -56,7 +73,7 @@ class ProjectHistory:
         if old is None:
             raise KeyError(run_id)
         return self.start(old["brief"], old["output_root"], old["autonomous"],
-                          old["auto_retry"], parent_id=run_id)
+                          old["auto_retry"], parent_id=run_id, workflow=old["workflow"], example=old["example"])
 
     def update(self, run_id, status, run_path=None):
         """Set a run's status, and its output folder once known."""
