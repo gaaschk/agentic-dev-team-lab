@@ -23,7 +23,6 @@ STR = {"type": "string"}
 BACKLOG = obj(epics=array(obj(title=STR, features=array(obj(
     id=STR, title=STR, acceptance=array(STR), depends_on=array(STR))))))
 PROPOSAL = obj(interface=STR, plan=STR)
-CRITIQUE = obj(findings=array(obj(target=STR, concern=STR)))
 RESOLUTION = obj(interface=STR, plan=STR,
                  answers=array(obj(finding_id=STR, answer=STR)),
                  blockers=array(STR))
@@ -34,6 +33,8 @@ def _validate(value, schema):
     if kind == "string":
         if not isinstance(value, str) or not value.strip() or len(value) > 2000:
             raise ValueError("Expected a nonempty string of at most 2000 characters.")
+        if "enum" in schema and value not in schema["enum"]:
+            raise ValueError(f"Invalid target {value[:100]!r}; use one of: {', '.join(schema['enum'])}.")
     elif kind == "array":
         if not isinstance(value, list) or len(value) > 24:
             raise ValueError("Expected a list with at most 24 items.")
@@ -103,11 +104,19 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         _validate(artifact, schema)
         return artifact
 
-    def call(role, label, instructions, payload, schema=None):
+    def call(role, label, instructions, payload, schema=None, *, correct_once=False):
         check_stop()
         progress(label, "running", None)
         try:
-            result = artifact(role, label, instructions, payload, schema)
+            try:
+                result = artifact(role, label, instructions, payload, schema)
+            except ValueError as exc:
+                if not correct_once:
+                    raise
+                check_stop()
+                emit(f"{label}: invalid response; asking this critic to correct it once.")
+                result = artifact(role, label, instructions,
+                                  {**payload, "prior_validation_error": str(exc)}, schema)
             check_stop()
         except (Exception, SystemExit) as exc:
             progress(label, "failed", str(exc))
@@ -167,16 +176,17 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             "feature": by_id[f], "backlog": backlog}, PROPOSAL))
 
     # Each critic sees peer proposals, and findings go directly to the owning crew.
+    critique_schema = obj(findings=array(obj(target={**STR, "enum": ids}, concern=STR)))
     critiques = _parallel(ids, lambda f: call(
         crews[f]["critic"], f"{f}: cross-crew challenge",
         "Challenge your feature and peer designs for concrete interface, ownership or acceptance "
-        "conflicts. Target the feature that should respond. Return no findings if none.",
-        {"feature": f, "backlog": backlog, "designs": initial}, CRITIQUE))
+        "conflicts within the brief's scope. For target, use the exact feature ID of the crew that "
+        "should respond, including your own if appropriate. Put issue descriptions only in "
+        "concern. Return no findings if none.",
+        {"feature": f, "backlog": backlog, "designs": initial}, critique_schema, correct_once=True))
     inbox = {f: [] for f in ids}
     for sender, review in critiques.items():
         for index, finding in enumerate(review["findings"], start=1):
-            if finding["target"] not in inbox:
-                raise ValueError(f"Unknown feature targeted by the {sender} critic.")
             inbox[finding["target"]].append(
                 {"finding_id": f"{sender}:{index}", "from_feature": sender, **finding})
     if any(len(messages) > 24 for messages in inbox.values()):
