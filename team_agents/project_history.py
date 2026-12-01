@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / ".agents" / "project_history.sqlite3"
-STATUSES = ("started", "running", "completed", "stopped", "failed")
+# "rejected" is a person's deliberate "no" at an approval gate: not a failure.
+STATUSES = ("started", "running", "completed", "stopped", "failed", "rejected")
 FIELDS = ("id", "parent_id", "brief", "output_root", "autonomous", "auto_retry",
           "status", "run_path", "created_at", "updated_at", "workflow", "example")
 

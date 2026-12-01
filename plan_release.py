@@ -27,6 +27,11 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def ask_role(role, goal, *, response_format=None, model=None, stage="Model", timeout=120):
+    missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
+    if missing:
+        # One line naming the fix, where the KeyError traceback used to be.
+        raise SystemExit(f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set."
+                         ' See README "Run the team".')
     request_id = str(uuid4())
     started = time.monotonic()
 
@@ -90,6 +95,31 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
         raise RetryableAgentError(diagnostic("router returned a malformed response")) from None
 
 
+REQUIRED_ENV = ("SMART_ROUTER_URL", "SMART_ROUTER_API_KEY")
+
+
+def approve_on_stdin(prompt):
+    """A gate's answer from the terminal. EOF (piped or closed stdin) is a
+    rejection, matching the runner's own EOF handling; Ctrl-C stops cleanly."""
+    try:
+        return input(prompt).strip().lower() == "y"
+    except EOFError:
+        print("\nNo input received (stdin closed); treated as a rejection.")
+        return False
+
+
+def summarize_preview(preview):
+    """What the crew built, in a few lines, before the full JSON blob."""
+    files = preview.get("implementation_preview", {}).get("files", [])
+    verdict = preview.get("verification", "NOT_RUN")
+    lines = [f"Preview: {len(files)} file(s), verification: {verdict}."]
+    for file in files[:10]:
+        lines.append(f"  - {file['path']} ({len(str(file['content']))} chars)")
+    if len(files) > 10:
+        lines.append(f"  … and {len(files) - 10} more")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Plan, design, and review a product brief.")
     parser.add_argument("--workflow-runtime", choices=WORKFLOW_RUNTIMES, default="native",
@@ -112,34 +142,37 @@ def main():
         parser.error(f"--example {args.example} requires --feature-crews")
     if args.integration_checks and not args.feature_crews:
         parser.error("--integration-checks requires --feature-crews")
-    if args.feature_crews:
-        if args.workflow_runtime != "native":
-            parser.error("--feature-crews uses the native runtime")
-        try:
+    try:
+        if args.feature_crews:
+            if args.workflow_runtime != "native":
+                parser.error("--feature-crews uses the native runtime")
             checks = (json.loads(args.integration_checks.read_text(encoding="utf-8"))
                       if args.integration_checks else bundled_checks)
             suite = IntegrationSuite(checks) if checks is not None else None
             preview = run_feature_crews(goal, decide=ask_role, integration=suite,
-                                        approve=lambda prompt: input(prompt).strip().lower() == "y")
-        except (OSError, ValueError, RetryableAgentError) as exc:
-            raise SystemExit(f"Feature crews stopped: {exc}") from None
-        if preview is not None:
-            print(json.dumps(preview, indent=2))
-            if suite is not None and preview["verification"] != "PASS":
-                raise SystemExit(1)
-        return
+                                        approve=approve_on_stdin)
+            if preview is not None:
+                print(summarize_preview(preview))
+                print(json.dumps(preview, indent=2))
+                if suite is not None and preview["verification"] != "PASS":
+                    raise SystemExit(1)
+            return
 
-    engine = WORKFLOW_RUNTIMES[args.workflow_runtime]
-    reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask_role)
-
-    try:
-        workflow = release_workflow(
-            decide=getattr(engine, "decide", ask_role), review=reviewer,
-            artifact_runner=getattr(engine, "artifact_runner", native_artifacts),
-        )
-    except ValueError as exc:
-        raise SystemExit(f"Configuration error: {exc}") from None
-    engine(workflow, {"goal": goal}, retry=AgentRetry(), prompt=input, emit=print)
+        engine = WORKFLOW_RUNTIMES[args.workflow_runtime]
+        reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask_role)
+        try:
+            workflow = release_workflow(
+                decide=getattr(engine, "decide", ask_role), review=reviewer,
+                artifact_runner=getattr(engine, "artifact_runner", native_artifacts),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"Configuration error: {exc}") from None
+        engine(workflow, {"goal": goal}, retry=AgentRetry(), prompt=input, emit=print)
+    except (OSError, ValueError, RetryableAgentError) as exc:
+        label = "Feature crews stopped" if args.feature_crews else "Run stopped"
+        raise SystemExit(f"{label}: {exc}") from None
+    except KeyboardInterrupt:
+        raise SystemExit("Stopped. Nothing was written.") from None
 
 
 if __name__ == "__main__":

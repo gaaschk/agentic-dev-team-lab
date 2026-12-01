@@ -104,9 +104,12 @@ class WebIO:
         self.log = []
         self.stages = []
         self.pending_prompt = None
+        self.pending_kind = None  # "approval" or "retry": how the client should render the gate
+        self.pending_stage = None  # the step whose artifact this gate asks about
         self.pending_id = 0
         self.answer_event = threading.Event()
         self.answer = ""
+        self.rejected = False  # a human answered "n" at an approval gate
         self.done = False
         self.outcome = "running"
         self.workflow = "release"
@@ -114,6 +117,13 @@ class WebIO:
         self.project_files = ()
         self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
         self.stop_event = threading.Event()
+        # The run summary the page needs while a run is live.
+        self.goal = ""
+        self.autonomous = False
+        self.keep_retrying = True
+        self.output_dir = None
+        self.example = None
+        self.started_at = None
 
     def request_stop(self, run_id):
         with self.lock:
@@ -182,14 +192,23 @@ class WebIO:
                     return
 
     def prompt(self, text):
+        """One open gate at a time. The client gets the gate kind (approval or
+        retry) and the artifact under review — the step that finished just
+        before the gate — so it can show what is being decided."""
         with self.lock:
             self.check_stop()
+            low = text.lower()
             self.pending_id += 1
             self.pending_prompt = text
+            self.pending_kind = "retry" if "failed. [r] retry once" in low else "approval"
+            self.pending_stage = next((stage["name"] for stage in reversed(self.stages)
+                                       if stage["status"] in ("done", "failed")), None)
             self.answer_event.clear()
         self.answer_event.wait()
         with self.lock:
             self.pending_prompt = None
+            self.pending_kind = None
+            self.pending_stage = None
         self.check_stop()
         return self.answer
 
@@ -199,6 +218,8 @@ class WebIO:
             if self.stop_event.is_set() or self.pending_prompt is None or prompt_id != self.pending_id:
                 return False
             self.answer = value
+            if self.pending_kind == "approval" and value != "y":
+                self.rejected = True  # a deliberate "no": the run ends as rejected, not failed
         self.answer_event.set()
         return True
 
@@ -452,6 +473,13 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
 
         io = WebIO()
         io.workflow = workflow
+        # The run summary the page shows while this run is live (/state).
+        io.goal = goal
+        io.autonomous = autonomous
+        io.keep_retrying = keep_retrying
+        io.output_dir = output_dir
+        io.example = example
+        io.started_at = time.time()
         if record:
             try:
                 io.run_id = project_history.start(goal, output_dir or "", autonomous,
@@ -514,6 +542,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
+                    outcome = "rejected"
                     return
                 verification = result["verification"]
                 io.start_stage("Combined implementation preview")
@@ -524,7 +553,10 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     io.verification = verification
                     io.project_files = tuple((f["path"], f["content"])
                                              for f in result["implementation_preview"]["files"])
-                outcome = "completed" if verification == "PASS" or checks is None else "failed"
+                with io.lock:
+                    rejected = io.rejected
+                outcome = "rejected" if rejected else (
+                    "completed" if verification == "PASS" or checks is None else "failed")
                 return
             if run_dir:
                 shared = run_dir / "workspace"
@@ -591,10 +623,13 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 if scratch:
                     shutil.rmtree(scratch, ignore_errors=True)
                 del _thread_io[threading.get_ident()]
-                with io.lock:
+                with io.lock:  # not reentrant: read io.rejected before this block
                     # A Stop after delivery only cuts the optional lessons short.
                     if outcome != "completed" and io.stop_event.is_set():
                         outcome = "stopped"
+                    elif outcome == "failed" and io.rejected:
+                        # A rejection at any gate is a decision, not a failure.
+                        outcome = "rejected"
                     io.outcome = outcome
                     io.done = True
                 record_status(io.outcome)
@@ -605,7 +640,10 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
 
 PAGE = """
 <!doctype html>
+<html lang="en">
+<head>
 <title>Agentic Dev Team Lab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   body { font-family: monospace; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
   textarea, input[type=text] { width: 100%; font-family: inherit; }
@@ -621,13 +659,22 @@ PAGE = """
   #bars { position: sticky; top: 0; z-index: 10; background: #fff; }
   #runbar, #gatebar {
     display: none; border-radius: 4px; padding: 0.75rem 1rem;
-    margin-bottom: 1rem; align-items: center; justify-content: space-between; gap: 1rem;
+    margin-bottom: 1rem;
   }
-  #runbar { border: 1px solid #ddd; background: #fafafa; }
+  #runbar { border: 1px solid #ddd; background: #fafafa; align-items: center; justify-content: space-between; gap: 1rem; }
   #download-project { white-space: nowrap; margin-inline-start: auto; }
   #stop-btn { background: #c33; color: #fff; border: 1px solid #a22; font-weight: bold; }
   #gatebar { background: #fff3cd; border: 1px solid #e0c36a; }
   #gatebar.stop { background: #f8d7da; border-color: #e0a1a8; }
+  #gatebar-title { margin: 0 0 0.35rem; font-size: 1rem; }
+  #gatebar-title:focus { outline: 2px solid #333; outline-offset: 2px; }
+  #gate-inner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  #run-header { border: 1px solid #ddd; border-radius: 4px; padding: 0.5rem 0.75rem; margin-bottom: 0.5rem; }
+  #run-header-badge { border: 1px solid #bbb; border-radius: 3px; padding: 0 0.35rem; margin-left: 0.4rem; font-size: 0.85em; }
+  #run-header-brief { font-size: 0.9em; }
+  #run-header-meta { color: #595959; font-size: 0.85em; margin-top: 0.2rem; }
+  .hint { color: #595959; font-size: 0.9em; margin: 0.2rem 0 0.4rem; }
+  #start-error { color: #c33; }
 
   .layout { display: flex; gap: 1rem; align-items: flex-start; }
   #agent-list { list-style: none; margin: 0; padding: 0; width: 210px; flex: none; }
@@ -643,7 +690,7 @@ PAGE = """
   .agent-row.status-running .dot { color: #b58900; }
   .agent-row.status-done .dot { color: #2a2; }
   .agent-row.status-failed .dot { color: #c33; }
-  .agent-row .status { color: #777; font-size: 0.85em; }
+  .agent-row .status { color: #595959; font-size: 0.85em; }
 
   .detail-panel { flex: 1; min-width: 0; border: 1px solid #ddd; border-radius: 4px; }
   .detail-header {
@@ -666,7 +713,16 @@ PAGE = """
   details#log-details { margin-top: 1rem; }
   summary { cursor: pointer; padding: 0.3rem 0; }
   #log { max-height: 40vh; overflow-y: auto; background: #f4f4f4; padding: 0.75rem; margin: 0.4rem 0 0; }
+
+  @media (max-width: 720px) {
+    body { margin: 1rem auto; }
+    .layout { flex-direction: column; }
+    #agent-list { width: 100%; }
+    #detail-output { max-height: none; }
+  }
 </style>
+</head>
+<body>
 <h1>Agentic Dev Team Lab</h1>
 <p id="revision">Running commit:
 {% if revision.sha %}
@@ -678,22 +734,31 @@ PAGE = """
 </p>
 
 <div id="bars">
+  <div id="run-header" hidden>
+    <div><strong>Run:</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
+    <div id="run-header-brief"></div>
+    <div id="run-header-meta"></div>
+  </div>
   <div id="runbar">
-    <span id="run-status" role="status"></span>
+    <span id="run-status" role="status" tabindex="-1"></span>
     <button id="stop-btn" onclick="stopRun()">Stop run</button>
     <a id="download-project" download hidden>Download project</a>
   </div>
   <div id="gatebar" role="alert">
+    <h2 id="gatebar-title" tabindex="-1" hidden></h2>
     <span id="gatebar-text"></span>
-    <span id="gatebar-buttons"></span>
+    <div id="gate-inner">
+      <span id="gatebar-buttons"></span>
+      <button id="gatebar-view" hidden type="button"></button>
+    </div>
   </div>
 </div>
 
-<div id="start">
+<form id="start" onsubmit="event.preventDefault(); startRun();">
   <label>Workflow
     <select id="workflow">
       <option value="release">Sequential release</option>
-      <option value="feature-crews">Feature crews</option>
+      <option value="feature-crews">Feature crews (experimental)</option>
     </select>
   </label>
   <label id="example-row" hidden>Example
@@ -704,17 +769,21 @@ PAGE = """
   </label>
   <p id="crew-hint" hidden>Crews build in parallel where dependencies allow. Only examples with bundled checks
     run integration QA. Outputs stay in the preview. Retry a failed run from Previous projects.</p>
-  <textarea id="goal" aria-label="Project brief" placeholder="Describe what you want built..."></textarea>
+  <label for="goal">Project brief</label>
+  <textarea id="goal" placeholder="Describe what you want built..."></textarea>
   <label id="retry-row"><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
     (network errors, malformed answers) until the run-wide limit; Stop run ends it.
     Off: you decide each retry, or Operations does in an autonomous run.</label>
   <label><input type="checkbox" id="autonomous"> Run autonomously (skip project approval prompts;
     configured checks still run)</label>
   <label id="output-row">Write outputs to (optional, e.g. ./runs):
-    <input type="text" id="output_dir" placeholder="leave blank to not write files">
+    <input type="text" id="output_dir" placeholder="./runs keeps this run's results on disk">
   </label>
-  <button onclick="startRun()">Start</button>
-</div>
+  <p class="hint" id="output-hint" hidden>With no folder, this run's outputs live only on this page
+    until you start another run or restart the server.</p>
+  <p id="start-error" role="alert" hidden></p>
+  <button type="submit">Start</button>
+</form>
 
 <div class="layout">
   <ul id="agent-list"></ul>
@@ -751,6 +820,17 @@ let lastLogLength = 0;
 let lastRenderedKey = null;
 let lastRenderedOutput = null;
 let runId = null;
+let pollFailures = 0;
+let gateOpener = null;  // where focus was before the gate opened; restored when it closes
+let undownloadedResults = false;  // finished results on this page that were never downloaded
+const downloadedRunIds = new Set();  // runs whose ZIP was downloaded in this tab
+
+function showStartError(message) {
+  const box = document.getElementById('start-error');
+  box.textContent = String(message || '').replace(/\\[operations\\]\\s*/g, '');
+  box.hidden = false;
+  document.getElementById('start').style.display = '';
+}
 
 function updateWorkflowForm() {
   const crews = document.getElementById('workflow').value === 'feature-crews';
@@ -758,15 +838,20 @@ function updateWorkflowForm() {
   document.getElementById('crew-hint').hidden = !crews;
   document.getElementById('output-row').hidden = crews;
   document.getElementById('retry-row').hidden = crews;
+  document.getElementById('output-hint').hidden = crews
+    || Boolean(document.getElementById('output_dir').value.trim());
   document.getElementById('goal').hidden = crews && Boolean(document.getElementById('example').value);
 }
 document.getElementById('workflow').addEventListener('change', updateWorkflowForm);
 document.getElementById('example').addEventListener('change', updateWorkflowForm);
+document.getElementById('output_dir').addEventListener('input', updateWorkflowForm);
 updateWorkflowForm();
 
+function startButton() { return document.querySelector('#start button'); }
+
 async function startRun() {
-  const startButton = document.querySelector('#start button');
-  startButton.disabled = true;
+  startButton().disabled = true;
+  document.getElementById('start-error').hidden = true;
   const goal = document.getElementById('goal').value;
   const autonomous = document.getElementById('autonomous').checked;
   const keep_retrying = document.getElementById('keep_retrying').checked;
@@ -774,14 +859,36 @@ async function startRun() {
   const featureMode = workflow === 'feature-crews';
   const example = featureMode ? document.getElementById('example').value : '';
   const output_dir = featureMode ? '' : document.getElementById('output_dir').value;
-  const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example})});
-  const body = await res.json();
-  if (!body.ok) {
-    startButton.disabled = false;
-    alert(body.error || 'A run is already in progress.');
+  if (!example && !goal.trim()) {  // client-side: say what's missing, not a server round trip
+    showStartError('Enter a project brief first.');
+    startButton().disabled = false;
+    document.getElementById('goal').focus();
     return;
   }
+  // H3: starting a new run discards the previous run's on-page results. Say so once.
+  if (undownloadedResults && !startButton().dataset.warned) {
+    startButton().dataset.warned = '1';
+    showStartError('Starting a new run replaces the current results. '
+      + 'Download them or copy what you need first, then press Start again.');
+    startButton().disabled = false;
+    return;
+  }
+  startButton().dataset.warned = '';
+  try {
+    const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example})});
+    const body = await res.json();
+    if (!body.ok) {
+      showStartError(body.error || 'A run is already in progress.');
+      startButton().disabled = false;
+      return;
+    }
+  } catch {
+    showStartError('Could not reach the server. Check that it is running, then try again.');
+    startButton().disabled = false;
+    return;
+  }
+  document.getElementById('start-error').hidden = true;
   resetRunView();
   document.getElementById('start').style.display = 'none';
   if (document.getElementById('history').open) loadHistory();
@@ -799,55 +906,128 @@ async function answer(value) {
 
 async function stopRun() {
   if (!runId) return;
-  document.getElementById('stop-btn').disabled = true;
-  // The run ID this page shows: a stale page can't stop a later run.
-  await fetch('/stop', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({run_id: runId})});
+  // Irreversible, and its text is easy to hit by accident: confirm inline first.
+  const button = document.getElementById('stop-btn');
+  if (button.dataset.confirming) {
+    button.dataset.confirming = '';
+    button.textContent = 'Stop run';
+    await fetch('/stop', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({run_id: runId})});
+    return;
+  }
+  button.dataset.confirming = '1';
+  button.textContent = 'Confirm: end this run?';
+  setTimeout(() => {
+    if (button.dataset.confirming) {
+      button.dataset.confirming = '';
+      button.textContent = 'Stop run';
+    }
+  }, 6000);
+}
+
+function outcomeCopy(state) {
+  if (state.outcome === 'completed') {
+    return state.workflow === 'feature-crews'
+      ? (state.verification === 'PASS' ? 'Feature crews completed. Integration QA passed.'
+                                       : 'Feature crew preview complete. Integration QA not run.')
+      : 'Completed. All workflow steps and checks passed.';
+  }
+  if (state.outcome === 'rejected') return 'You rejected at an approval gate. Nothing ran after it.';
+  if (state.outcome === 'stopped') return 'Stopped. Completed outputs were kept; nothing was rolled back.';
+  if (state.outcome === 'failed') {
+    if (state.workflow === 'feature-crews' && state.verification) {
+      return state.verification === 'NOT_RUN'
+        ? 'Integration QA could not run. See the evidence.'
+        : 'Integration QA did not pass. See the evidence.';
+    }
+    return 'Did not complete. See the activity log or retry in Previous projects.';
+  }
+  return 'Run ended.';
+}
+
+function renderRunHeader(state) {
+  const header = document.getElementById('run-header');
+  header.hidden = !state.run_id;
+  if (!state.run_id) return;
+  document.getElementById('run-header-workflow').textContent =
+    state.workflow === 'feature-crews' ? 'Feature crews (experimental)' : 'Sequential release';
+  document.getElementById('run-header-badge').hidden = !state.autonomous;
+  const brief = ((state.example_title || state.goal_excerpt) || '').trim();
+  document.getElementById('run-header-brief').textContent = brief ? 'Brief: ' + brief : '';
+  const bits = [];
+  if (state.keep_retrying) bits.push('Auto-retry on');
+  if (state.output_dir) bits.push('Outputs: ' + state.output_dir);
+  if (state.example_title) bits.push('Bundled example');
+  if (state.elapsed_seconds != null) {
+    const total = Math.floor(state.elapsed_seconds);
+    bits.push('Elapsed: ' + Math.floor(total / 60) + 'm ' + (total % 60) + 's');
+  }
+  document.getElementById('run-header-meta').textContent = bits.join(' \\u00b7 ');
 }
 
 function renderRunBar(state) {
   runId = state.run_id;
+  renderRunHeader(state);
   document.getElementById('runbar').style.display = runId ? 'flex' : 'none';
   const download = document.getElementById('download-project');
   download.hidden = !state.download_url;
   if (state.download_url) {
     download.href = state.download_url;
-    download.textContent = state.verification === 'PASS' ? 'Download project' : 'Download draft';
+    download.textContent = state.verification === 'PASS'
+      ? 'Download project (QA passed)'
+      : (state.verification === 'CHANGES_REQUIRED' ? 'Download draft (QA did not pass)'
+                                                   : 'Download draft (QA not run)');
+    download.onclick = () => { downloadedRunIds.add(state.run_id); };
+    // H3: a ZIP that was never downloaded disappears with the next run.
+    undownloadedResults = !downloadedRunIds.has(state.run_id);
   } else {
     download.removeAttribute('href');
+    // H3: a finished release run without a folder keeps its stage documents
+    // only on this page; flag it so Start and Retry can warn first.
+    undownloadedResults = state.done && !state.output_dir
+      && (state.workflow === 'release' ? state.outcome === 'completed' : Boolean(state.verification));
   }
   const button = document.getElementById('stop-btn');
   button.style.display = state.done ? 'none' : '';
   button.disabled = state.stopping;
   document.getElementById('run-status').textContent = state.done
-    ? ({completed: state.workflow === 'feature-crews'
-          ? (state.verification === 'PASS' ? 'Feature crews completed. Integration QA passed.'
-                                         : 'Feature crew preview complete. Integration QA not run.')
-          : 'Completed. All workflow steps and checks passed.',
-         stopped: 'Stopped. Completed outputs were kept; nothing was rolled back.',
-         failed: state.workflow === 'feature-crews' && state.verification
-           ? (state.verification === 'NOT_RUN' ? 'Integration QA could not run. See the evidence.'
-                                               : 'Integration QA did not pass. See the evidence.')
-           : 'Did not complete. See the activity log or retry in Previous projects.'}[state.outcome]
-       || 'Run ended.')
+    ? outcomeCopy(state)
     : (state.stopping ? 'Stopping\\u2026 a model call or command already running may finish first; nothing after it starts.'
                       : (state.workflow === 'feature-crews' ? 'Running feature crews.' : 'Running.'));
 }
 
-function renderGateButtons(text) {
-  const isRetry = text.includes('[r] Retry');
-  const buttons = isRetry
-    ? [['r', 'Retry once'], ['a', 'Retry all'], ['s', 'Stop']]
-    : [['y', 'Approve'], ['n', 'Reject']];
+function gateTitle(kind, stage, promptText) {
+  if (kind === 'retry') return 'Recovery decision: a step failed';
+  // Name the artifact, not the agent: release prompts say "Approve this plan?" etc.
+  const match = /approve these? ([a-z ]+?)\\?/i.exec(promptText || '');
+  const artifact = match ? match[1].trim() : (stage ? stage + ' output' : 'this artifact');
+  return 'Review the ' + artifact + ' before approving';
+}
+
+function renderGateButtons(kind) {
+  const buttons = kind === 'retry'
+    ? [['r', 'Retry this step'], ['a', 'Retry automatically for this run'], ['s', 'End run']]
+    : [['y', 'Approve and continue'], ['n', 'Reject and end run']];
   const container = document.getElementById('gatebar-buttons');
-  container.innerHTML = '';
+  container.replaceChildren();
   for (const [value, label] of buttons) {
     const b = document.createElement('button');
+    b.type = 'button';
     b.textContent = label;
-    b.onclick = () => answer(value);
+    b.onclick = () => { restoreGateFocus(); answer(value); };
     container.appendChild(b);
   }
   return buttons;
+}
+
+function restoreGateFocus() {
+  const status = document.getElementById('run-status');
+  if (gateOpener && document.contains(gateOpener) && typeof gateOpener.focus === 'function') {
+    gateOpener.focus();
+  } else if (status) {
+    status.focus?.();
+  }
+  gateOpener = null;
 }
 
 function renderGate(state) {
@@ -855,15 +1035,41 @@ function renderGate(state) {
   if (state.pending_prompt) {
     if (pendingId !== state.pending_id) {
       pendingId = state.pending_id;
+      const kind = state.pending_kind || (state.pending_prompt.includes('[r] Retry') ? 'retry' : 'approval');
+      const title = document.getElementById('gatebar-title');
+      const view = document.getElementById('gatebar-view');
+      gateOpener = document.activeElement;
+      title.textContent = gateTitle(kind, state.pending_stage, state.pending_prompt);
+      title.hidden = false;
+      // The raw CLI prompt stays for parity; the title above carries the meaning.
       document.getElementById('gatebar-text').textContent = state.pending_prompt;
-      const buttons = renderGateButtons(state.pending_prompt);
-      bar.classList.toggle('stop', buttons.some(([v]) => v === 's'));
-      bar.style.display = 'flex';
+      const buttons = renderGateButtons(kind);
+      bar.classList.toggle('stop', kind === 'retry');
+      bar.style.display = 'block';
       document.title = '(!) Approval needed';
-      const firstButton = document.querySelector('#gatebar-buttons button');
-      if (firstButton) firstButton.focus();
+      // H1: show the artifact this gate decides on, even if follow is off.
+      if (state.pending_stage && stages.some(s => s.name === state.pending_stage)) {
+        selected = state.pending_stage;
+        renderList();
+        renderDetail();
+        view.textContent = 'View artifact';
+        view.hidden = false;
+        view.onclick = () => {
+          selected = state.pending_stage;
+          following = false;
+          document.getElementById('follow-checkbox').checked = false;
+          renderList();
+          renderDetail();
+          document.getElementById('detail-output').focus();
+        };
+      } else {
+        view.hidden = true;
+      }
+      // H2: never park focus on Approve/Retry; the title (non-committing) gets it.
+      title.focus();
     }
   } else {
+    if (pendingId !== null) restoreGateFocus();
     pendingId = null;
     bar.style.display = 'none';
     document.title = 'Agentic Dev Team Lab';
@@ -969,8 +1175,23 @@ document.getElementById('follow-checkbox').onchange = (e) => {
 };
 
 async function poll() {
-  const res = await fetch('/state');
-  const state = await res.json();
+  const previousRunId = runId;  // renderRunBar rewrites runId from the fresh state
+  let state;
+  try {
+    const res = await fetch('/state');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    state = await res.json();
+  } catch {
+    // H4: one failed poll must never freeze the page on "Running."
+    pollFailures += 1;
+    if (pollFailures >= 3) {
+      document.getElementById('run-status').textContent =
+        'Lost connection to the server. Retrying\\u2026 the run keeps going without this page.';
+    }
+    setTimeout(poll, Math.min(1000 * pollFailures, 10000));
+    return;
+  }
+  pollFailures = 0;
   stages = state.stages;
   ensureRows(stages.map(s => s.name));
   renderList();
@@ -984,8 +1205,13 @@ async function poll() {
   renderRunBar(state);
   if (!state.done) setTimeout(poll, 1000);
   else {
+    if (!state.run_id && previousRunId) {
+      // The run we were watching is gone from memory: the server restarted.
+      document.getElementById('run-status').textContent =
+        'This run is no longer available (the server restarted). See Previous projects.';
+    }
     document.getElementById('start').style.display = '';
-    document.querySelector('#start button').disabled = false;
+    startButton().disabled = false;
     if (document.getElementById('history').open) loadHistory();
   }
 }
@@ -997,6 +1223,7 @@ function resetRunView() {
   lastLogLength = 0;
   lastRenderedKey = null;
   lastRenderedOutput = null;
+  undownloadedResults = false;
   document.getElementById('agent-list').replaceChildren();
   document.getElementById('log').textContent = '';
   document.getElementById('log-summary').textContent = 'Activity log';
@@ -1020,13 +1247,19 @@ async function loadHistory() {
       retry.type = 'button';
       retry.textContent = 'Retry';
       retry.disabled = project.status === 'running' || project.status === 'started';
-      retry.onclick = () => retryProject(project.id, retry);
+      retry.onclick = () => retryProject(project, retry);
       const name = project.brief.trim().replace(/\\s+/g, ' ');
+      // Settings badges: what a retry would reuse, visible before it spends money.
+      const badges = [project.workflow === 'feature-crews' ? 'Feature crews' : 'Release'];
+      if (project.autonomous) badges.push('Autonomous');
+      if (project.auto_retry) badges.push('Auto-retry');
+      if (project.example) badges.push('Example: ' + project.example);
+      if (project.output_root) badges.push('Outputs: ' + project.output_root);
       const description = document.createElement('span');
       description.title = project.brief;
       description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
-        + (project.workflow === 'feature-crews' ? ' | Feature crews' : '')
-        + ' | ' + project.status + ' | ' + new Date(project.created_at).toLocaleString();
+        + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
+        + new Date(project.created_at).toLocaleString();
       item.append(retry, description);
       list.appendChild(item);
     }
@@ -1038,11 +1271,29 @@ document.getElementById('history').addEventListener('toggle', (event) => {
   if (event.target.open) loadHistory();
 });
 
-async function retryProject(id, button) {
+async function retryProject(project, button) {
+  // A retry spends money with the old settings, so confirm with them shown
+  // first; the second click starts it (keeping the link to this project).
+  if (!button.dataset.confirming) {
+    const resultsAtRisk = undownloadedResults
+      ? ' This replaces the current results; download them first if you want them.'
+      : '';
+    button.textContent = 'Confirm: rerun with these settings?' + resultsAtRisk;
+    button.dataset.confirming = '1';
+    setTimeout(() => {
+      if (button.dataset.confirming) {
+        button.dataset.confirming = '';
+        button.textContent = 'Retry';
+      }
+    }, 8000);
+    return;
+  }
+  button.dataset.confirming = '';
+  button.textContent = 'Retry';
   button.disabled = true;
   try {
     const response = await fetch('/retry', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({run_id: id})});
+      body: JSON.stringify({run_id: project.id})});
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || 'Could not retry this project.');
     resetRunView();
@@ -1051,13 +1302,20 @@ async function retryProject(id, button) {
     poll();
   } catch (error) {
     button.disabled = false;
-    alert(error.message);
+    showStartError(error.message);
   }
 }
 
-async function attachIfRunning() {
-  const res = await fetch('/state');
-  const state = await res.json();
+async function attachIfRunning(attempt = 0) {
+  let state;
+  try {
+    const res = await fetch('/state');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    state = await res.json();
+  } catch {
+    if (attempt < 5) setTimeout(() => attachIfRunning(attempt + 1), 1000 * (attempt + 1));
+    return;
+  }
   if (!state.done) {
     document.getElementById('start').style.display = 'none';
     poll();
@@ -1141,13 +1399,19 @@ def retry_project():
 def state():
     io = run_state["io"]
     if io is None:
-        return jsonify(log=[], stages=[], pending_prompt=None, pending_id=None, done=True,
-                       run_id=None, stopping=False)
+        return jsonify(log=[], stages=[], pending_prompt=None, pending_kind=None, pending_stage=None,
+                       pending_id=None, done=True, run_id=None, stopping=False)
     with io.lock:
         return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
+                        pending_kind=io.pending_kind, pending_stage=io.pending_stage,
                         pending_id=io.pending_id, done=io.done, run_id=io.run_id,
                         stopping=io.stop_event.is_set(), outcome=io.outcome,
                         workflow=io.workflow, verification=io.verification,
+                        goal_excerpt=io.goal.strip().splitlines()[0][:200] if io.goal.strip() else None,
+                        autonomous=io.autonomous, keep_retrying=io.keep_retrying,
+                        output_dir=io.output_dir, example_title=io.example,
+                        elapsed_seconds=(time.time() - io.started_at
+                                         if io.started_at and not io.done else None),
                         download_url=f"/runs/{io.run_id}/download"
                         if io.done and io.project_files and io.outcome != "stopped" else None)
 
