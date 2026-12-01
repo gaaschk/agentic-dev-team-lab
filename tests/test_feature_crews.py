@@ -8,7 +8,7 @@ from workflows.feature_crews import run
 
 class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
-                 integration=None, foreign_repair=False):
+                 integration=None, foreign_repair=False, invalid_target=0):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -34,7 +34,17 @@ class FeatureCrewTests(unittest.TestCase):
                     result = {"interface": "initial interface", "plan": f"Build {feature}"}
                 elif phase == "cross-crew challenge":
                     self.assertEqual(set(payload["designs"]), {"draft", "status", "submit"})
-                    result = {"findings": [{"target": "draft", "concern": "Return the draft ID"}]
+                    schema = kwargs["response_format"]["json_schema"]["schema"]
+                    allowed = schema["properties"]["findings"]["items"]["properties"]["target"]["enum"]
+                    self.assertEqual(set(allowed), {"draft", "status", "submit"})
+                    target = "draft"
+                    if feature == "submit":
+                        attempt = events.count(stage)
+                        if attempt == 2:
+                            self.assertIn("Draft ID Allocation", payload["prior_validation_error"])
+                        if attempt <= invalid_target:
+                            target = "Draft ID Allocation"
+                    result = {"findings": [{"target": target, "concern": "Return the draft ID"}]
                               if feature == "submit" else []}
                 elif phase == "reply and revise":
                     if feature == "draft":
@@ -121,3 +131,15 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(result["verification"], "NOT_RUN")
         self.assertFalse(any("integration repair" in s for s in events))
         suite.run.assert_called_once()
+
+
+    def test_wrong_challenge_target_retries_only_that_critic_before_building(self):
+        result, events = self.simulate(invalid_target=1)
+        self.assertEqual(events.count("submit: cross-crew challenge"), 2)
+        self.assertEqual(events.count("draft: cross-crew challenge"), 1)
+        self.assertEqual(events.count("status: cross-crew challenge"), 1)
+        self.assertEqual(result["collaboration"]["critiques"]["submit"]["findings"][0]["target"], "draft")
+
+    def test_still_invalid_target_fails_after_one_correction(self):
+        with self.assertRaisesRegex(ValueError, "Draft ID Allocation"):
+            self.simulate(invalid_target=2)
