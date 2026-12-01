@@ -80,11 +80,12 @@ def _combine(proposals):
     return files
 
 
-def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
+def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
+        progress=lambda *_: None, check_stop=lambda: None):
     """Return a preview. Only an explicit host suite may execute it in offline QA."""
     roster = load_profiles() if roster is None else roster
 
-    def call(role, label, instructions, payload, schema=None):
+    def artifact(role, label, instructions, payload, schema=None):
         profile = roster[role]
         fmt = FILE_FORMAT if schema is None else {
             "type": "json_schema", "json_schema": {
@@ -101,6 +102,22 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
         artifact = json.loads(raw)
         _validate(artifact, schema)
         return artifact
+
+    def call(role, label, instructions, payload, schema=None):
+        check_stop()
+        progress(label, "running", None)
+        try:
+            result = artifact(role, label, instructions, payload, schema)
+            check_stop()
+        except (Exception, SystemExit) as exc:
+            progress(label, "failed", str(exc))
+            raise
+        progress(label, "done", result)
+        return result
+
+    def report(label, result):
+        check_stop()
+        progress(label, "done", result)
 
     required_ids = sorted(integration.owners) if integration else []
     backlog = call(default_agent("plan", roster), "Product backlog",
@@ -137,6 +154,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
                    or c["critic"] in (c["lead"], c["builder"]) for c in crews.values())):
         raise ValueError("Each feature needs known crew members and an independent critic.")
 
+    timeline = [{"wave": number, "features": [
+        {"id": f["id"], "title": f["title"], "depends_on": f["depends_on"],
+         **{seat: crews[f["id"]][seat] for seat in ("lead", "critic", "builder")}}
+        for f in wave]} for number, wave in enumerate(waves, 1)]
+    report("Feature dependencies and build waves", {"waves": timeline, "max_parallel_builds": 3})
+    for f in ids:
+        progress(f"{f}: build preview", "pending", None)
     initial = _parallel(ids, lambda f: call(
         crews[f]["lead"], f"{f}: design", "Propose a plan and public interface. "
         "Identify integration assumptions and reserve distinct files.", {
@@ -180,6 +204,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
 
     proposals = {}
     for wave in waves:
+        check_stop()
         proposals.update(_parallel([f["id"] for f in wave], lambda f: call(
             crews[f]["builder"], f"{f}: build preview",
             "Propose only files owned by this feature. Use the revised peer interfaces and "
@@ -193,7 +218,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
     if integration is None:
         return result
 
-    evidence = [integration.run(files)]
+    def observe(label, candidate):
+        check_stop()
+        progress(label, "running", None)
+        evidence = integration.run(candidate, check_stop=check_stop)
+        report(label, evidence)
+        return evidence
+
+    evidence = [observe("Integration QA", files)]
     if evidence[0]["verdict"] == "CHANGES_REQUIRED":
         failed = [check for check in evidence[0]["checks"] if check["status"] == "FAIL"]
         owners = [f for f in ids if any(f in check["owners"] for check in failed)]
@@ -214,7 +246,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None):
 
         proposals.update(_parallel(owners, repair))
         files = _combine(proposals)
-        evidence.append(integration.run(files))
+        evidence.append(observe("Integration QA retest", files))
     result.update(implementation_preview={"files": files},
                   verification=evidence[-1]["verdict"], integration_evidence=evidence)
     return result

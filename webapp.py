@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template_string, request
 
+from examples import EXAMPLES, load_brief, load_integration_checks
 from plan_release import ask_role
 from team_agents.agent_retry import AgentRetry, RunStopped
 from team_agents.implementer_agent import is_safe_relative_path
@@ -33,6 +34,8 @@ from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
+from workflows.feature_crews import run as run_feature_crews
+from workflows.integration_qa import IntegrationSuite
 from workflows.managed import ManagedRelease
 from workflows.release import default_team
 from workflows.revisions import run_delivery
@@ -104,6 +107,8 @@ class WebIO:
         self.answer = ""
         self.done = False
         self.outcome = "running"
+        self.workflow = "release"
+        self.verification = None
         self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
         self.stop_event = threading.Event()
 
@@ -246,7 +251,7 @@ def build_runtime(io, autonomous, *, ask, routes=(), sleep=time.sleep, shared=No
     return ops, team, retry
 
 
-def operations_preflight():
+def operations_preflight(*, verify=True):
     """The operations agent's environment check: catch misconfiguration
     before a run burns time on it, instead of a mid-run crash or timeout."""
     try:
@@ -273,8 +278,7 @@ def operations_preflight():
             pass
     except OSError as exc:
         return f"[operations] Can't reach the Smart AI Router at {host}:{port} ({exc})."
-    # Every web run ends in QA Verify; without its runtime nothing could pass, so start nothing.
-    blocked = qa_runtime_problem()
+    blocked = qa_runtime_problem() if verify else None
     if blocked:
         return f"[operations] QA Verify cannot run on this host: {blocked} No run was started."
     return None
@@ -429,7 +433,7 @@ def run_record(io):
 
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
-              record=False, parent_id=None):
+              record=False, parent_id=None, workflow="release", example=None):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive."""
     with run_lock:
@@ -437,15 +441,18 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         if current is not None and not current.done:
             return False, "A run is already in progress."
 
-        error = operations_preflight()
+        checks = load_integration_checks(example) if example else None
+        error = (operations_preflight(verify=checks is not None)
+                 if workflow == "feature-crews" else operations_preflight())
         if error:
             return False, error
 
         io = WebIO()
+        io.workflow = workflow
         if record:
             try:
                 io.run_id = project_history.start(goal, output_dir or "", autonomous,
-                                                  keep_retrying, parent_id)
+                                                  keep_retrying, parent_id, workflow=workflow, example=example)
             except (OSError, sqlite3.Error, KeyError):
                 return False, "Could not save the project in local history."
         run_state["io"] = io
@@ -470,6 +477,49 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             io.emit(f"[operations] Writing this run's output to {run_dir}")
         team = scratch = None
         try:
+            if workflow == "feature-crews":
+                def progress(name, status, result):
+                    if status == "pending":
+                        io.add_stages([name])
+                    elif status == "running":
+                        io.start_stage(name)
+                    else:
+                        if status == "done" and name == "Feature dependencies and build waves":
+                            io.start_stage(name)
+                        io.finish_stage(name, result if isinstance(result, str)
+                                        else json.dumps(result, indent=2), status == "done", result)
+
+                def decide(*args, **kwargs):
+                    # The transport emits request IDs from executor threads, not the web worker.
+                    thread_id = threading.get_ident()
+                    previous = _thread_io.get(thread_id)
+                    _thread_io[thread_id] = io
+                    try:
+                        return io.guard(ask_role)(*args, **kwargs)
+                    finally:
+                        if previous is None:
+                            _thread_io.pop(thread_id, None)
+                        else:
+                            _thread_io[thread_id] = previous
+
+                prompt = make_approval_prompt(io, autonomous)
+                result = run_feature_crews(
+                    goal, decide=decide, approve=lambda label: prompt(label).strip().lower() == "y",
+                    emit=lambda message: io.emit(message) if not message.startswith("{") else None,
+                    integration=IntegrationSuite(checks) if checks is not None else None,
+                    progress=progress, check_stop=io.check_stop)
+                io.check_stop()
+                if result is None:
+                    io.emit("Feature crew plan was not approved; no implementation preview was published.")
+                    return
+                verification = result["verification"]
+                io.start_stage("Combined implementation preview")
+                progress("Combined implementation preview", "done",
+                         {"verification": verification, **result["implementation_preview"]})
+                with io.lock:
+                    io.verification = verification
+                outcome = "completed" if verification == "PASS" or checks is None else "failed"
+                return
             if run_dir:
                 shared = run_dir / "workspace"
             else:  # nothing is kept, but the team still needs somewhere to work
@@ -520,7 +570,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             outcome = "completed"
         except SystemExit as exc:
             io.emit(str(exc))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             io.emit(f"[operations] Run stopped: {exc}")
         finally:
             try:
@@ -556,6 +606,7 @@ PAGE = """
   textarea { height: 4rem; }
   button { padding: 0.4rem 0.9rem; margin-right: 0.5rem; font-family: inherit; }
   label { display: block; margin: 0.4rem 0; }
+  [hidden] { display: none !important; }
   h1 { margin-bottom: 0.5rem; }
   #revision { margin: 0 0 1rem; color: #555; }
   #history { margin-top: 1rem; }
@@ -631,13 +682,27 @@ PAGE = """
 </div>
 
 <div id="start">
-  <textarea id="goal" placeholder="Describe what you want built..."></textarea>
-  <label><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
+  <label>Workflow
+    <select id="workflow">
+      <option value="release">Sequential release</option>
+      <option value="feature-crews">Feature crews</option>
+    </select>
+  </label>
+  <label id="example-row" hidden>Example
+    <select id="example">
+      <option value="">Custom brief</option>
+      {% for example in examples %}<option value="{{ example }}">{{ example.replace('-', ' ') | title }}</option>{% endfor %}
+    </select>
+  </label>
+  <p id="crew-hint" hidden>Crews build in parallel where dependencies allow. Only examples with bundled checks
+    run integration QA. Outputs stay in the preview. Retry a failed run from Previous projects.</p>
+  <textarea id="goal" aria-label="Project brief" placeholder="Describe what you want built..."></textarea>
+  <label id="retry-row"><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
     (network errors, malformed answers) until the run-wide limit; Stop run ends it.
     Off: you decide each retry, or Operations does in an autonomous run.</label>
-  <label><input type="checkbox" id="autonomous"> Run autonomously (no project approval prompts: team, plan, design, and
-    Project Manager gates are approved for you; checks and reviews still apply)</label>
-  <label>Write outputs to (optional, e.g. ./runs):
+  <label><input type="checkbox" id="autonomous"> Run autonomously (skip project approval prompts;
+    configured checks still run)</label>
+  <label id="output-row">Write outputs to (optional, e.g. ./runs):
     <input type="text" id="output_dir" placeholder="leave blank to not write files">
   </label>
   <button onclick="startRun()">Start</button>
@@ -679,15 +744,30 @@ let lastRenderedKey = null;
 let lastRenderedOutput = null;
 let runId = null;
 
+function updateWorkflowForm() {
+  const crews = document.getElementById('workflow').value === 'feature-crews';
+  document.getElementById('example-row').hidden = !crews;
+  document.getElementById('crew-hint').hidden = !crews;
+  document.getElementById('output-row').hidden = crews;
+  document.getElementById('retry-row').hidden = crews;
+  document.getElementById('goal').hidden = crews && Boolean(document.getElementById('example').value);
+}
+document.getElementById('workflow').addEventListener('change', updateWorkflowForm);
+document.getElementById('example').addEventListener('change', updateWorkflowForm);
+updateWorkflowForm();
+
 async function startRun() {
   const startButton = document.querySelector('#start button');
   startButton.disabled = true;
   const goal = document.getElementById('goal').value;
   const autonomous = document.getElementById('autonomous').checked;
   const keep_retrying = document.getElementById('keep_retrying').checked;
-  const output_dir = document.getElementById('output_dir').value;
+  const workflow = document.getElementById('workflow').value;
+  const featureMode = workflow === 'feature-crews';
+  const example = featureMode ? document.getElementById('example').value : '';
+  const output_dir = featureMode ? '' : document.getElementById('output_dir').value;
   const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({goal, autonomous, keep_retrying, output_dir})});
+    body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example})});
   const body = await res.json();
   if (!body.ok) {
     startButton.disabled = false;
@@ -724,12 +804,18 @@ function renderRunBar(state) {
   button.style.display = state.done ? 'none' : '';
   button.disabled = state.stopping;
   document.getElementById('run-status').textContent = state.done
-    ? ({completed: 'Completed. All workflow steps and checks passed.',
+    ? ({completed: state.workflow === 'feature-crews'
+          ? (state.verification === 'PASS' ? 'Feature crews completed. Integration QA passed.'
+                                         : 'Feature crew preview complete. Integration QA not run.')
+          : 'Completed. All workflow steps and checks passed.',
          stopped: 'Stopped. Completed outputs were kept; nothing was rolled back.',
-         failed: 'Did not complete. See the activity log or retry in Previous projects.'}[state.outcome]
+         failed: state.workflow === 'feature-crews' && state.verification
+           ? (state.verification === 'NOT_RUN' ? 'Integration QA could not run. See the evidence.'
+                                               : 'Integration QA did not pass. See the evidence.')
+           : 'Did not complete. See the activity log or retry in Previous projects.'}[state.outcome]
        || 'Run ended.')
     : (state.stopping ? 'Stopping\\u2026 a model call or command already running may finish first; nothing after it starts.'
-                      : 'Running.');
+                      : (state.workflow === 'feature-crews' ? 'Running feature crews.' : 'Running.'));
 }
 
 function renderGateButtons(text) {
@@ -923,6 +1009,7 @@ async function loadHistory() {
       const description = document.createElement('span');
       description.title = project.brief;
       description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
+        + (project.workflow === 'feature-crews' ? ' | Feature crews' : '')
         + ' | ' + project.status + ' | ' + new Date(project.created_at).toLocaleString();
       item.append(retry, description);
       list.appendChild(item);
@@ -967,21 +1054,35 @@ attachIfRunning();
 
 @app.route("/")
 def index():
-    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO)
+    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=EXAMPLES)
 
 
 @app.route("/start", methods=["POST"])
 def start():
     body = request.get_json(silent=True)
-    if not isinstance(body, dict) or not isinstance(body.get("goal"), str) or not body["goal"].strip():
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error="Enter a project brief first."), 400
+    workflow = body.get("workflow", "release")
+    if workflow not in ("release", "feature-crews"):
+        return jsonify(ok=False, error="Choose a valid workflow."), 400
+    example = body.get("example") or None
+    goal = body.get("goal", "")
+    if example is not None:
+        if (workflow != "feature-crews" or not isinstance(example, str) or example not in EXAMPLES
+                or not isinstance(goal, str) or goal.strip()):
+            return jsonify(ok=False, error="Choose a valid feature-crew example or enter a brief, not both."), 400
+        goal = load_brief(example)
+    if not isinstance(goal, str) or not goal.strip():
         return jsonify(ok=False, error="Enter a project brief first."), 400
     output_dir = body.get("output_dir")
     if output_dir is not None and not isinstance(output_dir, str):
         return jsonify(ok=False, error="output_dir must be a string"), 400
     output_dir = (output_dir or "").strip() or None
-    started, error = start_run(body["goal"], autonomous=bool(body.get("autonomous")),
-                                output_dir=output_dir,
-                                keep_retrying=bool(body.get("keep_retrying", True)), record=True)
+    if workflow == "feature-crews" and output_dir:
+        return jsonify(ok=False, error="Feature crews return an in-memory preview only."), 400
+    started, error = start_run(goal, autonomous=bool(body.get("autonomous")), output_dir=output_dir,
+                               keep_retrying=workflow == "release" and bool(body.get("keep_retrying", True)),
+                               record=True, workflow=workflow, example=example)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -1015,7 +1116,8 @@ def retry_project():
         return jsonify(ok=False, error="That project was not found."), 404
     started, error = start_run(old["brief"], autonomous=old["autonomous"],
                                output_dir=old["output_root"] or None,
-                               keep_retrying=old["auto_retry"], record=True, parent_id=run_id)
+                               keep_retrying=old["auto_retry"], record=True, parent_id=run_id,
+                               workflow=old["workflow"], example=old["example"])
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -1028,7 +1130,8 @@ def state():
     with io.lock:
         return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
                         pending_id=io.pending_id, done=io.done, run_id=io.run_id,
-                        stopping=io.stop_event.is_set(), outcome=io.outcome)
+                        stopping=io.stop_event.is_set(), outcome=io.outcome,
+                        workflow=io.workflow, verification=io.verification)
 
 
 @app.route("/stop", methods=["POST"])

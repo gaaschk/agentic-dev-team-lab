@@ -35,8 +35,8 @@ class IntegrationSuite:
     def owners(self):
         return {owner for _, owners, _, _ in self.checks for owner in owners}
 
-    def run(self, files):
-        blocked = qa_verify.runtime_problem()
+    def run(self, files, *, check_stop=lambda: None):
+        blocked = qa_verify.runtime_problem(check_stop)
         if blocked:
             return {"verdict": "NOT_RUN", "reason": blocked, "checks": []}
 
@@ -44,6 +44,7 @@ class IntegrationSuite:
         results = []
         with TemporaryDirectory(prefix="lab-feature-integration-") as directory:
             for name, owners, entrypoints, mapping in self.checks:
+                check_stop()
                 row = {"name": name, "owners": owners}
                 missing = sorted(entrypoints - paths)
                 if missing:
@@ -51,7 +52,7 @@ class IntegrationSuite:
                 else:
                     try:
                         status, invocations = qa_verify._run_check(
-                            mapping, {"files": files}, Path(directory), lambda: None)
+                            mapping, {"files": files}, Path(directory), check_stop)
                         row.update(status=status, invocations=invocations)
                     except OSError as exc:
                         row.update(status="NOT_RUN", reason=f"Could not run check: {exc}")
