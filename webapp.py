@@ -1414,8 +1414,13 @@ def history():
         return jsonify(error="Could not load local project history."), 503
     current = run_state["io"]
     for project in projects:
+        if project["status"] in {"started", "running"}:
+            if current is None or current.run_id != project["id"]:
+                project["status"] = "interrupted"
+            elif current.done:
+                project["status"] = current.outcome
         project["download_url"] = None
-        if project["status"] not in {"started", "running", "stopped", "rejected"}:
+        if project["status"] in {"completed", "failed"}:
             try:
                 retained = candidate_store().load(project["id"])
                 if retained:
@@ -1424,11 +1429,6 @@ def history():
                                    verification_scope=retained["evidence"].get("scope", ""))
             except (OSError, ValueError):
                 project["artifact_error"] = "Saved candidate is unavailable or failed its integrity check."
-        if project["status"] in {"started", "running"}:
-            if current is None or current.run_id != project["id"]:
-                project["status"] = "interrupted"
-            elif current.done:
-                project["status"] = current.outcome
     return jsonify(projects=projects)
 
 
