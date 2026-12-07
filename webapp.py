@@ -32,6 +32,7 @@ from team_agents.markdown import render_document, to_html
 from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_history import ProjectHistory
+from team_agents.candidate_store import CandidateStore, candidate_digest
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
@@ -115,6 +116,8 @@ class WebIO:
         self.workflow = "release"
         self.verification = None
         self.project_files = ()
+        self.evidence = None
+        self.artifact_saved = False
         self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
         self.stop_event = threading.Event()
         # The run summary the page needs while a run is live.
@@ -456,6 +459,27 @@ def run_record(io):
         }
 
 
+def candidate_store():
+    """Host-owned retention, beside history and outside agent workspaces."""
+    return CandidateStore(project_history.path.parent.resolve() / "candidates")
+
+
+def retain_candidate(io, files, evidence, *, record):
+    """Keep the candidate and its evidence together; a bare verdict cannot verify it."""
+    digest = candidate_digest(files)
+    if evidence.get("candidate_digest") != digest:
+        raise ValueError("Verification evidence does not match this candidate.")
+    io.check_stop()
+    with io.lock:
+        io.check_stop()
+        if record:
+            candidate_store().save(io.run_id, files, evidence)
+        io.project_files = tuple((f["path"], f["content"]) for f in files)
+        io.verification = evidence["verdict"]
+        io.evidence = evidence
+        io.artifact_saved = record
+
+
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None):
     """Refuse to start a second run while one is still in progress, or if the
@@ -548,11 +572,13 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 io.start_stage("Combined implementation preview")
                 progress("Combined implementation preview", "done",
                          {"verification": verification, **result["implementation_preview"]})
-                with io.lock:
-                    io.check_stop()
-                    io.verification = verification
-                    io.project_files = tuple((f["path"], f["content"])
-                                             for f in result["implementation_preview"]["files"])
+                files = result["implementation_preview"]["files"]
+                evidence = (result.get("integration_evidence") or [{
+                    "verdict": "NOT_RUN", "candidate_digest": candidate_digest(files), "checks": [],
+                    "reason": "No host integration suite was supplied."}])[-1]
+                evidence = {**evidence, "workflow": workflow,
+                            "scope": "Host-supplied offline Python CLI integration checks; no deployment checks."}
+                retain_candidate(io, files, evidence, record=record)
                 with io.lock:
                     rejected = io.rejected
                 outcome = "rejected" if rejected else (
@@ -603,8 +629,19 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 team.checked.clear()
             final = run_delivery(nodes, state, revise=revise if keep_retrying else None, **controls)
             io.check_stop()
-            if run_dir and "proposal" in final:
-                publish_implementation(run_dir, final["proposal"], io)
+            if "proposal" in final:
+                files = final["proposal"]["files"]
+                evidence = final.get("qa_verify") or {
+                    "verdict": "NOT_RUN", "candidate_digest": candidate_digest(files), "checks": [],
+                    "reason": "No host QA execution evidence is available."}
+                evidence = {**evidence, "workflow": workflow,
+                            "scope": "Planned acceptance checks in an offline Python CLI sandbox; no deployment checks.",
+                            "reviews": {node.output: final[node.output] for node in nodes
+                                        if isinstance(node, Step) and node.kind == "check"
+                                        and node.output != "qa_verify" and node.output in final}}
+                retain_candidate(io, files, evidence, record=record)
+                if run_dir:
+                    publish_implementation(run_dir, final["proposal"], io)
             outcome = "completed"
         except SystemExit as exc:
             io.emit(str(exc))
@@ -930,7 +967,8 @@ function outcomeCopy(state) {
     return state.workflow === 'feature-crews'
       ? (state.verification === 'PASS' ? 'Feature crews completed. Integration QA passed.'
                                        : 'Feature crew preview complete. Integration QA not run.')
-      : 'Completed. All workflow steps and checks passed.';
+      : (state.verification === 'PASS' ? 'Completed. Planned acceptance checks passed.'
+                                       : 'Workflow finished. Acceptance checks not run; download is a draft.');
   }
   if (state.outcome === 'rejected') return 'You rejected at an approval gate. Nothing ran after it.';
   if (state.outcome === 'stopped') return 'Stopped. Completed outputs were kept; nothing was rolled back.';
@@ -958,6 +996,7 @@ function renderRunHeader(state) {
   if (state.keep_retrying) bits.push('Auto-retry on');
   if (state.output_dir) bits.push('Outputs: ' + state.output_dir);
   if (state.example_title) bits.push('Bundled example');
+  if (state.verification_scope) bits.push('Verification scope: ' + state.verification_scope);
   if (state.elapsed_seconds != null) {
     const total = Math.floor(state.elapsed_seconds);
     bits.push('Elapsed: ' + Math.floor(total / 60) + 'm ' + (total % 60) + 's');
@@ -978,8 +1017,8 @@ function renderRunBar(state) {
       : (state.verification === 'CHANGES_REQUIRED' ? 'Download draft (QA did not pass)'
                                                    : 'Download draft (QA not run)');
     download.onclick = () => { downloadedRunIds.add(state.run_id); };
-    // H3: a ZIP that was never downloaded disappears with the next run.
-    undownloadedResults = !downloadedRunIds.has(state.run_id);
+    // Retained downloads remain in history; warn only for unretained results.
+    undownloadedResults = !state.artifact_saved && !downloadedRunIds.has(state.run_id);
   } else {
     download.removeAttribute('href');
     // H3: a finished release run without a folder keeps its stage documents
@@ -1245,7 +1284,7 @@ async function loadHistory() {
       const item = document.createElement('li');
       const retry = document.createElement('button');
       retry.type = 'button';
-      retry.textContent = 'Retry';
+      retry.textContent = 'Run again';
       retry.disabled = project.status === 'running' || project.status === 'started';
       retry.onclick = () => retryProject(project, retry);
       const name = project.brief.trim().replace(/\\s+/g, ' ');
@@ -1261,6 +1300,13 @@ async function loadHistory() {
         + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
         + new Date(project.created_at).toLocaleString();
       item.append(retry, description);
+      if (project.download_url) {
+        const download = document.createElement('a');
+        download.href = project.download_url;
+        download.textContent = project.verification === 'PASS' ? ' Download (checks passed)' : ' Download draft';
+        download.title = project.verification_scope || 'See verification.json for the checks and scope.';
+        item.append(download);
+      }
       list.appendChild(item);
     }
   } catch {
@@ -1278,7 +1324,7 @@ async function retryProject(project, button) {
     const resultsAtRisk = undownloadedResults
       ? ' This replaces the current results; download them first if you want them.'
       : '';
-    button.textContent = 'Confirm: rerun with these settings?' + resultsAtRisk;
+    button.textContent = 'Confirm: start a new run with these settings?' + resultsAtRisk;
     button.dataset.confirming = '1';
     setTimeout(() => {
       if (button.dataset.confirming) {
@@ -1368,6 +1414,16 @@ def history():
         return jsonify(error="Could not load local project history."), 503
     current = run_state["io"]
     for project in projects:
+        project["download_url"] = None
+        if project["status"] not in {"started", "running", "stopped", "rejected"}:
+            try:
+                retained = candidate_store().load(project["id"])
+                if retained:
+                    project.update(download_url=f"/runs/{project['id']}/download",
+                                   verification=retained["evidence"]["verdict"],
+                                   verification_scope=retained["evidence"].get("scope", ""))
+            except (OSError, ValueError):
+                project["artifact_error"] = "Saved candidate is unavailable or failed its integrity check."
         if project["status"] in {"started", "running"}:
             if current is None or current.run_id != project["id"]:
                 project["status"] = "interrupted"
@@ -1412,6 +1468,8 @@ def state():
                         output_dir=io.output_dir, example_title=io.example,
                         elapsed_seconds=(time.time() - io.started_at
                                          if io.started_at and not io.done else None),
+                        artifact_saved=io.artifact_saved,
+                        verification_scope=(io.evidence or {}).get("scope"),
                         download_url=f"/runs/{io.run_id}/download"
                         if io.done and io.project_files and io.outcome != "stopped" else None)
 
@@ -1426,22 +1484,45 @@ WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(
 
 @app.route("/runs/<run_id>/download")
 def download_project(run_id):
-    # The ZIP is made from the completed in-memory candidate, never from a
-    # browser-provided path or a filesystem scan.
+    # Never read arbitrary filesystem paths: the store validates ID and integrity.
     io = run_state["io"]
-    if io is None:
-        return jsonify(error="That project is no longer available."), 404
-    with io.lock:
-        if (io.run_id != run_id or not io.done or not io.project_files
-                or io.outcome == "stopped"):
-            return jsonify(error="That project is not available to download."), 404
-        files, verdict = io.project_files, io.verification
+    record = None
+    if io is not None and io.run_id == run_id:
+        with io.lock:
+            if not io.done or io.outcome in {"stopped", "rejected"} or not io.project_files:
+                return jsonify(error="That project is not available to download."), 404
+            files = io.project_files
+            evidence = io.evidence or {"verdict": "NOT_RUN", "checks": [],
+                                      "reason": "No candidate-linked host evidence is available."}
+    else:
+        try:
+            history_row = project_history.get(run_id)
+            if history_row is None or history_row["status"] in {"started", "running", "stopped", "rejected"}:
+                return jsonify(error="That project is not available to download."), 404
+            record = candidate_store().load(run_id)
+        except (OSError, ValueError, sqlite3.Error):
+            return jsonify(error="Saved candidate failed its integrity check or is unavailable."), 422
+        if record is None:
+            return jsonify(error="That project is no longer available."), 404
+        files = tuple((f["path"], f["content"]) for f in record["files"])
+        evidence = record["evidence"]
+    try:
+        digest = candidate_digest([{"path": p, "content": c} for p, c in files])
+    except ValueError:
+        return jsonify(error="The candidate contains an unsafe archive path."), 422
+    if evidence.get("verdict") == "PASS" and evidence.get("candidate_digest") != digest:
+        return jsonify(error="Verification evidence does not match this candidate."), 422
+    evidence = {**evidence, "candidate_digest": digest}
+    verdict = evidence.get("verdict", "NOT_RUN")
 
     label, note = DOWNLOAD_LABELS.get(verdict, DOWNLOAD_LABELS["NOT_RUN"])
     archive = BytesIO()
     size = 0
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
-        bundle.writestr("QA-STATUS.txt", f"{verdict or 'NOT_RUN'}\n{note}\n")
+        bundle.writestr("QA-STATUS.txt", f"{verdict or 'NOT_RUN'}\n{note}\n"
+                         + evidence.get("scope", "") + "\n")
+        bundle.writestr("verification.json", json.dumps(evidence, indent=2))
+        bundle.writestr("candidate-sha256.txt", digest + "\n")
         for path, content in files:
             if not is_safe_relative_path(path):
                 return jsonify(error="The candidate contains an unsafe archive path."), 422
@@ -1459,7 +1540,7 @@ def download_project(run_id):
             bundle.writestr("project/" + "/".join(parts), data)
     archive.seek(0)
     response = send_file(archive, mimetype="application/zip", as_attachment=True,
-                         download_name=f"feature-crews-{run_id[:8]}-{label}.zip")
+                         download_name=f"project-{run_id[:8]}-{label}.zip")
     response.cache_control.no_store = True
     return response
 

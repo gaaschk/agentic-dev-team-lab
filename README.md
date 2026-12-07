@@ -623,9 +623,35 @@ reports that integration QA did not run. Once there is a combined candidate,
 **Download project** exports a ZIP after a QA pass. **Download draft** exports
 an unverified candidate if QA did not run or did not pass. The archive includes
 the exact files under `project/` and the verdict in `QA-STATUS.txt`. No server
-output folder is needed. Download before starting another run or restarting the
-server; the download is only for the current run.
+output folder is needed. Recorded candidates and their verification evidence
+are retained beside local project history, outside agent workspaces. Downloads
+remain available from **Previous projects** after another run or server restart.
+The archive includes the candidate digest and verification evidence; a digest
+identifies the exact file paths and contents checked, not production readiness.
 
 The normal sequential release still defaults to its existing behavior. Feature
 crews use the same approval and Stop controls. To retry a failed feature-crew
 run, choose **Retry** under **Previous projects**; the mode and example are kept.
+Retry starts a new linked run; it does not resume a checkpoint.
+
+### Releasing durable downloads
+
+Before rollout, use a separate staging checkout and history location. Complete a
+recorded run, download its ZIP, restart the staging server, and download the same
+run from Previous projects. Start a second run and confirm the first remains
+available. Inspect the archived verification evidence: required unsupported or
+failed checks must never appear as a pass. Exercise Stop and a repaired candidate
+to confirm an earlier revision's evidence cannot verify later files.
+
+Run `python3 -B -m unittest discover -s tests` with Flask installed. Tests needing
+the offline macOS sandbox or optional runtime packages may skip; inspect those
+skips before claiming coverage. No live model, staging, or deployment check is
+implied by unit test success.
+
+Back up local project history and retained candidate records together before
+release. Monitor retention failures, unavailable downloads, digest mismatches,
+and storage growth. Records are retained until the operator removes them; there
+is no automatic expiry in this slice. For rollback, return to the previous code
+revision and preserve the records. Old code ignores the additional files; its
+current-run-only download behavior returns. This change adds no deployment
+authority and makes no claim about browser QA, service health, or tenant isolation.

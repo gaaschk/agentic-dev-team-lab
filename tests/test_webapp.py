@@ -700,7 +700,7 @@ class KeepRetryingAndStopTests(TestCase):
             self.assertEqual(list(Path(tmp).glob("*/implementation")), [])
         self.assertEqual(reviews, [])
         self.assertTrue(any("Stopped at gate signoff" in line for line in io.log))
-        self.assertEqual((io.outcome, status), ("failed", "failed"))
+        self.assertEqual((io.outcome, status), ("rejected", "rejected"))
 
         # Autonomous: no prompt opens, but the failing check still forces a revision.
         reviews = []
