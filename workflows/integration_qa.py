@@ -1,9 +1,11 @@
 """Host-supplied integration checks for feature crew previews."""
 import json
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from team_agents import qa_verify
+from team_agents.candidate_store import candidate_digest
 
 
 class IntegrationSuite:
@@ -36,9 +38,12 @@ class IntegrationSuite:
         return {owner for _, owners, _, _ in self.checks for owner in owners}
 
     def run(self, files, *, check_stop=lambda: None):
+        files = deepcopy(files)
+        digest = candidate_digest(files)
         blocked = qa_verify.runtime_problem(check_stop)
         if blocked:
-            return {"verdict": "NOT_RUN", "reason": blocked, "checks": []}
+            return {"verdict": "NOT_RUN", "candidate_digest": digest,
+                    "reason": blocked, "checks": []}
 
         paths = {file["path"] for file in files}
         results = []
@@ -59,4 +64,4 @@ class IntegrationSuite:
                 results.append(row)
         statuses = {row["status"] for row in results}
         verdict = "NOT_RUN" if "NOT_RUN" in statuses else "CHANGES_REQUIRED" if "FAIL" in statuses else "PASS"
-        return {"verdict": verdict, "checks": results}
+        return {"verdict": verdict, "candidate_digest": digest, "checks": results}

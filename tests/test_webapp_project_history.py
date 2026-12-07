@@ -71,6 +71,9 @@ class ProjectHistoryWebTests(TestCase):
                                                               "output_dir": tmp}).status_code, 200)
                 first = wait(client)
                 self.assertEqual(first["outcome"], "completed")
+                self.assertEqual(first["verification"], "NOT_RUN")
+                self.assertTrue(first["artifact_saved"])
+                self.assertEqual(client.get(first["download_url"]).status_code, 200)
                 old = client.get("/history").get_json()["projects"][0]
                 old_output = Path(old["run_path"])
                 self.assertEqual((old_output / "draft" / "old.py").read_text(), "old")
@@ -96,3 +99,48 @@ class ProjectHistoryWebTests(TestCase):
                 client = web.app.test_client()
                 self.assertEqual(client.get("/history").get_json()["projects"][0]["status"], "interrupted")
                 self.assertEqual(client.post("/retry", json={"run_id": "missing"}).status_code, 404)
+
+    def test_release_without_output_directory_survives_restart_with_exact_qa_evidence(self):
+        web = _import_webapp()
+        files = [{"path": "main.py", "content": "print('ready')"}]
+        evidence = {"verdict": "PASS", "candidate_digest": web.candidate_digest(files),
+                    "checks": [{"criterion_id": "AC1", "name": "prints ready", "status": "PASS"}]}
+
+        class Release:
+            def __init__(self, **_):
+                pass
+            def planning(self):
+                return (Step("Plan", ("goal",), "approved_team", lambda _f, _g: {}),)
+            def preview(self, result):
+                return result
+            def approved_nodes(self, _):
+                return ()
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "list_routes", return_value=[]),
+              patch.object(web, "build_runtime", return_value=(None, SimpleNamespace(notes={}), AgentRetry())),
+              patch.object(web, "ManagedRelease", Release),
+              patch.object(web, "run_delivery", return_value={"proposal": {"files": files}, "qa_verify": evidence})):
+            client = web.app.test_client()
+            self.assertEqual(client.post("/start", json={"goal": "Print ready", "autonomous": True}).status_code, 200)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                state = client.get("/state").get_json()
+                if state["done"]:
+                    break
+                time.sleep(.01)
+            self.assertEqual(state["outcome"], "completed")
+            self.assertEqual(state["verification"], "PASS")
+            self.assertIsNone(state["output_dir"])
+            with patch.object(web, "run_state", {"io": None}):
+                self.assertEqual(client.get(state["download_url"]).status_code, 200)
+                history = client.get("/history").get_json()["projects"][0]
+                self.assertEqual(history["verification"], "PASS")
+                self.assertEqual(history["download_url"], state["download_url"])
+            page = client.get("/").get_data(as_text=True)
+            self.assertIn("Workflow finished. Acceptance checks not run; download is a draft.", page)
+            self.assertIn("Verification scope: ", page)
+            self.assertIn("start a new run with these settings", page)

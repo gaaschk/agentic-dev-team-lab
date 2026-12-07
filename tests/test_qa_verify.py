@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from team_agents import sandbox
 from team_agents.agent_retry import AgentRetry, RetryableAgentError
+from team_agents.candidate_store import candidate_digest
 from team_agents.profiles import load_profiles
 from team_agents.qa_verify import LAUNCH, parse_mapping, runtime_problem, source_problems, verify
 from team_agents.reviewer_agent import ask_agent_reviewer
@@ -145,7 +146,9 @@ class ManagedQAVerifyTests(TestCase):
                                              "QA — QA Verify", "Reviewer"])
         result = state["qa_verify"]
         self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["candidate_digest"], candidate_digest(GOOD["files"]))
         run, = result["checks"][0]["invocations"]
+        self.assertGreaterEqual(run["duration_seconds"], 0)
         self.assertEqual((run["command"], run["exit"], run["stdout"], run["problems"]),
                          (["python3", "notes.py", "add", "milk"], 0, "saved: milk\n", []))
         # The Implementer had the structured QA plan; the verifier saw names, not contents.
@@ -196,9 +199,30 @@ class ManagedQAVerifyTests(TestCase):
                 self.assertIn("Nothing was published", stopped)
                 self.assertEqual(revised, [])  # no revision can fix it, so none is spent
                 self.assertNotIn("Reviewer", scripted.stages())
+                self.assertEqual(outputs["QA — QA Verify"]["candidate_digest"],
+                                 candidate_digest(GOOD["files"]))
                 check, = outputs["QA — QA Verify"]["checks"]
                 self.assertEqual(check["status"], "NOT_RUN")
                 self.assertIn(reason, check["reason"])
+
+    def test_verification_digest_changes_with_candidate_and_freezes_input(self):
+        from copy import deepcopy
+
+        candidate = deepcopy(GOOD)
+        original_digest = candidate_digest(candidate["files"])
+
+        def mapping(*args, **kwargs):
+            # A caller changing its source while verification runs must not
+            # change what the host actually tests or what its digest describes.
+            candidate["files"][0]["content"] = BROKEN["files"][0]["content"]
+            return json.dumps(MAPPED)
+
+        with sandboxed():
+            result = verify(None, PLAN, DESIGN, QA_PLAN, candidate,
+                            decide=mapping, profile=load_profiles()["qa"])
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["candidate_digest"], original_digest)
+        self.assertNotEqual(result["candidate_digest"], candidate_digest(candidate["files"]))
 
     def test_the_host_shell_setting_never_runs_checks_outside_the_sandbox(self):
         with sandboxed(available=False, shell="host"), \

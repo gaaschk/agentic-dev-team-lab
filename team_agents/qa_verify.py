@@ -10,10 +10,13 @@ import json
 import os
 import subprocess
 import tempfile
+import time
+from copy import deepcopy
 from pathlib import Path
 
 from . import sandbox
 from .agent_retry import RetryableAgentError
+from .candidate_store import candidate_digest
 from .implementer_agent import is_safe_relative_path
 from .model_config import agent_model
 
@@ -254,7 +257,9 @@ def _run_check(mapping, proposal, root, check_stop):
     for run in mapping["invocations"]:
         check_stop()
         argv = ["python3", "-I", "-B", "-S", "-c", LAUNCH, run["entrypoint"], *run["args"]]
+        started = time.monotonic()
         code, out, err = _process(argv, scratch, run["stdin"])
+        duration_seconds = time.monotonic() - started
         if code is None:
             problems = [f"timed out after {TIMEOUT}s"]
         else:
@@ -265,7 +270,8 @@ def _run_check(mapping, proposal, root, check_stop):
             problems.append("process reached the output limit")
         runs.append({"command": ["python3", run["entrypoint"], *run["args"]],
                      **({"stdin": run["stdin"][:SHOWN]} if run["stdin"] else {}),
-                     "exit": code, "stdout": out[:SHOWN], "stderr": err[:SHOWN], "problems": problems})
+                     "exit": code, "stdout": out[:SHOWN], "stderr": err[:SHOWN], "problems": problems,
+                     "duration_seconds": duration_seconds})
         if problems:
             return "FAIL", runs
     return "PASS", runs
@@ -275,6 +281,10 @@ def verify(failure, plan, design, qa_plan, proposal, *, decide, profile, check_s
     """PASS only if every planned check ran and passed. A failed check is
     CHANGES_REQUIRED, for the Implementer; anything that could not run is
     NOT_RUN, which no revision can fix, so it stops the run."""
+    # Freeze the source before asking a model or launching a process: the digest
+    # describes exactly the copies exercised, even if a caller later edits input.
+    proposal = deepcopy(proposal)
+    digest = candidate_digest(proposal["files"])
     mappings = request_mapping(failure, plan, design, qa_plan, proposal, decide=decide, profile=profile)
     blocked = runtime_problem(check_stop) if any(m["supported"] for m in mappings) else None
     results = []
@@ -298,4 +308,4 @@ def verify(failure, plan, design, qa_plan, proposal, *, decide, profile, check_s
     statuses = {row["status"] for row in results}
     verdict = "NOT_RUN" if "NOT_RUN" in statuses else "CHANGES_REQUIRED" if "FAIL" in statuses else "PASS"
     return {"verdict": verdict, "summary": SUMMARY[verdict], "environment": ENVIRONMENT,
-            "checks": results}
+            "candidate_digest": digest, "checks": results}

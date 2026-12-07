@@ -99,7 +99,19 @@ class WebFeatureCrewTests(TestCase):
             self.assertEqual(client.post("/retry", json={"run_id": state["run_id"]}).status_code, 200)
             again = self.wait(client, lambda s: s["done"])
             self.assertEqual(again["verification"], "NOT_RUN")
-            self.assertEqual(client.get(state["download_url"]).status_code, 404)
+            self.assertEqual(client.get(state["download_url"]).status_code, 200)
+            # A new server has no in-memory run, but can still serve retained results.
+            with patch.object(web, "run_state", {"io": None}):
+                retained = client.get(state["download_url"])
+                self.assertEqual(retained.status_code, 200)
+                with ZipFile(BytesIO(retained.data)) as archive:
+                    evidence = json.loads(archive.read("verification.json"))
+                    self.assertEqual(evidence["verdict"], "NOT_RUN")
+                    self.assertEqual(archive.read("candidate-sha256.txt").decode().strip(),
+                                     evidence["candidate_digest"])
+                old = next(p for p in client.get("/history").get_json()["projects"]
+                           if p["id"] == state["run_id"])
+                self.assertEqual(old["download_url"], state["download_url"])
             newest = client.get("/history").get_json()["projects"][0]
             self.assertEqual((newest["workflow"], newest["parent_id"]), ("feature-crews", state["run_id"]))
 
@@ -160,6 +172,11 @@ class WebFeatureCrewTests(TestCase):
             io.verification = "PASS"
             self.assertEqual(client.get(url).status_code, 404)
             io.done, io.outcome = True, "completed"
+            # A bare model/UI verdict is not host verification evidence.
+            response = client.get(url)
+            self.assertIn("-draft.zip", response.headers["Content-Disposition"])
+            io.evidence = {"verdict": "PASS", "candidate_digest": web.candidate_digest([
+                {"path": p, "content": c} for p, c in io.project_files]), "checks": []}
             response = client.get(url)
             self.assertTrue(response.cache_control.no_store)
             self.assertIn("-verified.zip", response.headers["Content-Disposition"])
@@ -167,6 +184,7 @@ class WebFeatureCrewTests(TestCase):
                 self.assertIn(b"PASS", archive.read("QA-STATUS.txt"))
                 self.assertEqual(archive.read("project/src/example.py"), b"print('hello')")
             io.verification, io.outcome = "CHANGES_REQUIRED", "failed"
+            io.evidence = {**io.evidence, "verdict": "CHANGES_REQUIRED"}
             response = client.get(url)
             self.assertIn("-draft.zip", response.headers["Content-Disposition"])
             with ZipFile(BytesIO(response.data)) as archive:
@@ -181,3 +199,15 @@ class WebFeatureCrewTests(TestCase):
         io.project_files = (("note:stream.txt", ""),)
         with patch.object(web, "run_state", {"io": io}):
             self.assertEqual(web.app.test_client().get(f"/runs/{io.run_id}/download").status_code, 422)
+
+    def test_download_rejects_stale_pass_evidence_after_candidate_changes(self):
+        web = _import_webapp()
+        io = web.WebIO()
+        io.done, io.outcome = True, "completed"
+        original = [{"path": "main.py", "content": "print('first')"}]
+        io.evidence = {"verdict": "PASS", "candidate_digest": web.candidate_digest(original), "checks": []}
+        io.project_files = (("main.py", "print('changed')"),)
+        with patch.object(web, "run_state", {"io": io}):
+            response = web.app.test_client().get(f"/runs/{io.run_id}/download")
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("does not match", response.get_json()["error"])
