@@ -101,8 +101,7 @@ class WebFeatureCrewTests(TestCase):
                             if feature == "storage" else []}
                 elif phase == "answer crew requests 1":
                     data = {"interface": "lookup(id)", "plan": "Add a lookup", "blockers": [],
-                            "requests": [], "answers": [
-                                {"finding_id": "followup:1:usage:1", "answer": "Use lookup(id)"}]}
+                            "requests": [], "answers": {"followup:1:usage:1": "Use lookup(id)"}}
                 elif phase == "recheck crew requests 1":
                     data = {"verified": ["followup:1:usage:1"], "requests": []}
                 elif phase == "build preview":
