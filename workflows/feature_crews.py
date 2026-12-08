@@ -54,6 +54,15 @@ def _check_answer_ids(result, messages, crew, kind):
             f"Missing IDs: {missing or 'none'}. Duplicate or unexpected IDs: {extra or 'none'}.")
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise InvalidArtifact(f"JSON object repeats field {key[:100]!r}.")
+        result[key] = value
+    return result
+
+
 def _validate(value, schema, path="artifact"):
     kind = schema["type"]
     if kind == "string":
@@ -211,7 +220,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         if schema is None:
             return parse_files(raw), reservation
         try:
-            result = json.loads(raw)
+            result = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except InvalidArtifact:
+            raise
         except (TypeError, ValueError):
             raise InvalidArtifact("Expected one JSON object, without Markdown or extra text.") from None
         _check(result, schema)
@@ -348,7 +359,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     def peer_requests(f):
         return array(obj(target={**STR, "enum": [peer for peer in ids if peer != f]}, concern=STR))
 
+    def design_context(designs):
+        # Old answers contain IDs from a different round. The current inbox is
+        # the only source of request IDs an owner should answer.
+        return {feature: {key: design[key] for key in ("interface", "plan", "blockers") if key in design}
+                for feature, design in designs.items()}
+
     def resolve(f, *, phase="reply and revise", peer_designs=initial, contract=None, messages=None):
+        followup = messages is not None and contract is None
         messages = inbox[f] if messages is None else messages
         targets = [peer for peer in ids if peer != f]
         schema = obj(**RESOLUTION["properties"], requests=peer_requests(f)) if targets else RESOLUTION
@@ -368,6 +386,18 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                          "approved scope, report a blocker. Do not invent an alternative contract "
                          "or defer a missing operation to another round of requests.")
             context["shared_contract"] = contract
+        if followup:
+            peers = design_context(peer_designs)
+            context.update(design=peers[f], peer_designs=peers)
+            answer_ids = [message["finding_id"] for message in messages]
+            schema = obj(**{**schema["properties"], "answers": obj(**dict.fromkeys(answer_ids, STR))})
+            guidance += (" This is a new round. Only answer the listed inbox requests. "
+                         "Put each response under its exact required key in the answers object. "
+                         "Do not answer previous reviews or repeat their IDs.")
+            result = call(crews[f]["lead"], f"{f}: {phase}", guidance, context, schema)
+            # Keep the internal collaboration and UI artifact shape unchanged.
+            return {**result, "answers": [{"finding_id": key, "answer": result["answers"][key]}
+                                           for key in answer_ids]}
         return call(crews[f]["lead"], f"{f}: {phase}", guidance, context, schema,
                     validate=lambda result: _check_answer_ids(result, messages, f, "challenge"))
 
@@ -446,7 +476,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "request_id of each request the updated design meets in verified. Keep unmet "
                 "requests in requests, separately, and include any new concrete needs discovered "
                 "in the updated designs. This step does not revise designs or answer incoming requests.",
-                {"feature": by_id[f], "peer_designs": {**before, **replies},
+                {"feature": by_id[f], "peer_designs": design_context({**before, **replies}),
                  "your_requests": [{"request_id": item["finding_id"], "target": item["target"],
                                     "concern": item["concern"]} for item in mine[f]]},
                 obj(verified=array({**STR, "enum": [item["finding_id"] for item in mine[f]]}),

@@ -116,18 +116,22 @@ class FeatureCrewTests(unittest.TestCase):
                     if progressive:
                         interface += "; " + "; ".join(item["concern"] for item in needs[:number])
                     result = {"interface": interface, "plan": f"Storage: {interface}", "requests": [],
-                              "answers": [{"finding_id": item["finding_id"], "answer": interface}
-                                          for item in payload["inbox"]],
+                              "answers": {item["finding_id"]: interface for item in payload["inbox"]},
                               "blockers": []}
+                    self.assertTrue(all("answers" not in design and "requests" not in design
+                                        for design in payload["peer_designs"].values()))
+                    self.assertNotIn("answers", payload["design"])
+                    self.assertNotIn('"submit:1"', task)
+                    answer_schema = kwargs["response_format"]["json_schema"]["schema"]["properties"]["answers"]
+                    current_ids = [item["finding_id"] for item in payload["inbox"]]
+                    self.assertEqual(answer_schema["required"], current_ids)
+                    self.assertFalse(answer_schema["additionalProperties"])
                     if number == 1 and invalid_answers:
                         attempt = events.count(stage)
-                        ids = [item["finding_id"] for item in payload["inbox"]]
                         if attempt == 2:
-                            self.assertIn(f"Missing IDs: {ids[-1]}", payload["prior_validation_error"])
-                            self.assertIn(f"Duplicate or unexpected IDs: {ids[0]}",
-                                          payload["prior_validation_error"])
+                            self.assertIn(current_ids[-1], payload["prior_validation_error"])
                         if attempt <= invalid_answers:
-                            result["answers"][-1]["finding_id"] = ids[0]
+                            result["answers"]["submit:1"] = result["answers"].pop(current_ids[-1])
                 elif phase.startswith("recheck crew requests "):
                     self.assertEqual(feature, "submit")
                     number = int(phase.rsplit(" ", 1)[-1])
@@ -282,7 +286,7 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertGreater(len(design["interface"]), 2000)
         self.assertEqual(events.count("submit: design"), 1)
 
-    def test_duplicate_peer_answer_is_corrected_before_requester_recheck(self):
+    def test_old_round_id_is_corrected_before_requester_recheck(self):
         result, events = self.simulate(peer_rounds=4, progressive=True, invalid_answers=1)
         owner = "draft: answer crew requests 1"
         requester = "submit: recheck crew requests 1"
@@ -293,7 +297,7 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(len({reply["finding_id"] for reply in replies}), 4)
 
     def test_persistently_invalid_peer_answer_does_not_advance(self):
-        with self.assertRaisesRegex(ValueError, "did not answer every challenge exactly once"):
+        with self.assertRaisesRegex(ValueError, "artifact.answers must have exactly these fields"):
             self.simulate(peer_rounds=4, progressive=True, invalid_answers=2)
 
     def test_missing_peer_operation_gets_two_targeted_rounds_without_pm(self):
@@ -351,7 +355,7 @@ class FeatureCrewTests(unittest.TestCase):
                 item = payload["inbox"][0]
                 self.assertEqual((item["from_feature"], item["concern"]), (peer, revisions[feature]))
                 result = {"interface": revisions[feature], "plan": "Publish " + revisions[feature],
-                          "answers": [{"finding_id": item["finding_id"], "answer": "Added"}],
+                          "answers": {item["finding_id"]: "Added"},
                           "blockers": [], "requests": []}
             elif phase == "recheck crew requests 1":
                 self.assertNotIn("inbox", payload)
@@ -412,7 +416,7 @@ class FeatureCrewTests(unittest.TestCase):
                           if feature == "submit" and phase == "reply and revise" else []}
             elif phase.startswith("answer crew requests"):
                 result = {**answer(number), "blockers": [], "requests": [],
-                          "answers": [{"finding_id": m["finding_id"], "answer": "Done"} for m in payload["inbox"]]}
+                          "answers": {m["finding_id"]: "Done" for m in payload["inbox"]}}
             elif phase.startswith("recheck crew requests"):
                 result = recheck(number, payload)
             else:
@@ -466,7 +470,7 @@ class FeatureCrewTests(unittest.TestCase):
                     # The unrelated owner finishes only after usage has started its recheck.
                     self.assertTrue(usage_rechecking.wait(timeout=5), "usage waited for audit")
                 result = {"interface": "v2", "plan": "plan", "blockers": [], "requests": [],
-                          "answers": [{"finding_id": m["finding_id"], "answer": "Added"} for m in payload["inbox"]]}
+                          "answers": {m["finding_id"]: "Added" for m in payload["inbox"]}}
             elif phase == "recheck crew requests 1":
                 if feature == "usage":
                     self.assertEqual(payload["peer_designs"]["storage"]["interface"], "v2")
