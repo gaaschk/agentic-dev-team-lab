@@ -74,6 +74,26 @@ class WebFeatureCrewTests(TestCase):
             time.sleep(.01)
         self.fail(f"Run did not reach expected state: {state}")
 
+    def test_explicit_web_backlog_reaches_staffing_without_model_planning(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "ask_role", side_effect=ValueError("Stop at staffing")) as ask):
+            client = web.app.test_client()
+            response = client.post("/start", json={
+                "goal": "# Demo\n## Backlog and crew boundaries\n1. draft: Save and reopen a draft.",
+                "workflow": "feature-crews", "autonomous": True,
+            })
+            self.assertEqual(response.status_code, 200)
+            state = self.wait(client, lambda s: s["done"])
+            ask.assert_called_once()
+            self.assertEqual(ask.call_args.kwargs["stage"], "Feature crew staffing")
+            self.assertIn("Save and reopen a draft.", ask.call_args.args[1])
+            stages = {stage["name"]: stage for stage in state["stages"]}
+            self.assertEqual(stages["Product backlog"]["status"], "done")
+
     def test_custom_brief_shows_parallel_workers_and_crew_messages_then_keeps_mode_on_retry(self):
         web = _import_webapp()
         ids = ("storage", "usage")

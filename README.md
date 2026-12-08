@@ -571,8 +571,24 @@ treated as an already-submitted application.
 python3 -B plan_release.py --feature-crews "Create a fictional loan application with draft, submission, and status lookup."
 ```
 
-The product lead proposes epics, thin features, acceptance criteria, and
-dependencies. After approval, the PM staffs each feature from the Markdown
+By default the product lead proposes epics, features, acceptance criteria, and
+dependencies. If you already have the feature list, put it directly in the CLI
+brief or Feature Crews web prompt using this Markdown section:
+
+~~~markdown
+## Backlog and crew boundaries
+1. draft: Save an application and reopen it by ID after a restart.
+2. submit: Submit an existing draft once; replaying the request does not create another submission.
+   Depends on: draft
+~~~
+
+Use one numbered line per feature (up to six), a unique snake_case ID, and an
+observable requirement. An optional indented Depends on line lists comma-separated
+feature IDs; omit it when there is no required execution order. The runner validates
+the supplied backlog and skips the model planning call. This does not add independent
+QA or bypass approval.
+
+After approval, the PM staffs each feature from the Markdown
 roster. Separate crews design in parallel. Critics see the other designs and
 send concrete questions directly to the owning crews. Each lead must respond
 to every finding before any build preview. If a crew needs a peer to change its
