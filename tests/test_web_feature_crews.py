@@ -23,6 +23,7 @@ from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
 from team_agents.project_history import ProjectHistory
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunLease
+from workflows import feature_crews
 from test_webapp import _import_webapp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -298,11 +299,19 @@ class WebResumeTests(TestCase):
             for bad in (None, "../x", "not-a-uuid", 7):
                 self.assertEqual(resume(bad).status_code, 400)
             self.assertEqual(resume(str(uuid4())).status_code, 404)
-            for final in ("completed", "stopped", "rejected", "failed"):
+            for final in ("completed", "stopped", "rejected"):
                 with self.subTest(final=final):
                     self.assertEqual(resume(row(final)).status_code, 409)
             self.assertEqual(resume(row("running", workflow="release")).status_code, 409)
             self.assertEqual(resume(row("running", saved=False)).status_code, 409)
+            self.assertEqual(resume(row("failed", saved=False)).status_code, 409)
+            spent = row("failed")
+            checkpoint = web.run_checkpoint(spent)
+            checkpoint.limit = 1
+            with patch.object(web, "run_checkpoint", return_value=checkpoint):
+                self.assertEqual(resume(spent).status_code, 409)
+                listed = {p["id"]: p for p in client.get("/history").get_json()["projects"]}
+                self.assertFalse(listed[spent]["resumable"])
 
             corrupt = row("running")
             with sqlite3.connect(Path(tmp) / "run_checkpoints.sqlite3") as db:
@@ -388,6 +397,53 @@ class WebResumeTests(TestCase):
             while not first_io.done and time.monotonic() < deadline:
                 time.sleep(.02)
             self.assertTrue(first_io.done)
+
+    @skipIf(runtime_problem(), "offline QA sandbox unavailable")
+    def test_resume_failed_run_reuses_valid_legacy_replies_but_redoes_invalid_one(self):
+        web = _import_webapp()
+        original_digest = feature_crews._digest
+        model = LoanModel()
+
+        def legacy_digest(value):
+            if isinstance(value, tuple) and value[0] == "peer-answer-coverage-v1":
+                return original_digest(value[1])
+            return original_digest(value)
+
+        def bad_reply(system, task, *, stage, **kwargs):
+            if stage == PEER_RECHECK:
+                raise SystemExit("The previous runner failed following an incomplete owner reply.")
+            raw = model(system, task, stage=stage, **kwargs)
+            if stage == PEER_ANSWER:
+                return json.dumps({**json.loads(raw), "answers": []})
+            return raw
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None)):
+            client = web.app.test_client()
+            with (patch.object(web, "ask_role", side_effect=bad_reply),
+                  patch.object(feature_crews, "_digest", side_effect=legacy_digest),
+                  patch.object(feature_crews, "_check_answer_ids")):
+                self.assertEqual(client.post("/start", json=LOAN).status_code, 200)
+                failed = self.wait(client, lambda s: s["done"])
+            run_id = failed["run_id"]
+            self.assertEqual(failed["outcome"], "failed")
+            projects = client.get("/history").get_json()["projects"]
+            self.assertEqual([(p["id"], p["status"], p["resumable"]) for p in projects],
+                             [(run_id, "failed", True)])
+            after = LoanModel()
+            with patch.object(web, "ask_role", side_effect=after):
+                self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 200)
+                complete = self.wait(client, lambda s: s["done"])
+            self.assertEqual((complete["run_id"], complete["outcome"], complete["verification"]),
+                             (run_id, "completed", "PASS"))
+            self.assertEqual(after.calls, [PEER_ANSWER, PEER_RECHECK])
+            self.assertIn(f"[checkpoint] Redoing a saved reply that failed validation: {PEER_ANSWER}",
+                          complete["log"])
+            self.assertEqual(len(web.project_history.recent()), 1)
+            response = client.get(complete["download_url"])
+            self.assertEqual(download_summary(response.data), ("PASS", "PASS", True))
 
     def test_stop_is_final_and_never_resumable(self):
         web = _import_webapp()

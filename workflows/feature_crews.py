@@ -225,6 +225,16 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         # Earlier checkpoints saved schema-valid replies before checking answer coverage.
         key = _digest(request if validate is None else ("peer-answer-coverage-v1", request))
         saved = checkpoint.completed(label, key) if checkpoint else None
+        if checkpoint and saved is None and validate is not None:
+            legacy = checkpoint.completed(label, _digest(request))
+            if legacy is not None:
+                try:
+                    _check(legacy, schema)
+                    validate(legacy)
+                except InvalidArtifact:
+                    emit(f"[checkpoint] Redoing a saved reply that failed validation: {label}")
+                else:
+                    saved = legacy
         if saved is not None:
             try:
                 _check(saved, schema)

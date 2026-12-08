@@ -242,8 +242,9 @@ class WebIO:
 
 run_state = {"io": None}
 run_lock = threading.Lock()
-# Stopped, rejected, failed and completed runs are final; only an interrupted one resumes.
-RESUMABLE_STATUSES = ("started", "running")
+# Only incomplete Feature Crews runs can resume. Explicit Stop and rejection stay final.
+INTERRUPTED_STATUSES = ("started", "running")
+RESUMABLE_STATUSES = (*INTERRUPTED_STATUSES, "failed")
 project_history = ProjectHistory()
 
 
@@ -508,7 +509,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
-    resume_id continues an interrupted recorded feature-crew run under its own ID."""
+    resume_id continues a checkpointed feature-crew run under its own ID."""
     with run_lock:
         current = run_state["io"]
         if current is not None and not current.done:
@@ -543,13 +544,17 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 if not lease.acquire():
                     return False, "This run is already active in another server process."
                 io.lease = lease
-                # Re-read under the lease: a run that finished meanwhile stays final.
-                if resume_id is not None and (project_history.get(resume_id) or {}).get(
-                        "status") not in RESUMABLE_STATUSES:
-                    lease.release()
-                    return False, "Only an interrupted feature-crew run can be resumed."
+                if resume_id is not None:
+                    # Re-check after claiming the run so another server cannot replace its result.
+                    saved_run = project_history.get(resume_id)
+                    if (not saved_run or saved_run["workflow"] != "feature-crews"
+                            or saved_run["status"] not in RESUMABLE_STATUSES
+                            or candidate_store().load(resume_id) is not None
+                            or not run_checkpoint(resume_id).has_budget()):
+                        lease.release()
+                        return False, "This feature-crew run can no longer be resumed."
                 project_history.update(io.run_id, "running")
-            except (OSError, sqlite3.Error, KeyError, CheckpointError):
+            except (OSError, sqlite3.Error, KeyError, ValueError):
                 if io.lease:
                     io.lease.release()
                 return False, "Could not reserve this run for exclusive use."
@@ -825,7 +830,7 @@ PAGE = """
         <ol id="workboard-list"></ol>
       </section>
     </section>
-    <details id="history" class="workspace-disclosure"><summary>Previous projects<span>Retained candidates and verification evidence</span></summary><div class="disclosure-content"><p>Run again starts fresh with the same brief and settings. Resume continues an interrupted Feature Crews run under the same run ID. Completed steps are reused; unfinished steps and integration QA run again.</p><ul id="history-list"></ul></div></details>
+    <details id="history" class="workspace-disclosure"><summary>Previous projects<span>Retained candidates and verification evidence</span></summary><div class="disclosure-content"><p>Run again starts fresh with the same brief and settings. Resume continues an eligible failed or interrupted Feature Crews run under the same run ID. Completed steps are reused; unfinished steps and integration QA run again.</p><ul id="history-list"></ul></div></details>
     <details id="log-details" class="workspace-disclosure"><summary id="log-summary">Activity log</summary><pre id="log"></pre></details>
   </div>
 </main>
@@ -1322,7 +1327,7 @@ async function loadHistory() {
         const resume = document.createElement('button');
         resume.type = 'button';
         resume.textContent = 'Resume';
-        resume.title = 'Continue this interrupted run under the same run ID. Completed steps are '
+        resume.title = 'Continue this run under the same run ID. Completed steps are '
           + 'reused; unfinished steps and all integration QA run again.';
         resume.onclick = () => resumeProject(project, resume);
         item.append(resume);
@@ -1460,22 +1465,23 @@ def history():
     current = run_state["io"]
     for project in projects:
         project["resumable"] = False
-        if project["status"] in RESUMABLE_STATUSES:
-            if current is None or current.run_id != project["id"]:
+        is_current = current is not None and current.run_id == project["id"]
+        if project["status"] in INTERRUPTED_STATUSES:
+            if not is_current:
                 project["status"] = "interrupted"
-                if project["workflow"] == "feature-crews":
-                    try:
-                        project["resumable"] = (run_checkpoint(project["id"]).saved() > 0
-                                                and not run_lease(project["id"]).held_elsewhere())
-                    except (OSError, CheckpointError):
-                        pass
             elif current.done:
                 project["status"] = current.outcome
         project["download_url"] = None
-        if project["status"] in {"completed", "failed"}:
+        if project["status"] in {"completed", "failed", "interrupted"}:
             try:
                 retained = candidate_store().load(project["id"])
-                if retained:
+                if (project["workflow"] == "feature-crews" and not retained
+                        and project["status"] in {"failed", "interrupted"}
+                        and (not is_current or current.done)):
+                    checkpoint = run_checkpoint(project["id"])
+                    project["resumable"] = (checkpoint.saved() > 0 and checkpoint.has_budget()
+                                            and not run_lease(project["id"]).held_elsewhere())
+                if retained and project["status"] != "interrupted":
                     project.update(download_url=f"/runs/{project['id']}/download",
                                    verification=retained["evidence"]["verdict"],
                                    verification_scope=retained["evidence"].get("scope", ""))
@@ -1505,14 +1511,14 @@ def retry_project():
 
 @app.route("/resume", methods=["POST"])
 def resume_project():
-    """Continue an interrupted feature-crew run under the same run ID. The host
+    """Continue a failed or interrupted feature-crew run under the same run ID. The host
     checks the ID, its history row and its checkpoint before any model call."""
     body = request.get_json(silent=True)
     run_id = body.get("run_id") if isinstance(body, dict) else None
     try:
         run_key(run_id)
     except CheckpointError:
-        return jsonify(ok=False, error="Choose an interrupted project to resume."), 400
+        return jsonify(ok=False, error="Choose a failed or interrupted project to resume."), 400
     try:
         old = project_history.get(run_id)
     except (OSError, sqlite3.Error):
@@ -1521,17 +1527,22 @@ def resume_project():
         return jsonify(ok=False, error="That project was not found."), 404
     current = run_state["io"]
     if (old["workflow"] != "feature-crews" or old["status"] not in RESUMABLE_STATUSES
-            or (current is not None and current.run_id == run_id)):
-        return jsonify(ok=False, error="Only an interrupted feature-crew run can be resumed. Stopped, "
-                                       "rejected, failed and completed runs are final; use Run again."), 409
+            or (current is not None and not current.done)):
+        return jsonify(ok=False, error="Only an idle server can resume a failed or interrupted Feature Crews run. "
+                                       "Stopped, rejected, and completed runs cannot resume."), 409
     try:
-        saved = run_checkpoint(run_id).verify()
+        checkpoint = run_checkpoint(run_id)
+        saved = checkpoint.verify()
+        remaining = checkpoint.has_budget()
         retained = candidate_store().load(run_id)
     except (OSError, ValueError):  # CheckpointError is a ValueError
         return jsonify(ok=False, error="This run's checkpoint failed its integrity check. "
                                        "Nothing was resumed; use Run again to start fresh."), 422
     if not saved or retained is not None:
-        return jsonify(ok=False, error="This run has no resumable checkpoint; use Run again."), 409
+        return jsonify(ok=False, error="This run has no resumable checkpoint or already saved a final candidate. "
+                                       "Use Run again to start a new attempt."), 409
+    if not remaining:
+        return jsonify(ok=False, error="This run used its model-call budget. Use Run again for a fresh run."), 409
     started, error = start_run(old["brief"], autonomous=old["autonomous"], record=True,
                                workflow="feature-crews", example=old["example"], resume_id=run_id)
     return jsonify(ok=started, error=error), (200 if started else 409)

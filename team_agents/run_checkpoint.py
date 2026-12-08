@@ -161,6 +161,15 @@ class RunCheckpoint:
             return db.execute("SELECT COUNT(*) FROM crew_calls WHERE run_id = ? AND state = 'done'",
                               (self.run_id,)).fetchone()[0]
 
+    def has_budget(self):
+        """A resume must not reset the original run's model-call budget."""
+        if not self.path.exists():
+            return False
+        with self._transaction() as db:
+            used = db.execute("SELECT COUNT(*) FROM crew_calls WHERE run_id = ?",
+                              (self.run_id,)).fetchone()[0]
+        return used < self.limit
+
     def verify(self):
         """Check every saved reply before a resume starts; return how many are reusable."""
         if not self.path.exists():
