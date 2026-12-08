@@ -58,6 +58,12 @@ class IntegrationSuite:
                     try:
                         status, invocations = qa_verify._run_check(
                             mapping, {"files": files}, Path(directory), check_stop)
+                        # The random scratch path is not an observation; keep identical
+                        # candidates' evidence identical so a resumed repair is recognized.
+                        for item in invocations:
+                            for stream in ("stdout", "stderr"):
+                                for prefix in (str(Path(directory).resolve()), directory):
+                                    item[stream] = item[stream].replace(prefix, "<candidate>")
                         row.update(status=status, invocations=invocations)
                     except OSError as exc:
                         row.update(status="NOT_RUN", reason=f"Could not run check: {exc}")

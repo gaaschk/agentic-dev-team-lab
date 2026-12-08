@@ -1,15 +1,33 @@
 import json
-from threading import Barrier
+from pathlib import Path
+import sqlite3
+import tempfile
+from threading import Barrier, Event
 from unittest.mock import Mock
 import unittest
+from uuid import uuid4
 
+from examples.loan_crew_pilot import BRIEF, CHECKS
+from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
+from team_agents.candidate_store import candidate_digest
+from team_agents.qa_verify import runtime_problem
+from team_agents.run_checkpoint import RunCheckpoint
 from workflows.feature_crews import run
+from workflows.integration_qa import IntegrationSuite
+
+
+def lifecycles(items):
+    board = {}
+    for item in items:
+        board.setdefault(item["id"], []).append(item)
+    return board
 
 
 class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
-                 long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False):
+                 long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
+                 board=lambda item: None):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -104,13 +122,16 @@ class FeatureCrewTests(unittest.TestCase):
                 elif phase.startswith("recheck crew requests "):
                     self.assertEqual(feature, "submit")
                     number = int(phase.rsplit(" ", 1)[-1])
-                    self.assertEqual(payload["your_requests"], needs[number - 1:] if progressive else needs)
+                    asked = payload["your_requests"]
+                    self.assertEqual([{k: v for k, v in r.items() if k != "request_id"} for r in asked],
+                                     needs[number - 1:] if progressive else needs)
                     interface = payload["peer_designs"]["draft"]["interface"]
                     waiting = (needs[number:] if progressive
                                else [] if "update_status(" in interface else needs)
                     if progressive:
                         self.assertIn(needs[number - 1]["concern"], interface)
-                    result = {"requests": waiting}
+                    met = asked[:1] if progressive else [] if waiting else asked
+                    result = {"verified": [r["request_id"] for r in met], "requests": waiting}
                 elif phase == "adopt shared contract":
                     self.assertEqual(payload["shared_contract"], [decision])
                     result = {"interface": "revised interface", "plan": decision, "requests": [],
@@ -122,7 +143,7 @@ class FeatureCrewTests(unittest.TestCase):
                     self.assertEqual(feature, "submit")
                     self.assertEqual(payload["failures"][0]["name"], "restart")
                     result = {"files": [{"path": "draft.py" if foreign_repair else "submit.py",
-                                         "content": "print('repaired')"}]}
+                                         "content": "print('repaired')"}], "requests": []}
                 else:
                     self.assertEqual(phase, "build preview")
                     if long_design:
@@ -146,7 +167,7 @@ class FeatureCrewTests(unittest.TestCase):
         answers = iter([True, not reject])
         return run("Create a fictional loan application", decide=decide,
                    approve=lambda _: next(answers), emit=lambda _: None,
-                   integration=integration), events
+                   integration=integration, board=board), events
 
     def test_parallel_collaboration_then_dependency_order(self):
         result, events = self.simulate()
@@ -311,9 +332,10 @@ class FeatureCrewTests(unittest.TestCase):
                           "blockers": [], "requests": []}
             elif phase == "recheck crew requests 1":
                 self.assertNotIn("inbox", payload)
-                self.assertEqual(set(response_format["json_schema"]["schema"]["properties"]), {"requests"})
+                self.assertEqual(set(response_format["json_schema"]["schema"]["properties"]),
+                                 {"verified", "requests"})
                 self.assertEqual(payload["peer_designs"][peer]["interface"], revisions[peer])
-                result = {"requests": []}
+                result = {"verified": [payload["your_requests"][0]["request_id"]], "requests": []}
             else:
                 self.assertEqual(phase, "build preview")
                 builder_inputs[feature] = payload["designs"]
@@ -327,3 +349,179 @@ class FeatureCrewTests(unittest.TestCase):
                 self.assertEqual(design["interface"], revisions[owner])
                 self.assertEqual(design["plan"], "Publish " + revisions[owner])
                 self.assertEqual(len(design["answers"]), 1)
+
+    def test_workboard_shows_requester_owner_revision_and_verification(self):
+        posted = []
+        self.simulate(peer_rounds=2, board=posted.append)
+        board = lifecycles(posted)
+        first, second = board["followup:1:submit:1"], board["followup:2:submit:1"]
+        self.assertEqual({(i["requester"], i["owner"], i["kind"]) for i in first + second},
+                         {("submit", "draft", "request")})
+        # Round 1: the owner rewrote its design, but the requester's need was not met.
+        self.assertEqual([i["status"] for i in first], ["open", "revised", "reopened"])
+        self.assertEqual([i["status"] for i in second], ["open", "revised", "verified"])
+        self.assertEqual([i["revision"] for i in second], ["design r3", "design r4", "design r4"])
+
+    def two_crews(self, answer, recheck, *, requests=1):
+        """draft owns storage; submit asks it for something in follow-up rounds."""
+        ids, events = ("draft", "submit"), []
+
+        def decide(_, task, *, stage, **kwargs):
+            payload = json.loads(task.rsplit("\n", 1)[-1])
+            events.append(stage)
+            if stage == "Product backlog":
+                return json.dumps({"epics": [{"title": "Loans", "features": [
+                    {"id": f, "title": f, "depends_on": [], "acceptance": ["works"]} for f in ids]}]})
+            if stage == "Feature crew staffing":
+                return json.dumps({"crews": [{"feature": f, "lead": "architect", "critic": "qa",
+                                              "builder": "implementer"} for f in ids]})
+            if stage == "Reconcile shared contract":
+                return json.dumps({"decisions": ["draft publishes update_status"], "blockers": []})
+            feature, phase = stage.split(": ", 1)
+            number = int(phase.rsplit(" ", 1)[-1]) if phase[-1].isdigit() else 0
+            if phase == "design":
+                result = {"interface": "read only", "plan": "plan"}
+            elif phase == "cross-crew challenge":
+                result = {"findings": []}
+            elif phase in ("reply and revise", "adopt shared contract"):
+                result = {"interface": "read only", "plan": "plan", "answers": [], "blockers": [],
+                          "requests": [{"target": "draft", "concern": f"need {i}"} for i in range(requests)]
+                          if feature == "submit" and phase == "reply and revise" else []}
+            elif phase.startswith("answer crew requests"):
+                result = {**answer(number), "blockers": [], "requests": [],
+                          "answers": [{"finding_id": m["finding_id"], "answer": "Done"} for m in payload["inbox"]]}
+            elif phase.startswith("recheck crew requests"):
+                result = recheck(number, payload)
+            else:
+                result = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
+            return json.dumps(result)
+
+        run("Build a fictional loan workflow", decide=decide, approve=lambda _: True, emit=lambda _: None)
+        return events
+
+    def test_regrouped_or_reworded_requests_are_not_progress(self):
+        # Each round the owner rewords its design and the requester merges its open needs
+        # into fewer requests, verifying none. A falling count alone must not keep it going.
+        events = self.two_crews(
+            lambda n: {"interface": f"wording {n}", "plan": f"plan {n}"},
+            lambda n, payload: {"verified": [], "requests": [
+                {"target": "draft", "concern": f"merged need {n}"}] * (3 - n)},
+            requests=3)
+        self.assertIn("draft: answer crew requests 2", events)
+        self.assertNotIn("draft: answer crew requests 3", events)
+        self.assertLess(events.index("submit: recheck crew requests 2"), events.index("Reconcile shared contract"))
+
+    def test_verified_owner_revision_is_progress(self):
+        events = self.two_crews(
+            lambda n: {"interface": "update_status(id)", "plan": "publish"},
+            lambda n, payload: {"verified": [r["request_id"] for r in payload["your_requests"]], "requests": []})
+        self.assertNotIn("Reconcile shared contract", events)
+
+    def test_requester_rechecks_while_unrelated_owner_is_still_answering(self):
+        ids = ("storage", "usage", "audit", "report")
+        usage_rechecking = Event()
+
+        def decide(_, task, *, stage, **kwargs):
+            payload = json.loads(task.rsplit("\n", 1)[-1])
+            if stage == "Product backlog":
+                return json.dumps({"epics": [{"title": "Notes", "features": [
+                    {"id": f, "title": f, "depends_on": [], "acceptance": ["works"]} for f in ids]}]})
+            if stage == "Feature crew staffing":
+                return json.dumps({"crews": [{"feature": f, "lead": "architect", "critic": "qa",
+                                              "builder": "implementer"} for f in ids]})
+            feature, phase = stage.split(": ", 1)
+            asks = {"usage": "storage", "report": "audit"}
+            if phase == "design":
+                result = {"interface": "v1", "plan": "plan"}
+            elif phase == "cross-crew challenge":
+                result = {"findings": []}
+            elif phase == "reply and revise":
+                result = {"interface": "v1", "plan": "plan", "answers": [], "blockers": [],
+                          "requests": [{"target": asks[feature], "concern": "add lookup"}] if feature in asks else []}
+            elif phase == "answer crew requests 1":
+                if feature == "audit":
+                    # The unrelated owner finishes only after usage has started its recheck.
+                    self.assertTrue(usage_rechecking.wait(timeout=5), "usage waited for audit")
+                result = {"interface": "v2", "plan": "plan", "blockers": [], "requests": [],
+                          "answers": [{"finding_id": m["finding_id"], "answer": "Added"} for m in payload["inbox"]]}
+            elif phase == "recheck crew requests 1":
+                if feature == "usage":
+                    self.assertEqual(payload["peer_designs"]["storage"]["interface"], "v2")
+                    usage_rechecking.set()
+                result = {"verified": [r["request_id"] for r in payload["your_requests"]], "requests": []}
+            else:
+                result = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
+            return json.dumps(result)
+
+        result = run("Build notes", decide=decide, approve=lambda _: True, emit=lambda _: None)
+        self.assertEqual(len(result["collaboration"]["crew_followups"]), 1)
+
+    def test_rejection_is_never_reused_but_identical_approvals_and_replies_are(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = RunCheckpoint(Path(tmp) / "c.sqlite3", str(uuid4()))
+            asked = []
+            rejected = run(BRIEF, decide=LoanModel(), approve=lambda label: asked.append(label) and False,
+                           emit=lambda _: None, checkpoint=checkpoint)
+            self.assertIsNone(rejected)
+            approved = run(BRIEF, decide=LoanModel(), approve=lambda label: asked.append(label) or True,
+                           emit=lambda _: None, checkpoint=checkpoint)
+            # The "no" was not replayed: a person was asked the backlog question again.
+            self.assertEqual(asked, [asked[0], asked[0], asked[2]])
+            self.assertIn("backlog", asked[0])
+            self.assertIn("designs", asked[2])
+            replay = LoanModel()
+            again = run(BRIEF, decide=replay, approve=lambda label: self.fail(f"asked again: {label}"),
+                        emit=lambda _: None, checkpoint=checkpoint)
+        self.assertEqual(replay.calls, [])
+        self.assertEqual(again["implementation_preview"], approved["implementation_preview"])
+
+    @unittest.skipIf(runtime_problem(), "offline QA sandbox unavailable")
+    def test_loan_repair_peer_request_survives_restart_without_repeating_completed_calls(self):
+        class Crash(Exception):
+            pass
+
+        def crash(stage):
+            if stage == PEER_ANSWER:
+                raise Crash()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, run_id = Path(tmp) / "run_checkpoints.sqlite3", str(uuid4())
+            first, approvals = LoanModel(hold=crash), []
+            with self.assertRaises(Crash):
+                run(BRIEF, decide=first, approve=lambda label: approvals.append(label) or True,
+                    emit=lambda _: None, integration=IntegrationSuite(CHECKS),
+                    checkpoint=RunCheckpoint(path, run_id))
+            self.assertEqual(len(approvals), 2)
+            self.assertEqual(sorted(s for s in first.calls if s.endswith("integration repair")),
+                             [f"{f}: integration repair" for f in ("cli", "draft", "status", "submit")])
+            self.assertEqual(first.calls[-1], PEER_ANSWER)
+
+            # A new process: same run ID, same private checkpoint, a fresh model stand-in.
+            second, posted = LoanModel(), []
+            result = run(BRIEF, decide=second, approve=lambda label: approvals.append(label) or True,
+                         emit=lambda _: None, integration=IntegrationSuite(CHECKS),
+                         checkpoint=RunCheckpoint(path, run_id), board=posted.append)
+            self.assertEqual(second.calls, [PEER_ANSWER, PEER_RECHECK])  # only unfinished inference
+            self.assertEqual(len(approvals), 2)  # identical approved artifacts were not re-asked
+            with sqlite3.connect(path) as db:  # every outbound call, finished or not, used budget
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM crew_calls").fetchone()[0],
+                                 len(first.calls) + len(second.calls))
+
+        first_qa, retest = result["integration_evidence"]
+        self.assertEqual((first_qa["verdict"], retest["verdict"], result["verification"]),
+                         ("CHANGES_REQUIRED", "PASS", "PASS"))
+        self.assertEqual(retest["candidate_digest"], candidate_digest(result["implementation_preview"]["files"]))
+        exchange = result["repair_requests"]
+        self.assertEqual([(r["from_feature"], r["target"]) for r in exchange["requests"]["cli"]], [("cli", "submit")])
+        self.assertEqual(exchange["requester_rechecks"]["cli"]["verified"], ["repair:cli:1"])
+        board = lifecycles(posted)
+        request = board["repair:cli:1"]
+        self.assertEqual({(i["requester"], i["owner"]) for i in request}, {("cli", "submit")})
+        self.assertEqual([i["status"] for i in request], ["open", "revised", "verified"])
+        self.assertNotEqual(request[0]["revision"], request[1]["revision"])  # a new owner file revision
+        checks = [items for key, items in board.items() if key.startswith("qa:")]
+        self.assertEqual(len(checks), len(CHECKS))
+        for items in checks:
+            self.assertEqual(items[0]["status"], "failed")
+            self.assertEqual(items[-1]["status"], "verified")
+            self.assertEqual(items[-1]["revision"], "candidate " + retest["candidate_digest"][:12])

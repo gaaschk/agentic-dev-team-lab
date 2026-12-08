@@ -2,16 +2,36 @@ import importlib.util
 from io import BytesIO
 import json
 from pathlib import Path
+import shutil
+import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
-from threading import Barrier
-from unittest import TestCase, skipUnless
+from threading import Barrier, Event
+from unittest import TestCase, skipIf, skipUnless
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
 from zipfile import ZipFile
 
+from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
 from team_agents.project_history import ProjectHistory
+from team_agents.qa_verify import runtime_problem
+from team_agents.run_checkpoint import RunLease
 from test_webapp import _import_webapp
+
+ROOT = Path(__file__).resolve().parents[1]
+LOAN = {"workflow": "feature-crews", "example": "loan-crew-pilot", "autonomous": True}
+
+
+def download_summary(data):
+    with ZipFile(BytesIO(data)) as archive:
+        evidence = json.loads(archive.read("verification.json"))
+        return (archive.read("QA-STATUS.txt").decode().split("\n")[0], evidence["verdict"],
+                archive.read("candidate-sha256.txt").decode().strip() == evidence["candidate_digest"])
 
 
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
@@ -55,7 +75,7 @@ class WebFeatureCrewTests(TestCase):
                             "requests": [], "answers": [
                                 {"finding_id": "followup:1:usage:1", "answer": "Use lookup(id)"}]}
                 elif phase == "recheck crew requests 1":
-                    data = {"requests": []}
+                    data = {"verified": ["followup:1:usage:1"], "requests": []}
                 elif phase == "build preview":
                     parallel.wait(timeout=4)
                     data = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
@@ -211,3 +231,249 @@ class WebFeatureCrewTests(TestCase):
             response = web.app.test_client().get(f"/runs/{io.run_id}/download")
             self.assertEqual(response.status_code, 422)
             self.assertIn("does not match", response.get_json()["error"])
+
+
+@skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
+class WebResumeTests(TestCase):
+    """Resume keeps the run ID, redoes only unfinished inference, and always reruns QA."""
+
+    def wait(self, client, predicate, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = client.get("/state").get_json()
+            if predicate(state):
+                return state
+            time.sleep(.02)
+        self.fail(f"Run did not reach expected state: {state}")
+
+    def test_resume_is_validated_before_any_model_call(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "ask_role", side_effect=AssertionError("no model call"))):
+            history, client = web.project_history, web.app.test_client()
+
+            def row(status, workflow="feature-crews", saved=True):
+                run_id = history.start("brief", "", workflow=workflow,
+                                       example="loan-crew-pilot" if workflow == "feature-crews" else None)
+                history.update(run_id, status)
+                if saved:
+                    checkpoint = web.run_checkpoint(run_id)
+                    checkpoint.complete(checkpoint.reserve("Product backlog", "a" * 64), {"epics": []})
+                return run_id
+
+            def resume(run_id):
+                return client.post("/resume", json={"run_id": run_id})
+
+            for bad in (None, "../x", "not-a-uuid", 7):
+                self.assertEqual(resume(bad).status_code, 400)
+            self.assertEqual(resume(str(uuid4())).status_code, 404)
+            for final in ("completed", "stopped", "rejected", "failed"):
+                with self.subTest(final=final):
+                    self.assertEqual(resume(row(final)).status_code, 409)
+            self.assertEqual(resume(row("running", workflow="release")).status_code, 409)
+            self.assertEqual(resume(row("running", saved=False)).status_code, 409)
+
+            corrupt = row("running")
+            with sqlite3.connect(Path(tmp) / "run_checkpoints.sqlite3") as db:
+                db.execute("UPDATE crew_calls SET result = '{}' WHERE run_id = ?", (corrupt.replace("-", ""),))
+            reply = resume(corrupt)
+            self.assertEqual(reply.status_code, 422)
+            self.assertIn("integrity", reply.get_json()["error"])
+            self.assertEqual(history.get(corrupt)["status"], "running")  # the refusal changed nothing
+
+            busy = row("running")
+            lease = RunLease(Path(tmp) / "run_locks", busy)  # as if another server process held it
+            self.assertTrue(lease.acquire())
+            try:
+                listed = {p["id"]: p for p in client.get("/history").get_json()["projects"]}
+                self.assertFalse(listed[busy]["resumable"])
+                self.assertEqual(resume(busy).status_code, 409)
+            finally:
+                lease.release()
+            listed = {p["id"]: p for p in client.get("/history").get_json()["projects"]}
+            self.assertTrue(listed[busy]["resumable"])
+
+    @skipIf(runtime_problem(), "offline QA sandbox unavailable")
+    def test_loan_pilot_resumes_mid_repair_under_same_run_id(self):
+        web = _import_webapp()
+        reached, release = Event(), Event()
+
+        def hold(stage):
+            if stage == PEER_ANSWER:
+                reached.set()
+                release.wait(30)
+                raise SystemExit("[test] the first process is gone")
+
+        before = LoanModel(hold=hold)
+        with (tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir,
+              patch.object(web, "project_history", ProjectHistory(Path(first_dir) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "ask_role", side_effect=before)):
+            client = web.app.test_client()
+            self.assertEqual(client.post("/start", json=LOAN).status_code, 200)
+            self.assertTrue(reached.wait(60), "the repair request was never sent to its owner")
+            first_io = web.run_state["io"]
+            run_id = first_io.run_id
+            # Another server on the same data cannot resume while this process holds the run.
+            with patch.object(web, "run_state", {"io": None}):
+                self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 409)
+            # A restarted process sees exactly what was committed: copy history and checkpoint.
+            for name in ("history.db", "run_checkpoints.sqlite3"):
+                shutil.copy2(Path(first_dir) / name, Path(second_dir) / name)
+
+            after = LoanModel()
+            with (patch.object(web, "project_history", ProjectHistory(Path(second_dir) / "history.db")),
+                  patch.object(web, "run_state", {"io": None}),
+                  patch.object(web, "ask_role", side_effect=after)):
+                listed = client.get("/history").get_json()["projects"]
+                self.assertEqual([(p["id"], p["status"], p["resumable"]) for p in listed],
+                                 [(run_id, "interrupted", True)])
+                self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 200)
+                self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 409)
+                state = self.wait(client, lambda s: s["done"])
+                self.assertEqual((state["run_id"], state["resumed"], state["outcome"], state["verification"]),
+                                 (run_id, True, "completed", "PASS"))
+                self.assertEqual(after.calls, [PEER_ANSWER, PEER_RECHECK])
+                log = "\n".join(state["log"])
+                self.assertIn("[checkpoint] Reused completed reply: cli: integration repair", log)
+                self.assertIn("[checkpoint] Reused the earlier approval", log)
+                board = {item["id"]: item for item in state["workboard"]}
+                request = board["repair:cli:1"]
+                self.assertEqual((request["requester"], request["owner"]), ("cli", "submit"))
+                self.assertEqual([s["status"] for s in request["lifecycle"]], ["open", "revised", "verified"])
+                self.assertTrue(all(item["status"] == "verified" for key, item in board.items()
+                                    if key.startswith("qa:")))
+                self.assertIn("resumeProject", client.get("/").get_data(as_text=True))
+                with patch.object(web, "run_state", {"io": None}):  # served from retained history
+                    projects = client.get("/history").get_json()["projects"]
+                    self.assertEqual([(p["id"], p["status"]) for p in projects], [(run_id, "completed")])
+                    download = client.get(projects[0]["download_url"])
+                    self.assertIn("-verified.zip", download.headers["Content-Disposition"])
+                    self.assertEqual(download_summary(download.data), ("PASS", "PASS", True))
+                    self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 409)
+            release.set()  # end the first worker inside its own data folder
+            deadline = time.monotonic() + 30
+            while not first_io.done and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(first_io.done)
+
+    def test_stop_is_final_and_never_resumable(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "ask_role", side_effect=LoanModel())):
+            client = web.app.test_client()
+            self.assertEqual(client.post("/start", json={**LOAN, "autonomous": False}).status_code, 200)
+            state = self.wait(client, lambda s: s["pending_prompt"] is not None)
+            self.assertEqual(client.post("/stop", json={"run_id": state["run_id"]}).status_code, 200)
+            self.assertEqual(web.project_history.get(state["run_id"])["status"], "stopped")
+            self.assertEqual(self.wait(client, lambda s: s["done"])["outcome"], "stopped")
+            with patch.object(web, "run_state", {"io": None}):
+                project = client.get("/history").get_json()["projects"][0]
+                self.assertEqual((project["status"], project["resumable"]), ("stopped", False))
+                self.assertEqual(client.post("/resume", json={"run_id": state["run_id"]}).status_code, 409)
+            # The unanswered backlog prompt was never recorded as an approval.
+            with sqlite3.connect(Path(tmp) / "run_checkpoints.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM crew_approvals").fetchone()[0], 0)
+
+
+def _free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
+@skipIf(runtime_problem(), "offline QA sandbox unavailable")
+class RealProcessRestartTests(TestCase):
+    """Kill -9 the real web app process mid-repair, start a new one, and resume."""
+
+    def serve(self, data, *flags):
+        port = _free_port()
+        log_path = data / f"server-{port}.log"
+        log = log_path.open("w")
+        process = subprocess.Popen([sys.executable, str(ROOT / "tests" / "loan_restart_server.py"),
+                                    str(data), str(port), *flags], cwd=ROOT, stdout=log, stderr=log)
+        self.addCleanup(log.close)
+        self.addCleanup(lambda: process.poll() is None and (process.kill(), process.wait()))
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                urlopen(base + "/", timeout=2).read()
+                return process, base
+            except OSError:
+                time.sleep(.1)
+        self.fail("test server did not start: " + log_path.read_text())
+
+    def call(self, url, body=None):
+        request = Request(url, data=None if body is None else json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"},
+                          method="GET" if body is None else "POST")
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, response.read(), response.headers
+        except HTTPError as error:
+            return error.code, error.read(), error.headers
+
+    def until_done(self, base, timeout=120):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = json.loads(self.call(base + "/state")[1])
+            if state["done"]:
+                return state
+            time.sleep(.2)
+        self.fail("resumed run did not finish")
+
+    def test_killed_server_resumes_the_same_run_without_repeating_completed_calls(self):
+        self.assert_restart("--crash-at-peer-answer", [PEER_ANSWER, PEER_RECHECK])
+
+    def test_committed_request_wakes_its_owner_after_restart(self):
+        self.assert_restart("--crash-after-request", [PEER_ANSWER, PEER_RECHECK])
+
+    def test_saved_owner_revision_is_acknowledged_without_a_second_model_call(self):
+        self.assert_restart("--crash-after-revision", [PEER_RECHECK])
+
+    def assert_restart(self, mode, remaining_calls):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            first, base = self.serve(data, mode)
+            self.assertEqual(self.call(base + "/start", LOAN)[0], 200)
+            deadline = time.monotonic() + 120
+            while not (data / "crash-boundary").exists() and time.monotonic() < deadline:
+                time.sleep(.1)
+            self.assertTrue((data / "crash-boundary").exists(), f"never reached the crash boundary: {mode}")
+            run_id = json.loads(self.call(base + "/state")[1])["run_id"]
+            first.kill()  # SIGKILL: no finally block, no status update; the OS drops the lease
+            first.wait()
+
+            _, base = self.serve(data)
+            projects = json.loads(self.call(base + "/history")[1])["projects"]
+            self.assertEqual([(p["id"], p["status"], p["resumable"]) for p in projects],
+                             [(run_id, "interrupted", True)])
+            self.assertEqual(self.call(base + "/resume", {"run_id": run_id})[0], 200)
+            self.assertEqual(self.call(base + "/resume", {"run_id": run_id})[0], 409)
+            state = self.until_done(base)
+            self.assertEqual((state["run_id"], state["resumed"], state["outcome"], state["verification"]),
+                             (run_id, True, "completed", "PASS"))
+
+            before = (data / "calls-before-restart.log").read_text().splitlines()
+            after = (data / "calls-after-restart.log").read_text().splitlines()
+            self.assertEqual(after, remaining_calls)
+            self.assertEqual(sum(stage.endswith("integration repair") for stage in before), 4)
+            self.assertEqual(before.count(PEER_ANSWER), int(mode != "--crash-after-request"))
+            request = next(item for item in state["workboard"] if item["id"] == "repair:cli:1")
+            self.assertEqual([event["status"] for event in request["lifecycle"]],
+                             ["open", "revised", "verified"])
+            status, body, headers = self.call(base + f"/runs/{run_id}/download")
+            self.assertEqual(status, 200)
+            self.assertIn("-verified.zip", headers["Content-Disposition"])
+            self.assertEqual(download_summary(body), ("PASS", "PASS", True))
+            self.assertEqual(len(json.loads(self.call(base + "/history")[1])["projects"]), 1)
+            self.assertEqual(self.call(base + "/resume", {"run_id": run_id})[0], 409)

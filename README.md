@@ -42,7 +42,8 @@ the narrow limits described in [QA Verify](#qa-verify). The
 runner and execution approval.
 
 The baseline runner is linear, synchronous, and in memory. It doesn't save
-checkpoints or resume after the process exits. No agent decides whether to
+checkpoints or resume after the process exits; only recorded feature-crew runs
+in the web UI can resume (see Feature crews). No agent decides whether to
 bypass an approval; whether the Implementer's proposed files are ever written
 to disk is a human-configured, host-level decision (see Web UI below), not
 something an agent or the generic runner does on its own. The CLI and the
@@ -180,8 +181,10 @@ checks. The reviewer and the shown results let a person judge it, but the host
 can't prove that a mapping fully captures a check.
 
 **Previous projects** lists work started in the web UI after this feature
-was added. **Retry** starts a fresh run with the same brief and run options.
+was added. **Run again** starts a fresh run with the same brief and run options.
 It does not resume an old worker, copy approvals, or overwrite its output.
+**Resume** appears only for an interrupted feature-crew run and continues it
+under the same run ID (see Feature crews).
 History is stored locally in the git-ignored `.agents/project_history.sqlite3`.
 Avoid putting credentials in project briefs.
 
@@ -635,8 +638,37 @@ identifies the exact file paths and contents checked, not production readiness.
 
 The normal sequential release still defaults to its existing behavior. Feature
 crews use the same approval and Stop controls. To retry a failed feature-crew
-run, choose **Retry** under **Previous projects**; the mode and example are kept.
-Retry starts a new linked run; it does not resume a checkpoint.
+run, choose **Run again** under **Previous projects**; the mode and example are kept.
+Run again starts a new linked run; it does not resume a checkpoint.
+
+**Resume** is separate. If the server stops mid-run (for example, it is killed or
+restarted), an interrupted recorded feature-crew run can continue under the same
+run ID. The host keeps a private, versioned SQLite checkpoint beside project
+history (`.agents/run_checkpoints.sqlite3`, git-ignored). It holds only validated
+stage replies and completed approvals, each keyed by run ID, stage, and the exact
+input or artifact digest:
+
+- A completed reply is reused only for the identical stage input. Anything
+  unfinished, or any step whose input changed, calls the model again.
+- An approval is reused only for exactly the same artifact. A rejection or an
+  unanswered prompt is never saved, so it cannot be bypassed.
+- Integration QA is never saved: it always runs fresh on the exact combined
+  candidate, and only that evidence is retained with the download.
+- Each model call reserves budget (200 per run) in a committed transaction before
+  it starts, so calls a crash left unfinished still count after a resume.
+- A per-run operating-system lock lets only one server process run or resume a
+  run; the OS releases it if that process dies. Stopped, rejected, failed and
+  completed runs are final and never resumable. A checkpoint that fails its
+  integrity check is refused before any model call.
+
+The **Workboard** under the run shows each cross-crew request and failed check:
+requester, owner, the owner's design or file revision, and its lifecycle (open,
+revised by the owner, then verified by the requester or by fresh host QA).
+After a failed integration check, a crew whose fix needs another crew's file
+sends that owner a request instead of editing it; the owner answers with a
+revision of its own files, and the requester rechecks it before QA reruns.
+Answers, reworded or regrouped requests do not count as progress; only a
+requester-verified owner revision does.
 
 ### Releasing durable downloads
 
