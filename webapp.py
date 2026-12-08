@@ -33,6 +33,7 @@ from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_history import ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
+from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
@@ -127,11 +128,23 @@ class WebIO:
         self.output_dir = None
         self.example = None
         self.started_at = None
+        self.resumed = False
+        self.lease = None  # held for a recorded feature-crew run; the OS drops it if we die
+        self.workboard = {}  # item ID -> latest item plus its lifecycle
 
-    def request_stop(self, run_id):
+    def post_board(self, item):
         with self.lock:
-            if run_id != self.run_id or self.done or self.stop_event.is_set():
+            entry = self.workboard.setdefault(item["id"], {"lifecycle": []})
+            entry.update(item)
+            entry["lifecycle"].append({"status": item["status"], "revision": item["revision"]})
+
+    def request_stop(self, run_id, persist=None):
+        with self.lock:
+            if (run_id != self.run_id or self.done or self.stop_event.is_set()
+                    or (persist is not None and self.artifact_saved)):
                 return False
+            if persist is not None:
+                persist()  # acknowledge only after Stop survives a crash
             self.log.append("[operations] Stopping… whatever is already running (a model call "
                             "or command) may finish; nothing after it starts. Nothing is rolled back.")
             self.stop_event.set()
@@ -229,6 +242,8 @@ class WebIO:
 
 run_state = {"io": None}
 run_lock = threading.Lock()
+# Stopped, rejected, failed and completed runs are final; only an interrupted one resumes.
+RESUMABLE_STATUSES = ("started", "running")
 project_history = ProjectHistory()
 
 
@@ -464,6 +479,15 @@ def candidate_store():
     return CandidateStore(project_history.path.parent.resolve() / "candidates")
 
 
+def run_checkpoint(run_id):
+    """Private resume state, a sibling of project history; never in an agent workspace."""
+    return RunCheckpoint(project_history.path.parent.resolve() / "run_checkpoints.sqlite3", run_id)
+
+
+def run_lease(run_id):
+    return RunLease(project_history.path.parent.resolve() / "run_locks", run_id)
+
+
 def retain_candidate(io, files, evidence, *, record):
     """Keep the candidate and its evidence together; a bare verdict cannot verify it."""
     digest = candidate_digest(files)
@@ -481,9 +505,10 @@ def retain_candidate(io, files, evidence, *, record):
 
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
-              record=False, parent_id=None, workflow="release", example=None):
+              record=False, parent_id=None, workflow="release", example=None, resume_id=None):
     """Refuse to start a second run while one is still in progress, or if the
-    operations agent's environment check finds something a run can't survive."""
+    operations agent's environment check finds something a run can't survive.
+    resume_id continues an interrupted recorded feature-crew run under its own ID."""
     with run_lock:
         current = run_state["io"]
         if current is not None and not current.done:
@@ -504,12 +529,30 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         io.output_dir = output_dir
         io.example = example
         io.started_at = time.time()
-        if record:
+        if resume_id is not None:
+            io.run_id, io.resumed = resume_id, True
+        elif record:
             try:
                 io.run_id = project_history.start(goal, output_dir or "", autonomous,
                                                   keep_retrying, parent_id, workflow=workflow, example=example)
             except (OSError, sqlite3.Error, KeyError):
                 return False, "Could not save the project in local history."
+        if record and workflow == "feature-crews":
+            try:
+                lease = run_lease(io.run_id)
+                if not lease.acquire():
+                    return False, "This run is already active in another server process."
+                io.lease = lease
+                # Re-read under the lease: a run that finished meanwhile stays final.
+                if resume_id is not None and (project_history.get(resume_id) or {}).get(
+                        "status") not in RESUMABLE_STATUSES:
+                    lease.release()
+                    return False, "Only an interrupted feature-crew run can be resumed."
+                project_history.update(io.run_id, "running")
+            except (OSError, sqlite3.Error, KeyError, CheckpointError):
+                if io.lease:
+                    io.lease.release()
+                return False, "Could not reserve this run for exclusive use."
         run_state["io"] = io
 
     # A short random suffix, not just the second-resolution timestamp, keeps two
@@ -522,11 +565,13 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             try:
                 project_history.update(io.run_id, status, run_dir)
             except (OSError, sqlite3.Error, KeyError):
-                io.emit("[operations] Could not update local project history.")
+                return False
+        return True
 
     def worker():
         _thread_io[threading.get_ident()] = io
-        record_status("running")
+        if io.lease is None and not record_status("running"):
+            io.emit("[operations] Could not update local project history.")
         outcome = "failed"
         if run_dir:
             io.emit(f"[operations] Writing this run's output to {run_dir}")
@@ -558,11 +603,15 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                             _thread_io[thread_id] = previous
 
                 prompt = make_approval_prompt(io, autonomous)
+                if io.resumed:
+                    io.emit(f"[checkpoint] Resuming run {io.run_id}. Completed replies and approvals of "
+                            "identical artifacts are reused; unfinished calls and all integration QA run again.")
                 result = run_feature_crews(
                     goal, decide=decide, approve=lambda label: prompt(label).strip().lower() == "y",
                     emit=lambda message: io.emit(message) if not message.startswith("{") else None,
                     integration=IntegrationSuite(checks) if checks is not None else None,
-                    progress=progress, check_stop=io.check_stop)
+                    progress=progress, check_stop=io.check_stop,
+                    checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
@@ -668,8 +717,12 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         # A rejection at any gate is a decision, not a failure.
                         outcome = "rejected"
                     io.outcome = outcome
+                    recorded = record_status(outcome)
                     io.done = True
-                record_status(io.outcome)
+                if not recorded:
+                    io.emit("[operations] Could not update local project history.")
+                if io.lease:  # only after the final status is saved, so a resume sees it
+                    io.lease.release()
 
     threading.Thread(target=worker, daemon=True).start()
     return True, None
@@ -836,9 +889,18 @@ PAGE = """
   </div>
 </div>
 
+<section id="workboard" hidden>
+  <h2>Workboard</h2>
+  <p>Who asked whom, about which owner revision, and how each request or check moved:
+    open, revised by its owner, then verified by the requester or the host's fresh QA.</p>
+  <ol id="workboard-list"></ol>
+</section>
+
 <details id="history">
   <summary>Previous projects</summary>
-  <p>Retry starts fresh with the same brief and settings, in a new output folder.</p>
+  <p>Run again starts fresh with the same brief and settings, in a new run.
+    Resume continues an interrupted feature-crew run under the same run ID: completed
+    steps are reused, unfinished steps and all integration QA run again.</p>
   <ul id="history-list"></ul>
 </details>
 
@@ -996,6 +1058,7 @@ function renderRunHeader(state) {
   if (state.keep_retrying) bits.push('Auto-retry on');
   if (state.output_dir) bits.push('Outputs: ' + state.output_dir);
   if (state.example_title) bits.push('Bundled example');
+  if (state.resumed) bits.push('Resumed under the same run ID');
   if (state.verification_scope) bits.push('Verification scope: ' + state.verification_scope);
   if (state.elapsed_seconds != null) {
     const total = Math.floor(state.elapsed_seconds);
@@ -1242,12 +1305,14 @@ async function poll() {
   }
   renderGate(state);
   renderRunBar(state);
+  renderWorkboard(state.workboard || []);
   if (!state.done) setTimeout(poll, 1000);
   else {
     if (!state.run_id && previousRunId) {
       // The run we were watching is gone from memory: the server restarted.
       document.getElementById('run-status').textContent =
-        'This run is no longer available (the server restarted). See Previous projects.';
+        'This run is no longer available (the server restarted). An interrupted feature-crew run '
+        + 'can be resumed from Previous projects.';
     }
     document.getElementById('start').style.display = '';
     startButton().disabled = false;
@@ -1255,7 +1320,28 @@ async function poll() {
   }
 }
 
+function renderWorkboard(items) {
+  const section = document.getElementById('workboard');
+  const list = document.getElementById('workboard-list');
+  section.hidden = !items.length;
+  list.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement('li');
+    const title = document.createElement('strong');
+    title.textContent = (item.kind === 'check' ? 'Check ' : 'Request ') + item.id;
+    const parties = document.createElement('div');
+    parties.textContent = (item.kind === 'check' ? 'Host: ' : 'Requester: ') + item.requester
+      + ' \\u2192 Owner: ' + item.owner + ' \\u00b7 ' + item.text;
+    const lifecycle = document.createElement('div');
+    lifecycle.textContent = 'Lifecycle: ' + item.lifecycle
+      .map(step => step.status + ' (' + step.revision + ')').join(' \\u2192 ');
+    row.append(title, parties, lifecycle);
+    list.appendChild(row);
+  }
+}
+
 function resetRunView() {
+  renderWorkboard([]);
   stages = [];
   selected = null;
   pendingId = null;
@@ -1299,7 +1385,17 @@ async function loadHistory() {
       description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
         + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
         + new Date(project.created_at).toLocaleString();
-      item.append(retry, description);
+      item.append(retry);
+      if (project.resumable) {
+        const resume = document.createElement('button');
+        resume.type = 'button';
+        resume.textContent = 'Resume';
+        resume.title = 'Continue this interrupted run under the same run ID. Completed steps are '
+          + 'reused; unfinished steps and all integration QA run again.';
+        resume.onclick = () => resumeProject(project, resume);
+        item.append(resume);
+      }
+      item.append(description);
       if (project.download_url) {
         const download = document.createElement('a');
         download.href = project.download_url;
@@ -1342,6 +1438,23 @@ async function retryProject(project, button) {
       body: JSON.stringify({run_id: project.id})});
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || 'Could not retry this project.');
+    resetRunView();
+    document.getElementById('start').style.display = 'none';
+    loadHistory();
+    poll();
+  } catch (error) {
+    button.disabled = false;
+    showStartError(error.message);
+  }
+}
+
+async function resumeProject(project, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/resume', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({run_id: project.id})});
+    const body = await response.json();
+    if (!body.ok) throw new Error(body.error || 'Could not resume this project.');
     resetRunView();
     document.getElementById('start').style.display = 'none';
     loadHistory();
@@ -1414,9 +1527,16 @@ def history():
         return jsonify(error="Could not load local project history."), 503
     current = run_state["io"]
     for project in projects:
-        if project["status"] in {"started", "running"}:
+        project["resumable"] = False
+        if project["status"] in RESUMABLE_STATUSES:
             if current is None or current.run_id != project["id"]:
                 project["status"] = "interrupted"
+                if project["workflow"] == "feature-crews":
+                    try:
+                        project["resumable"] = (run_checkpoint(project["id"]).saved() > 0
+                                                and not run_lease(project["id"]).held_elsewhere())
+                    except (OSError, CheckpointError):
+                        pass
             elif current.done:
                 project["status"] = current.outcome
         project["download_url"] = None
@@ -1451,6 +1571,40 @@ def retry_project():
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
+@app.route("/resume", methods=["POST"])
+def resume_project():
+    """Continue an interrupted feature-crew run under the same run ID. The host
+    checks the ID, its history row and its checkpoint before any model call."""
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    try:
+        run_key(run_id)
+    except CheckpointError:
+        return jsonify(ok=False, error="Choose an interrupted project to resume."), 400
+    try:
+        old = project_history.get(run_id)
+    except (OSError, sqlite3.Error):
+        return jsonify(ok=False, error="Could not load local project history."), 503
+    if old is None:
+        return jsonify(ok=False, error="That project was not found."), 404
+    current = run_state["io"]
+    if (old["workflow"] != "feature-crews" or old["status"] not in RESUMABLE_STATUSES
+            or (current is not None and current.run_id == run_id)):
+        return jsonify(ok=False, error="Only an interrupted feature-crew run can be resumed. Stopped, "
+                                       "rejected, failed and completed runs are final; use Run again."), 409
+    try:
+        saved = run_checkpoint(run_id).verify()
+        retained = candidate_store().load(run_id)
+    except (OSError, ValueError):  # CheckpointError is a ValueError
+        return jsonify(ok=False, error="This run's checkpoint failed its integrity check. "
+                                       "Nothing was resumed; use Run again to start fresh."), 422
+    if not saved or retained is not None:
+        return jsonify(ok=False, error="This run has no resumable checkpoint; use Run again."), 409
+    started, error = start_run(old["brief"], autonomous=old["autonomous"], record=True,
+                               workflow="feature-crews", example=old["example"], resume_id=run_id)
+    return jsonify(ok=started, error=error), (200 if started else 409)
+
+
 @app.route("/state")
 def state():
     io = run_state["io"]
@@ -1470,6 +1624,9 @@ def state():
                                          if io.started_at and not io.done else None),
                         artifact_saved=io.artifact_saved,
                         verification_scope=(io.evidence or {}).get("scope"),
+                        resumed=io.resumed,
+                        workboard=[{**item, "lifecycle": list(item["lifecycle"])}
+                                   for item in io.workboard.values()],
                         download_url=f"/runs/{io.run_id}/download"
                         if io.done and io.project_files and io.outcome != "stopped" else None)
 
@@ -1550,7 +1707,11 @@ def stop():
     io = run_state["io"]
     body = request.get_json(silent=True)
     run_id = body.get("run_id") if isinstance(body, dict) else None
-    stopped = io is not None and io.request_stop(run_id)
+    persist = (lambda: project_history.update(io.run_id, "stopped")) if io and io.lease else None
+    try:
+        stopped = io is not None and io.request_stop(run_id, persist)
+    except (OSError, sqlite3.Error, KeyError):
+        return jsonify(ok=False, error="Could not record Stop. Try again."), 503
     return jsonify(ok=stopped), (200 if stopped else 409)
 
 
