@@ -76,6 +76,10 @@ starts the server. Then open http://127.0.0.1:5050. `SMART_ROUTER_URL`/
 `SMART_ROUTER_API_KEY` still have to be set in the environment, same as
 the CLI.
 
+For a Mac mini that runs independently of your laptop, see
+[the boot-time service setup](docs/mac-mini-service.md). It uses private router
+configuration, runs as your ordinary user, and keeps the UI on loopback.
+
 `run.sh` also tees the server's output to `webapp.log` in the project root
 (git-ignored), in addition to the terminal, so activity can be inspected
 after the fact or from a session that isn't attached to that terminal —
