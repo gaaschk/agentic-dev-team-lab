@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from threading import Barrier, Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import unittest
 from uuid import uuid4
 
@@ -12,6 +12,7 @@ from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
 from team_agents.candidate_store import candidate_digest
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunCheckpoint
+from workflows import feature_crews
 from workflows.feature_crews import run
 from workflows.integration_qa import IntegrationSuite
 
@@ -188,6 +189,53 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(result["verification"], "NOT_RUN")
         self.assertEqual(len(result["implementation_preview"]["files"]), 3)
         self.assertLess(events.index("status: build preview"), events.index("submit: build preview"))
+
+    def test_empty_backlog_and_long_id_are_corrected_before_checkpoint(self):
+        for invalid in ({"epics": []}, {"epics": [{"title": "Loan demo", "features": [
+                {"id": "school_certification_and_disbursement_workflow", "title": "School",
+                 "acceptance": ["works"], "depends_on": []}]}]}):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
+                attempts, stages_seen = [], []
+
+                def decide(_, task, *, stage, **kwargs):
+                    self.assertEqual(stage, "Product backlog")
+                    self.assertEqual(checkpoint.saved(), 0)
+                    payload = json.loads(task.rsplit("\n", 1)[-1])
+                    attempts.append(payload)
+                    if len(attempts) == 1:
+                        return json.dumps(invalid)
+                    self.assertIn("0 features" if not invalid["epics"] else "1 to 40",
+                                  payload["prior_validation_error"])
+                    return json.dumps({"epics": [{"title": "Loan demo", "features": [
+                        {"id": "school_funding", "title": "School", "acceptance": ["works"], "depends_on": []}
+                    ]}]})
+
+                self.assertIsNone(run("Demo", decide=decide, approve=lambda _: False, emit=lambda _: None,
+                                      checkpoint=checkpoint, progress=lambda *args: stages_seen.append(args)))
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(checkpoint.saved(), 1)
+                self.assertEqual([status for _, status, _ in stages_seen], ["running", "done"])
+
+    def test_resume_redoes_legacy_empty_backlog_under_same_run_id(self):
+        original_digest = feature_crews._digest
+
+        def legacy_digest(value):
+            if isinstance(value, tuple) and value[0] == "backlog-v1":
+                return original_digest(value[1])
+            return original_digest(value)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
+            with (patch.object(feature_crews, "_digest", side_effect=legacy_digest),
+                  patch.object(feature_crews, "_check_backlog")):
+                run("Demo", decide=lambda *_a, **_kw: '{"epics":[]}', approve=lambda _: False,
+                    emit=lambda _: None, checkpoint=checkpoint)
+            self.assertEqual(checkpoint.saved(), 1)
+            model, events = LoanModel(), []
+            run("Demo", decide=model, approve=lambda _: False, emit=events.append, checkpoint=checkpoint)
+            self.assertEqual(model.calls, ["Product backlog"])
+            self.assertIn("[checkpoint] Redoing a saved reply that failed validation: Product backlog", events)
 
     def test_refuses_dependency_cycle(self):
         with self.assertRaisesRegex(ValueError, "cycle"):
