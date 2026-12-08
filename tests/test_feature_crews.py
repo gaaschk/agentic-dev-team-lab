@@ -30,7 +30,7 @@ class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
-                 invalid_answers=0, board=lambda item: None):
+                 invalid_answers=0, explicit=False, board=lambda item: None):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -47,9 +47,24 @@ class FeatureCrewTests(unittest.TestCase):
                             ("submit", ["draft", "status"]))
         ]
 
+        brief = "Create a fictional loan application"
+        requirement = "Store all mutable records in one SQLite database."
+        if explicit:
+            brief += """
+## Backlog and crew boundaries
+1. draft: Save drafts.
+2. status: Read status.
+3. submit: Submit the draft.
+   Depends on: draft, status
+## Shared requirements
+""" + requirement
+
         def decide(_, task, *, stage, **kwargs):
             payload = json.loads(task.rsplit("\n", 1)[-1])
             events.append(stage)
+            if explicit and ": " in stage:
+                self.assertEqual(payload["original_brief"], brief)
+                self.assertIn(requirement, payload["original_brief"])
             if stage == "Product backlog":
                 result = {"epics": [{"title": "Fictional loans", "features": features}]}
             elif stage == "Feature crew staffing":
@@ -181,7 +196,7 @@ class FeatureCrewTests(unittest.TestCase):
             return json.dumps(result)
 
         answers = iter([True, not reject])
-        return run("Create a fictional loan application", decide=decide,
+        return run(brief, decide=decide,
                    approve=lambda _: next(answers), emit=lambda _: None,
                    integration=integration, board=board), events
 
@@ -191,6 +206,15 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(result["verification"], "NOT_RUN")
         self.assertEqual(len(result["implementation_preview"]["files"]), 3)
         self.assertLess(events.index("status: build preview"), events.index("submit: build preview"))
+
+    def test_explicit_brief_reaches_design_and_build_without_escalation(self):
+        result, stages = self.simulate(explicit=True)
+        self.assertNotIn("Product backlog", stages)
+        self.assertNotIn("Reconcile shared contract", stages)
+        self.assertIn("draft: design", stages)
+        self.assertIn("submit: build preview", stages)
+        self.assertEqual(result["collaboration"]["waves"], [["draft", "status"], ["submit"]])
+        self.assertEqual(result["verification"], "NOT_RUN")
 
     def test_explicit_backlog_keeps_requirements_and_dependencies(self):
         brief = """# Demo
