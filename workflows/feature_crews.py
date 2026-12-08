@@ -34,7 +34,8 @@ RESOLUTION = obj(interface=STR, plan=STR,
 
 
 MAX_TEXT = 2000
-DESIGN_TEXT_LIMITS = {"artifact.plan": 8000, "artifact.interface": 4000}
+LEGACY_DESIGN_TEXT_LIMITS = {"artifact.plan": 8000, "artifact.interface": 4000}
+DESIGN_TEXT_LIMITS = {"artifact.plan": 12000, "artifact.interface": 6000}
 MAX_ITEMS = 24
 MAX_STALLED_CREW_ROUNDS = 2
 
@@ -224,7 +225,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         board({"id": item_id, "kind": kind, "requester": requester, "owner": owner,
                "text": text[:300], "status": status, "revision": revision})
 
-    def model_request(role, label, instructions, payload, schema=None):
+    def model_request(role, label, instructions, payload, schema=None, *, design_limits=None):
+        design_limits = DESIGN_TEXT_LIMITS if design_limits is None else design_limits
         profile = roster[role]
         fmt = FILE_FORMAT if schema is None else {
             "type": "json_schema", "json_schema": {
@@ -233,7 +235,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     "the profile's usual deliverable. Return only JSON matching "
                     + json.dumps(fmt["json_schema"]["schema"], sort_keys=True) + ".")
         if schema is not None:
-            exceptions = [f"{field}: {limit}" for path, limit in DESIGN_TEXT_LIMITS.items()
+            exceptions = [f"{field}: {limit}" for path, limit in design_limits.items()
                           if (field := path.removeprefix("artifact.")) in schema["properties"]]
             contract += (f" Every string must be nonempty. The default limit is {MAX_TEXT} characters."
                          + (" Design field limits (characters): " + "; ".join(exceptions) + "."
@@ -270,16 +272,31 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         # Revalidate old schema-only checkpoints before reuse.
         key = _digest(request if validate is None else (validation_version, request))
         saved = checkpoint.completed(label, key) if checkpoint else None
-        if checkpoint and saved is None and validate is not None:
-            legacy = checkpoint.completed(label, _digest(request))
-            if legacy is not None:
+        if checkpoint and saved is None:
+            # The previous design limits were included in the prompt digest.
+            # Approval still keys off the exact artifact, not the prompt.
+            legacy_request = model_request(role, label, instructions, payload, schema,
+                                           design_limits=LEGACY_DESIGN_TEXT_LIMITS)
+            legacy_keys = []
+            if validate is not None:
+                legacy_keys.append(_digest(request))
+            if legacy_request != request:
+                if validate is not None:
+                    legacy_keys.append(_digest((validation_version, legacy_request)))
+                legacy_keys.append(_digest(legacy_request))
+            for legacy_key in legacy_keys:
+                legacy = checkpoint.completed(label, legacy_key)
+                if legacy is None:
+                    continue
                 try:
                     _check(legacy, schema)
-                    validate(legacy)
+                    if validate is not None:
+                        validate(legacy)
                 except InvalidArtifact:
                     emit(f"[checkpoint] Redoing a saved reply that failed validation: {label}")
                 else:
                     saved = legacy
+                    break
         if saved is not None:
             try:
                 _check(saved, schema)

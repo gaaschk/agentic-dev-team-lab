@@ -37,8 +37,8 @@ class FeatureCrewTests(unittest.TestCase):
         needs = [need] + ([{"target": "draft", "concern": f"Specify {detail}"}
                             for detail in ("path ownership", "return type", "error behavior")]
                            if progressive else [])
-        long_plan = "Design and integration details. " * 85
-        long_interface = "Public types, calls, and errors. " * 90
+        long_plan = "Design and integration details. " * 300
+        long_interface = "Public types, calls, and errors. " * 150
         features = [
             {"id": f, "title": f, "acceptance": [f"{f} works"], "depends_on": deps}
             for f, deps in (("draft", ["submit"] if cycle else []), ("status", []),
@@ -66,12 +66,12 @@ class FeatureCrewTests(unittest.TestCase):
                         design_barrier.wait(timeout=3)
                     if feature == "submit" and invalid_design:
                         attempts = events.count(stage)
-                        self.assertIn("plan: 8000", _)
+                        self.assertIn("plan: 12000", _)
                         if attempts == 2:
                             self.assertEqual(payload["prior_validation_error"],
-                                             "artifact.plan has 8001 characters; limit is 8000.")
+                                             "artifact.plan has 12001 characters; limit is 12000.")
                         if attempts <= invalid_design:
-                            return json.dumps({"interface": "initial interface", "plan": "x" * 8001})
+                            return json.dumps({"interface": "initial interface", "plan": "x" * 12001})
                     result = {"interface": "initial interface", "plan": f"Build {feature}"}
                     if long_design and feature == "submit":
                         result = {"interface": long_interface, "plan": long_plan}
@@ -309,7 +309,7 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(result["collaboration"]["initial_designs"]["submit"]["plan"], "Build submit")
 
     def test_second_oversized_design_reports_the_failing_field(self):
-        with self.assertRaisesRegex(ValueError, r"artifact\.plan has 8001 characters"):
+        with self.assertRaisesRegex(ValueError, r"artifact\.plan has 12001 characters"):
             self.simulate(invalid_design=2)
 
 
@@ -330,8 +330,8 @@ class FeatureCrewTests(unittest.TestCase):
     def test_long_design_survives_review_and_builder_handoff(self):
         result, events = self.simulate(long_design=True)
         design = result["collaboration"]["revised_designs"]["submit"]
-        self.assertGreater(len(design["plan"]), 2600)
-        self.assertGreater(len(design["interface"]), 2000)
+        self.assertGreater(len(design["plan"]), 8000)
+        self.assertGreater(len(design["interface"]), 4622)
         self.assertEqual(events.count("submit: design"), 1)
 
     def test_old_round_id_is_corrected_before_requester_recheck(self):
@@ -530,6 +530,31 @@ class FeatureCrewTests(unittest.TestCase):
 
         result = run("Build notes", decide=decide, approve=lambda _: True, emit=lambda _: None)
         self.assertEqual(len(result["collaboration"]["crew_followups"]), 1)
+
+    def test_resume_reuses_old_design_prompts_and_only_runs_unfinished_design(self):
+        def interrupt(stage):
+            if stage == "submit: design":
+                raise SystemExit("Simulated failed design")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, run_id = Path(tmp) / "run.sqlite3", str(uuid4())
+            first = LoanModel(hold=interrupt)
+            approvals = []
+            approve = lambda label: approvals.append(label) or True
+            with patch.object(feature_crews, "DESIGN_TEXT_LIMITS", feature_crews.LEGACY_DESIGN_TEXT_LIMITS):
+                with self.assertRaisesRegex(SystemExit, "failed design"):
+                    run(BRIEF, decide=first, approve=approve, emit=lambda _: None,
+                        checkpoint=RunCheckpoint(path, run_id))
+            after = LoanModel()
+            events = []
+            result = run(BRIEF, decide=after, approve=approve, emit=events.append,
+                         checkpoint=RunCheckpoint(path, run_id))
+            self.assertIsNotNone(result)
+            self.assertEqual([label for label in after.calls if label.endswith(": design")],
+                             ["submit: design"])
+            for feature in ("draft", "status", "cli"):
+                self.assertIn(f"[checkpoint] Reused completed reply: {feature}: design", events)
+            self.assertEqual(len(approvals), 2)
 
     def test_rejection_is_never_reused_but_identical_approvals_and_replies_are(self):
         with tempfile.TemporaryDirectory() as tmp:
