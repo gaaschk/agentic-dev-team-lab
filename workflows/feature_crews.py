@@ -223,6 +223,24 @@ def _check_backlog(backlog, required_ids):
         raise InvalidArtifact(str(exc)) from None
 
 
+def _check_staffing(staffing, ids, roster):
+    expected = Counter(ids)
+    actual = Counter(crew["feature"] for crew in staffing["crews"])
+    if actual != expected:
+        missing = ", ".join(sorted((expected - actual).elements())) or "none"
+        extra = ", ".join(sorted((actual - expected).elements())) or "none"
+        raise InvalidArtifact(f"Staff every feature ID exactly once. Missing IDs: {missing}. "
+                              f"Duplicate or unexpected IDs: {extra}. Use IDs, not display titles.")
+    for crew in staffing["crews"]:
+        feature = crew["feature"]
+        lead, critic, builder = (crew[seat] for seat in ("lead", "critic", "builder"))
+        unknown = {lead, critic, builder} - roster.keys()
+        if unknown:
+            raise InvalidArtifact(f"{feature}: unknown roster IDs: {', '.join(sorted(unknown))}.")
+        if critic in (lead, builder):
+            raise InvalidArtifact(f"{feature}: choose a critic distinct from its design lead and builder.")
+
+
 def _parallel(items, action):
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(items, pool.map(action, items)))
@@ -405,7 +423,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress("Product backlog", "running", None)
         progress("Product backlog", "failed", str(exc))
         raise
-    if backlog is not None:
+    explicit = backlog is not None
+    if explicit:
         progress("Product backlog", "running", None)
         emit("Product backlog: using the explicit features from the brief.")
         report("Product backlog", backlog)
@@ -425,19 +444,24 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     if not gate("Approve this feature backlog? [y/N] ", backlog):
         return None
 
-    seats = obj(lead=STR, critic=STR, builder=STR)
-    crew_schema = obj(crews=array(obj(feature=STR, **seats["properties"])))
+    staffing_instructions = (
+        "Assign each feature a design lead, independent critic and builder from the roster. "
+        "The critic must differ from the lead and builder. Roles may be reused across "
+        "features as separate sessions.")
+    staffing_payload = {"backlog": backlog, "roster": {
+        k: {"goal": p.goal, "capabilities": p.capabilities} for k, p in roster.items()}}
+    feature_field = STR
+    if explicit:
+        staffing_instructions += (" Use each required_feature_ids value exactly once as 'feature'. "
+                                  "Copy the machine ID, not the feature title.")
+        staffing_payload["required_feature_ids"] = ids
+        feature_field = {**STR, "enum": ids}
+    crew_schema = obj(crews=array(obj(feature=feature_field, lead=STR, critic=STR, builder=STR)))
     staffing = call(default_agent("team_plan", roster), "Feature crew staffing",
-                    "Assign each feature a design lead, independent critic and builder from the roster. "
-                    "The critic must differ from the lead and builder. Roles may be reused across "
-                    "features as separate sessions.",
-                    {"backlog": backlog, "roster": {k: {"goal": p.goal,
-                     "capabilities": p.capabilities} for k, p in roster.items()}}, crew_schema)
+                    staffing_instructions, staffing_payload, crew_schema,
+                    validate=lambda result: _check_staffing(result, ids, roster),
+                    validation_version="staffing-v1")
     crews = {c["feature"]: c for c in staffing["crews"]}
-    if (len(staffing["crews"]) != len(ids) or set(crews) != set(ids)
-            or any({c["lead"], c["critic"], c["builder"]} - roster.keys()
-                   or c["critic"] in (c["lead"], c["builder"]) for c in crews.values())):
-        raise ValueError("Each feature needs known crew members and an independent critic.")
 
     timeline = [{"wave": number, "features": [
         {"id": f["id"], "title": f["title"], "depends_on": f["depends_on"],

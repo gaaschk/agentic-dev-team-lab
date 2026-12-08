@@ -230,6 +230,52 @@ Use exactly these features.
                 approve.assert_not_called()
                 self.assertEqual(progress.call_args.args[:2], ("Product backlog", "failed"))
 
+    def test_explicit_staffing_corrects_display_titles_before_checkpoint(self):
+        brief = """## Backlog and crew boundaries
+1. credit_decision: Record a scripted decision.
+2. school_funding: Reject funding while the hold is active.
+"""
+        ids = ["credit_decision", "school_funding"]
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
+            attempts = []
+            progress = []
+
+            def decide(_, task, *, stage, response_format, **kwargs):
+                if stage != "Feature crew staffing":
+                    raise ValueError("stop after validated staffing")
+                self.assertEqual(checkpoint.saved(), 0)
+                payload = json.loads(task.rsplit(chr(10), 1)[-1])
+                schema = response_format["json_schema"]["schema"]
+                self.assertEqual(schema["properties"]["crews"]["items"]["properties"]["feature"]["enum"], ids)
+                self.assertEqual(payload["required_feature_ids"], ids)
+                attempts.append(payload)
+                names = ids if len(attempts) == 2 else ["Credit decision", "School funding"]
+                if len(attempts) == 2:
+                    self.assertIn("Credit decision", payload["prior_validation_error"])
+                return json.dumps({"crews": [
+                    {"feature": f, "lead": "architect", "critic": "qa", "builder": "implementer"}
+                    for f in names]})
+
+            with self.assertRaisesRegex(ValueError, "stop after validated staffing"):
+                run(brief, decide=decide, approve=lambda _: True, emit=lambda _: None,
+                    checkpoint=checkpoint, progress=lambda *a: progress.append(a))
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(checkpoint.saved(), 1)
+            staffing = [entry for entry in progress if entry[0] == "Feature crew staffing"]
+            self.assertEqual([entry[1] for entry in staffing], ["running", "done"])
+
+    def test_staffing_checks_coverage_roster_and_critic_independence(self):
+        roster = {role: None for role in ("architect", "qa", "implementer")}
+        valid = {"feature": "draft", "lead": "architect", "critic": "qa", "builder": "implementer"}
+        for crews, problem in (
+            ([valid, valid], "Duplicate or unexpected IDs: draft"),
+            ([{**valid, "builder": "not_a_role"}], "unknown roster IDs: not_a_role"),
+            ([{**valid, "critic": "implementer"}], "critic distinct"),
+        ):
+            with self.subTest(problem=problem), self.assertRaisesRegex(feature_crews.InvalidArtifact, problem):
+                feature_crews._check_staffing({"crews": crews}, ["draft"], roster)
+
     def test_empty_backlog_and_long_id_are_corrected_before_checkpoint(self):
         for invalid in ({"epics": []}, {"epics": [{"title": "Loan demo", "features": [
                 {"id": "s" * 81, "title": "School",
