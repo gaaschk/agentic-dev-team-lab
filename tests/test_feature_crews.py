@@ -68,12 +68,12 @@ class FeatureCrewTests(unittest.TestCase):
                         design_barrier.wait(timeout=3)
                     if feature == "submit" and invalid_design:
                         attempts = events.count(stage)
-                        self.assertIn("plan: 12000", _)
+                        self.assertIn("plan: 24000", _)
                         if attempts == 2:
                             self.assertEqual(payload["prior_validation_error"],
-                                             "artifact.plan has 12001 characters; limit is 12000.")
+                                             "artifact.plan has 24001 characters; limit is 24000.")
                         if attempts <= invalid_design:
-                            return json.dumps({"interface": "initial interface", "plan": "x" * 12001})
+                            return json.dumps({"interface": "initial interface", "plan": "x" * 24001})
                     result = {"interface": "initial interface", "plan": f"Build {feature}"}
                     if long_design and feature == "submit":
                         result = {"interface": long_interface, "plan": long_plan}
@@ -194,7 +194,7 @@ class FeatureCrewTests(unittest.TestCase):
 
     def test_empty_backlog_and_long_id_are_corrected_before_checkpoint(self):
         for invalid in ({"epics": []}, {"epics": [{"title": "Loan demo", "features": [
-                {"id": "school_certification_and_disbursement_workflow", "title": "School",
+                {"id": "s" * 81, "title": "School",
                  "acceptance": ["works"], "depends_on": []}]}]}):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
                 checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
@@ -207,7 +207,7 @@ class FeatureCrewTests(unittest.TestCase):
                     attempts.append(payload)
                     if len(attempts) == 1:
                         return json.dumps(invalid)
-                    self.assertIn("0 features" if not invalid["epics"] else "1 to 40",
+                    self.assertIn("0 features" if not invalid["epics"] else "1 to 80",
                                   payload["prior_validation_error"])
                     return json.dumps({"epics": [{"title": "Loan demo", "features": [
                         {"id": "school_funding", "title": "School", "acceptance": ["works"], "depends_on": []}
@@ -275,7 +275,7 @@ class FeatureCrewTests(unittest.TestCase):
                         execute()
                     self.assertNotIn(target, model.calls)
                 self.assertEqual([seconds for _, seconds in attempts],
-                                 [None] if outcome == "stopped" else [None, 180])
+                                 [240] if outcome == "stopped" else [240, 360])
                 self.assertTrue(all(task == attempts[0][0] for task, _ in attempts))
                 with closing(sqlite3.connect(path)) as db:
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM crew_calls WHERE stage = ?",
@@ -299,19 +299,30 @@ class FeatureCrewTests(unittest.TestCase):
                         raise LocalInferenceTimeout("Local model request timed out.")
                     reply = model(system, task, stage=stage, **kwargs)
                     if failure == "invalid":
-                        return json.dumps({**json.loads(reply), "interface": "x" * 6334})
+                        return json.dumps({**json.loads(reply), "interface": "x" * 12001})
                     return reply
 
                 result = run(BRIEF, decide=decide, approve=lambda _: True,
                              emit=lambda _: None, checkpoint=checkpoint)
                 self.assertIsNotNone(result)
-                error = "artifact.interface has 6334 characters; limit is 6000."
-                self.assertEqual(attempts, [(None, None), (180, None), (180, error)]
+                error = "artifact.interface has 12001 characters; limit is 12000."
+                self.assertEqual(attempts, [(240, None), (360, None), (360, error)]
                                  if failures[0] == "timeout" else
-                                 [(None, None), (None, error), (180, error)])
+                                 [(240, None), (240, error), (360, error)])
                 with closing(sqlite3.connect(path)) as db:
                     self.assertEqual(db.execute("SELECT COUNT(*), COUNT(result) FROM crew_calls WHERE stage = ?",
                                                 (target,)).fetchone(), (3, 1))
+
+    def test_doubled_limits_accept_larger_feature_artifacts(self):
+        schema = feature_crews.obj(interface=feature_crews.STR, plan=feature_crews.STR,
+                                   note=feature_crews.STR)
+        feature_crews._check({"interface": "x" * 12000, "plan": "y" * 24000,
+                              "note": "z" * 4000}, schema)
+        with self.assertRaisesRegex(ValueError, "limit is 4000"):
+            feature_crews._check({"interface": "x", "plan": "y", "note": "z" * 4001}, schema)
+        feature_crews._check_backlog({"epics": [{"features": [
+            {"id": "a" * 80, "acceptance": ["works"], "depends_on": []}
+        ]}]}, [])
 
     def test_refuses_dependency_cycle(self):
         with self.assertRaisesRegex(ValueError, "cycle"):
@@ -385,7 +396,7 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(result["collaboration"]["initial_designs"]["submit"]["plan"], "Build submit")
 
     def test_second_oversized_design_reports_the_failing_field(self):
-        with self.assertRaisesRegex(ValueError, r"artifact\.plan has 12001 characters"):
+        with self.assertRaisesRegex(ValueError, r"artifact\.plan has 24001 characters"):
             self.simulate(invalid_design=2)
 
 
@@ -612,25 +623,27 @@ class FeatureCrewTests(unittest.TestCase):
             if stage == "submit: design":
                 raise SystemExit("Simulated failed design")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            path, run_id = Path(tmp) / "run.sqlite3", str(uuid4())
-            first = LoanModel(hold=interrupt)
-            approvals = []
-            approve = lambda label: approvals.append(label) or True
-            with patch.object(feature_crews, "DESIGN_TEXT_LIMITS", feature_crews.LEGACY_DESIGN_TEXT_LIMITS):
-                with self.assertRaisesRegex(SystemExit, "failed design"):
-                    run(BRIEF, decide=first, approve=approve, emit=lambda _: None,
-                        checkpoint=RunCheckpoint(path, run_id))
-            after = LoanModel()
-            events = []
-            result = run(BRIEF, decide=after, approve=approve, emit=events.append,
-                         checkpoint=RunCheckpoint(path, run_id))
-            self.assertIsNotNone(result)
-            self.assertEqual([label for label in after.calls if label.endswith(": design")],
-                             ["submit: design"])
-            for feature in ("draft", "status", "cli"):
-                self.assertIn(f"[checkpoint] Reused completed reply: {feature}: design", events)
-            self.assertEqual(len(approvals), 2)
+        for default_limit, design_limits in feature_crews.LEGACY_TEXT_LIMITS:
+            with self.subTest(design_limits=design_limits), tempfile.TemporaryDirectory() as tmp:
+                path, run_id = Path(tmp) / "run.sqlite3", str(uuid4())
+                first = LoanModel(hold=interrupt)
+                approvals = []
+                approve = lambda label: approvals.append(label) or True
+                with (patch.object(feature_crews, "MAX_TEXT", default_limit),
+                      patch.object(feature_crews, "DESIGN_TEXT_LIMITS", design_limits)):
+                    with self.assertRaisesRegex(SystemExit, "failed design"):
+                        run(BRIEF, decide=first, approve=approve, emit=lambda _: None,
+                            checkpoint=RunCheckpoint(path, run_id))
+                after = LoanModel()
+                events = []
+                result = run(BRIEF, decide=after, approve=approve, emit=events.append,
+                             checkpoint=RunCheckpoint(path, run_id))
+                self.assertIsNotNone(result)
+                self.assertEqual([label for label in after.calls if label.endswith(": design")],
+                                 ["submit: design"])
+                for feature in ("draft", "status", "cli"):
+                    self.assertIn(f"[checkpoint] Reused completed reply: {feature}: design", events)
+                self.assertEqual(len(approvals), 2)
 
     def test_rejection_is_never_reused_but_identical_approvals_and_replies_are(self):
         with tempfile.TemporaryDirectory() as tmp:
