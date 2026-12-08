@@ -192,6 +192,44 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertEqual(len(result["implementation_preview"]["files"]), 3)
         self.assertLess(events.index("status: build preview"), events.index("submit: build preview"))
 
+    def test_explicit_backlog_keeps_requirements_and_dependencies(self):
+        brief = """# Demo
+## Backlog and crew boundaries
+Use exactly these features.
+1. draft: Save a draft.
+2. `submit` — Submit the draft only once.
+   Depends on: draft
+## Acceptance checks
+1. This is not a feature.
+"""
+        backlog = feature_crews._explicit_backlog(brief)
+        features = backlog["epics"][0]["features"]
+        self.assertEqual([(f["id"], f["acceptance"], f["depends_on"]) for f in features],
+                         [("draft", ["Save a draft."], []),
+                          ("submit", ["Submit the draft only once."], ["draft"])])
+        self.assertEqual([[f["id"] for f in wave] for wave in feature_crews._batches(features)],
+                         [["draft"], ["submit"]])
+        self.assertIsNone(feature_crews._explicit_backlog("Build a loan application."))
+
+    def test_explicit_backlog_validation_precedes_model_and_approval(self):
+        for features, error in (
+            ("", "0 features"),
+            ("1. draft: Save.\n2. draft: Open.", "Duplicate feature IDs"),
+            ("1. draft: Save.\n   Depends on: missing", "unknown dependency"),
+            ("1. draft: Save.\n   Depends on: draft", "cycle"),
+            ("1. draft:", "nonempty string"),
+            ("1. draft: Save.\n2. Missing a feature ID", "numbered line"),
+            ("1. Draft: Save.", "Invalid feature ID"),
+        ):
+            with self.subTest(features=features):
+                model, approve, progress = Mock(), Mock(), Mock()
+                with self.assertRaisesRegex(feature_crews.InvalidArtifact, error):
+                    run("## Backlog and crew boundaries\n" + features, decide=model,
+                        approve=approve, emit=lambda _: None, progress=progress)
+                model.assert_not_called()
+                approve.assert_not_called()
+                self.assertEqual(progress.call_args.args[:2], ("Product backlog", "failed"))
+
     def test_empty_backlog_and_long_id_are_corrected_before_checkpoint(self):
         for invalid in ({"epics": []}, {"epics": [{"title": "Loan demo", "features": [
                 {"id": "s" * 81, "title": "School",

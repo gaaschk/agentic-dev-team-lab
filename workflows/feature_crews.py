@@ -163,6 +163,33 @@ def _batches(features):
             del remaining[f["id"]]
 
 
+def _explicit_backlog(goal):
+    """Use the opt-in Markdown feature list without asking a model to rewrite it."""
+    heading = re.compile(r"^## Backlog and crew boundaries[ \t]*$", re.MULTILINE)
+    sections = list(heading.finditer(goal))
+    if not sections:
+        return None
+    if len(sections) != 1:
+        raise InvalidArtifact("Use only one 'Backlog and crew boundaries' section.")
+    section = re.split(r"^#{1,2}[ \t]+", goal[sections[0].end():], maxsplit=1,
+                       flags=re.MULTILINE)[0]
+    features = []
+    for line in section.splitlines():
+        match = re.fullmatch(r"\d+\.[ \t]+(?:\x60([^\x60]+)\x60|([^:\s]+))[ \t]*(?::|—)[ \t]*(.*)", line)
+        if match:
+            quoted, bare, requirement = match.groups()
+            feature_id = quoted or bare
+            features.append({"id": feature_id, "title": feature_id.replace("_", " ").capitalize(),
+                             "acceptance": [requirement], "depends_on": []})
+        elif re.match(r"^[ \t]+Depends on:", line):
+            if not features or features[-1]["depends_on"]:
+                raise InvalidArtifact("Put one 'Depends on:' line directly below its feature.")
+            dependencies = line.split(":", 1)[1].split(",")
+            features[-1]["depends_on"] = [part.strip() for part in dependencies]
+        elif line.strip() and (features or re.match(r"^\s*(?:\d+[.)]|[-*+])\s", line)):
+            raise InvalidArtifact("Use one numbered line per feature: '1. feature_id: requirement'.")
+    return {"epics": [{"title": "Explicit feature backlog", "features": features}]}
+
 def _check_backlog(backlog, required_ids):
     features = [feature for epic in backlog["epics"] for feature in epic["features"]]
     if not 1 <= len(features) <= 6:
@@ -368,13 +395,28 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress(label, "done", result)
 
     required_ids = sorted(integration.owners) if integration else []
-    backlog = call(default_agent("plan", roster), "Product backlog",
-                   "Break the product brief into epics and 1 to 6 thin features total. "
-                   "Use unique snake_case feature IDs, observable acceptance criteria, "
-                   "and explicit dependency IDs. Include all required feature IDs when supplied. Leave out unrelated scope.",
-                   {"goal": goal, "required_feature_ids": required_ids}, BACKLOG,
-                   validate=lambda result: _check_backlog(result, required_ids),
-                   validation_version="backlog-v1")
+    check_stop()
+    try:
+        backlog = _explicit_backlog(goal)
+        if backlog is not None:
+            _check(backlog, BACKLOG)
+            _check_backlog(backlog, required_ids)
+    except InvalidArtifact as exc:
+        progress("Product backlog", "running", None)
+        progress("Product backlog", "failed", str(exc))
+        raise
+    if backlog is not None:
+        progress("Product backlog", "running", None)
+        emit("Product backlog: using the explicit features from the brief.")
+        report("Product backlog", backlog)
+    else:
+        backlog = call(default_agent("plan", roster), "Product backlog",
+                       "Break the product brief into epics and 1 to 6 thin features total. "
+                       "Use unique snake_case feature IDs, observable acceptance criteria, "
+                       "and explicit dependency IDs. Include all required feature IDs when supplied. Leave out unrelated scope.",
+                       {"goal": goal, "required_feature_ids": required_ids}, BACKLOG,
+                       validate=lambda result: _check_backlog(result, required_ids),
+                       validation_version="backlog-v1")
     features = [f for epic in backlog["epics"] for f in epic["features"]]
     waves = list(_batches(features))
     by_id = {f["id"]: f for f in features}
