@@ -768,7 +768,16 @@ main {
 #agent-list {
   list-style:none;
   margin:0;
-  padding:0
+  padding:2px;
+  max-height:70vh;
+  overflow-y:auto;
+  overscroll-behavior-y:contain;
+  scrollbar-gutter:stable
+}
+@media(min-width:681px) {
+  #detail-output {
+    overscroll-behavior-y:contain
+  }
 }
 #agent-list li {
   margin-bottom:6px
@@ -1133,6 +1142,10 @@ main {
   }
   .timeline-panel h3 {
     padding-bottom:8px
+  }
+  #agent-list {
+    max-height:40vh;
+    overscroll-behavior-y:auto
   }
   .detail-header {
     padding:12px;

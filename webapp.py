@@ -821,7 +821,7 @@ PAGE = """
       </div>
     <section id="run-results" class="results-section" aria-labelledby="results-heading" hidden>
       <div class="section-heading"><h2 id="results-heading">Run workspace</h2><span>Decisions, progress, and evidence</span></div>
-      <div class="layout"><div class="timeline-panel"><h3>Run timeline</h3><ul id="agent-list" aria-label="Run stages"></ul></div>
+      <div class="layout"><div class="timeline-panel"><h3 id="timeline-heading">Run timeline</h3><ul id="agent-list" aria-labelledby="timeline-heading" tabindex="0"></ul></div>
         <div class="detail-panel"><div class="detail-header"><span id="detail-title">Select an agent</span><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
       </div>
       <section id="workboard" class="workboard-panel" aria-labelledby="workboard-heading" hidden>
@@ -1132,14 +1132,28 @@ function ensureRows(names) {
   }
 }
 
+// Scroll the timeline only; scrollIntoView would also move the page.
+function revealTimelineRow(row) {
+  if (!row) return;
+  const list = document.getElementById('agent-list');
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const bounds = row.getBoundingClientRect();
+  if (bounds.top < top) list.scrollTop += bounds.top - top;
+  else if (bounds.bottom > top + list.clientHeight) {
+    list.scrollTop += bounds.bottom - top - list.clientHeight;
+  }
+}
+
 // Attached once: the rows are rebuilt when the team grows, the list isn't.
 document.getElementById('agent-list').addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const rows = Array.from(e.currentTarget.querySelectorAll('.agent-row:not(:disabled)'));
+  if (!rows.length) return;
   e.preventDefault();
-  const rows = Array.from(document.querySelectorAll('.agent-row'));
   const idx = rows.indexOf(document.activeElement);
   const next = e.key === 'ArrowDown' ? Math.min(idx + 1, rows.length - 1) : Math.max(idx - 1, 0);
-  rows[next].focus();
+  rows[next].focus({preventScroll: true});
+  revealTimelineRow(rows[next]);
 });
 
 function renderList() {
@@ -1190,6 +1204,7 @@ function autoFollow() {
     selected = target;
     renderList();
     renderDetail();
+    revealTimelineRow(document.querySelector('#agent-list .agent-row.selected'));
   }
 }
 
