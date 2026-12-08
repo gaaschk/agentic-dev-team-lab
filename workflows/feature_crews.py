@@ -223,6 +223,24 @@ def _check_backlog(backlog, required_ids):
         raise InvalidArtifact(str(exc)) from None
 
 
+def _check_staffing(staffing, ids, roster):
+    expected = Counter(ids)
+    actual = Counter(crew["feature"] for crew in staffing["crews"])
+    if actual != expected:
+        missing = ", ".join(sorted((expected - actual).elements())) or "none"
+        extra = ", ".join(sorted((actual - expected).elements())) or "none"
+        raise InvalidArtifact(f"Staff every feature ID exactly once. Missing IDs: {missing}. "
+                              f"Duplicate or unexpected IDs: {extra}. Use IDs, not display titles.")
+    for crew in staffing["crews"]:
+        feature = crew["feature"]
+        lead, critic, builder = (crew[seat] for seat in ("lead", "critic", "builder"))
+        unknown = {lead, critic, builder} - roster.keys()
+        if unknown:
+            raise InvalidArtifact(f"{feature}: unknown roster IDs: {', '.join(sorted(unknown))}.")
+        if critic in (lead, builder):
+            raise InvalidArtifact(f"{feature}: choose a critic distinct from its design lead and builder.")
+
+
 def _parallel(items, action):
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(items, pool.map(action, items)))
@@ -405,7 +423,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress("Product backlog", "running", None)
         progress("Product backlog", "failed", str(exc))
         raise
-    if backlog is not None:
+    explicit = backlog is not None
+    if explicit:
         progress("Product backlog", "running", None)
         emit("Product backlog: using the explicit features from the brief.")
         report("Product backlog", backlog)
@@ -425,19 +444,27 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     if not gate("Approve this feature backlog? [y/N] ", backlog):
         return None
 
-    seats = obj(lead=STR, critic=STR, builder=STR)
-    crew_schema = obj(crews=array(obj(feature=STR, **seats["properties"])))
+    staffing_instructions = (
+        "Assign each feature a design lead, independent critic and builder from the roster. "
+        "The critic must differ from the lead and builder. Roles may be reused across "
+        "features as separate sessions.")
+    staffing_payload = {"backlog": backlog, "roster": {
+        k: {"goal": p.goal, "capabilities": p.capabilities} for k, p in roster.items()}}
+    feature_field = STR
+    if explicit:
+        staffing_instructions += (" Use each required_feature_ids value exactly once as 'feature'. "
+                                  "Copy the machine ID, not the feature title.")
+        staffing_payload["required_feature_ids"] = ids
+        feature_field = {**STR, "enum": ids}
+    crew_schema = obj(crews=array(obj(feature=feature_field, lead=STR, critic=STR, builder=STR)))
     staffing = call(default_agent("team_plan", roster), "Feature crew staffing",
-                    "Assign each feature a design lead, independent critic and builder from the roster. "
-                    "The critic must differ from the lead and builder. Roles may be reused across "
-                    "features as separate sessions.",
-                    {"backlog": backlog, "roster": {k: {"goal": p.goal,
-                     "capabilities": p.capabilities} for k, p in roster.items()}}, crew_schema)
+                    staffing_instructions, staffing_payload, crew_schema,
+                    validate=lambda result: _check_staffing(result, ids, roster),
+                    validation_version="staffing-v1")
     crews = {c["feature"]: c for c in staffing["crews"]}
-    if (len(staffing["crews"]) != len(ids) or set(crews) != set(ids)
-            or any({c["lead"], c["critic"], c["builder"]} - roster.keys()
-                   or c["critic"] in (c["lead"], c["builder"]) for c in crews.values())):
-        raise ValueError("Each feature needs known crew members and an independent critic.")
+    # Explicit backlogs bypass the model that otherwise distills the brief.
+    # Preserve shared requirements that were written outside the feature list.
+    brief_context = {"original_brief": goal} if explicit else {}
 
     timeline = [{"wave": number, "features": [
         {"id": f["id"], "title": f["title"], "depends_on": f["depends_on"],
@@ -449,7 +476,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     initial = _parallel(ids, lambda f: call(
         crews[f]["lead"], f"{f}: design", "Propose a plan and public interface. "
         "Identify integration assumptions and reserve distinct files.", {
-            "feature": by_id[f], "backlog": backlog}, PROPOSAL))
+            "feature": by_id[f], "backlog": backlog, **brief_context}, PROPOSAL))
 
     # Each critic sees peer proposals, and findings go directly to the owning crew.
     critique_schema = obj(findings=array(obj(target={**STR, "enum": ids}, concern=STR)))
@@ -459,7 +486,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         "conflicts within the brief's scope. For target, use the exact feature ID of the crew that "
         "should respond, including your own if appropriate. Put issue descriptions only in "
         "concern. Return no findings if none.",
-        {"feature": f, "backlog": backlog, "designs": initial}, critique_schema))
+        {"feature": f, "backlog": backlog, "designs": initial, **brief_context}, critique_schema))
     inbox = {f: [] for f in ids}
     for sender, review in critiques.items():
         for index, finding in enumerate(review["findings"], start=1):
@@ -491,7 +518,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                          "not blockers. Split distinct open needs into separately verifiable requests. "
                          "Keep requests empty if nothing is missing.")
         context = {"feature": by_id[f], "design": peer_designs[f], "peer_designs": peer_designs,
-                   "inbox": messages}
+                   "inbox": messages, **brief_context}
         if contract is not None:
             guidance += (" Use the shared contract as the source of truth for cross-feature "
                          "interfaces and ownership. If you cannot align without changing the "
@@ -589,7 +616,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "requests in requests, separately, and include any new concrete needs discovered "
                 "in the updated designs. This step does not revise designs or answer incoming requests.",
                 {"feature": by_id[f], "peer_designs": design_context({**before, **replies}),
-                 "your_requests": [{"request_id": item["finding_id"], "target": item["target"],
+                 **brief_context, "your_requests": [{"request_id": item["finding_id"], "target": item["target"],
                                     "concern": item["concern"]} for item in mine[f]]},
                 obj(verified=array({**STR, "enum": [item["finding_id"] for item in mine[f]]}),
                     requests=peer_requests(f)))
@@ -659,7 +686,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             "Propose only files owned by this feature. Use the revised peer interfaces and "
             "dependency files as given. A shared contract, if present, governs all crews. "
             "No edits to another crew's files. Produce a preview, not test claims.",
-            {"feature": by_id[f], "designs": agreed, **shared,
+            {"feature": by_id[f], "designs": agreed, **shared, **brief_context,
              "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}},
             None)))
     files = _combine(proposals)
@@ -705,7 +732,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "If passing also needs a concrete change in files another crew owns, do not edit them: "
                 "put that crew's feature ID and the exact change in requests. Keep requests empty otherwise.",
                 {"feature": by_id[f], "failures": [c for c in observed if f in c["owners"]],
-                 "owned_files": proposals[f]["files"], "peer_designs": agreed, **shared,
+                 "owned_files": proposals[f]["files"], "peer_designs": agreed, **shared, **brief_context,
                  "peer_files": {p: proposals[p]["files"] for p in ids if p != f}},
                 obj(files=FILES, requests=peer_requests(f))))
 
