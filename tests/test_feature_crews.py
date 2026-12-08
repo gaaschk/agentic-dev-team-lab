@@ -281,6 +281,38 @@ class FeatureCrewTests(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM crew_calls WHERE stage = ?",
                                                 (target,)).fetchone()[0], len(attempts))
 
+    def test_timeout_and_artifact_correction_each_get_one_attempt(self):
+        target = "draft: reply and revise"
+        for failures in (("timeout", "invalid"), ("invalid", "timeout")):
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "run.sqlite3"
+                checkpoint = RunCheckpoint(path, str(uuid4()))
+                model, attempts = LoanModel(), []
+
+                def decide(system, task, *, stage, **kwargs):
+                    if stage != target:
+                        return model(system, task, stage=stage, **kwargs)
+                    failure = (*failures, None)[len(attempts)]
+                    payload = json.loads(task.rsplit("\n", 1)[-1])
+                    attempts.append((kwargs.get("timeout"), payload.get("prior_validation_error")))
+                    if failure == "timeout":
+                        raise LocalInferenceTimeout("Local model request timed out.")
+                    reply = model(system, task, stage=stage, **kwargs)
+                    if failure == "invalid":
+                        return json.dumps({**json.loads(reply), "interface": "x" * 6334})
+                    return reply
+
+                result = run(BRIEF, decide=decide, approve=lambda _: True,
+                             emit=lambda _: None, checkpoint=checkpoint)
+                self.assertIsNotNone(result)
+                error = "artifact.interface has 6334 characters; limit is 6000."
+                self.assertEqual(attempts, [(None, None), (180, None), (180, error)]
+                                 if failures[0] == "timeout" else
+                                 [(None, None), (None, error), (180, error)])
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*), COUNT(result) FROM crew_calls WHERE stage = ?",
+                                                (target,)).fetchone(), (3, 1))
+
     def test_refuses_dependency_cycle(self):
         with self.assertRaisesRegex(ValueError, "cycle"):
             self.simulate(cycle=True)

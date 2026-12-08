@@ -310,19 +310,31 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             progress(label, "done", saved)
             return saved
         progress(label, "running", None)
+        transport = {}
+        attempt_payload = payload
+        corrected = False
         try:
-            try:
-                result, reservation = artifact(role, label, instructions, payload, schema, key, validate)
-            except LocalInferenceTimeout as exc:
+            # Timeout recovery and artifact correction are independent, once each.
+            # artifact() charges every attempt to the existing run budget.
+            while True:
                 check_stop()
-                emit(f"{exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
-                result, reservation = artifact(role, label, instructions, payload, schema, key, validate,
-                                               timeout=TIMEOUT_RETRY_SECONDS)
-            except InvalidArtifact as exc:
-                check_stop()
-                emit(f"{label}: {exc} Asking this agent to correct it once.")
-                result, reservation = artifact(role, label, instructions,
-                                               {**payload, "prior_validation_error": str(exc)}, schema, key, validate)
+                try:
+                    result, reservation = artifact(role, label, instructions, attempt_payload,
+                                                   schema, key, validate, **transport)
+                    break
+                except LocalInferenceTimeout as exc:
+                    if transport:
+                        raise
+                    check_stop()
+                    emit(f"{exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
+                    transport["timeout"] = TIMEOUT_RETRY_SECONDS
+                except InvalidArtifact as exc:
+                    if corrected:
+                        raise
+                    check_stop()
+                    emit(f"{label}: {exc} Asking this agent to correct it once.")
+                    attempt_payload = {**payload, "prior_validation_error": str(exc)}
+                    corrected = True
             check_stop()
             if checkpoint:
                 checkpoint.complete(reservation, result)
