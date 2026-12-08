@@ -27,7 +27,7 @@ class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
-                 board=lambda item: None):
+                 invalid_answers=0, board=lambda item: None):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -119,6 +119,15 @@ class FeatureCrewTests(unittest.TestCase):
                               "answers": [{"finding_id": item["finding_id"], "answer": interface}
                                           for item in payload["inbox"]],
                               "blockers": []}
+                    if number == 1 and invalid_answers:
+                        attempt = events.count(stage)
+                        ids = [item["finding_id"] for item in payload["inbox"]]
+                        if attempt == 2:
+                            self.assertIn(f"Missing IDs: {ids[-1]}", payload["prior_validation_error"])
+                            self.assertIn(f"Duplicate or unexpected IDs: {ids[0]}",
+                                          payload["prior_validation_error"])
+                        if attempt <= invalid_answers:
+                            result["answers"][-1]["finding_id"] = ids[0]
                 elif phase.startswith("recheck crew requests "):
                     self.assertEqual(feature, "submit")
                     number = int(phase.rsplit(" ", 1)[-1])
@@ -272,6 +281,20 @@ class FeatureCrewTests(unittest.TestCase):
         self.assertGreater(len(design["plan"]), 2600)
         self.assertGreater(len(design["interface"]), 2000)
         self.assertEqual(events.count("submit: design"), 1)
+
+    def test_duplicate_peer_answer_is_corrected_before_requester_recheck(self):
+        result, events = self.simulate(peer_rounds=4, progressive=True, invalid_answers=1)
+        owner = "draft: answer crew requests 1"
+        requester = "submit: recheck crew requests 1"
+        self.assertEqual(events.count(owner), 2)
+        self.assertEqual(events.count(requester), 1)
+        self.assertGreater(events.index(requester), events.index(owner) + 1)
+        replies = result["collaboration"]["crew_followups"][0]["owner_replies"]["draft"]["answers"]
+        self.assertEqual(len({reply["finding_id"] for reply in replies}), 4)
+
+    def test_persistently_invalid_peer_answer_does_not_advance(self):
+        with self.assertRaisesRegex(ValueError, "did not answer every challenge exactly once"):
+            self.simulate(peer_rounds=4, progressive=True, invalid_answers=2)
 
     def test_missing_peer_operation_gets_two_targeted_rounds_without_pm(self):
         result, events = self.simulate(peer_rounds=2)
