@@ -734,180 +734,101 @@ PAGE = """
 <head>
 <title>Agentic Dev Team Lab</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-  body { font-family: monospace; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
-  textarea, input[type=text] { width: 100%; font-family: inherit; }
-  textarea { height: 4rem; }
-  button { padding: 0.4rem 0.9rem; margin-right: 0.5rem; font-family: inherit; }
-  label { display: block; margin: 0.4rem 0; }
-  [hidden] { display: none !important; }
-  h1 { margin-bottom: 0.5rem; }
-  #revision { margin: 0 0 1rem; color: #555; }
-  #history { margin-top: 1rem; }
-  #history-list li { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
-
-  #bars { position: sticky; top: 0; z-index: 10; background: #fff; }
-  #runbar, #gatebar {
-    display: none; border-radius: 4px; padding: 0.75rem 1rem;
-    margin-bottom: 1rem;
-  }
-  #runbar { border: 1px solid #ddd; background: #fafafa; align-items: center; justify-content: space-between; gap: 1rem; }
-  #download-project { white-space: nowrap; margin-inline-start: auto; }
-  #stop-btn { background: #c33; color: #fff; border: 1px solid #a22; font-weight: bold; }
-  #gatebar { background: #fff3cd; border: 1px solid #e0c36a; }
-  #gatebar.stop { background: #f8d7da; border-color: #e0a1a8; }
-  #gatebar-title { margin: 0 0 0.35rem; font-size: 1rem; }
-  #gatebar-title:focus { outline: 2px solid #333; outline-offset: 2px; }
-  #gate-inner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-  #run-header { border: 1px solid #ddd; border-radius: 4px; padding: 0.5rem 0.75rem; margin-bottom: 0.5rem; }
-  #run-header-badge { border: 1px solid #bbb; border-radius: 3px; padding: 0 0.35rem; margin-left: 0.4rem; font-size: 0.85em; }
-  #run-header-brief { font-size: 0.9em; }
-  #run-header-meta { color: #595959; font-size: 0.85em; margin-top: 0.2rem; }
-  .hint { color: #595959; font-size: 0.9em; margin: 0.2rem 0 0.4rem; }
-  #start-error { color: #c33; }
-
-  .layout { display: flex; gap: 1rem; align-items: flex-start; }
-  #agent-list { list-style: none; margin: 0; padding: 0; width: 210px; flex: none; }
-  #agent-list li { margin-bottom: 0.35rem; }
-  .agent-row {
-    width: 100%; text-align: left; border: 1px solid #ddd; border-radius: 4px;
-    background: #fff; padding: 0.4rem 0.6rem; cursor: pointer; display: flex;
-    justify-content: space-between; gap: 0.5rem;
-  }
-  .agent-row[disabled] { color: #999; cursor: default; }
-  .agent-row.selected { border-color: #555; background: #f0f0f0; }
-  .agent-row .dot { width: 1.2em; display: inline-block; }
-  .agent-row.status-running .dot { color: #b58900; }
-  .agent-row.status-done .dot { color: #2a2; }
-  .agent-row.status-failed .dot { color: #c33; }
-  .agent-row .status { color: #595959; font-size: 0.85em; }
-
-  .detail-panel { flex: 1; min-width: 0; border: 1px solid #ddd; border-radius: 4px; }
-  .detail-header {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 0.5rem 0.75rem; border-bottom: 1px solid #ddd; background: #fafafa;
-  }
-  .detail-header label { display: inline-flex; align-items: center; gap: 0.3em; margin: 0; }
-  #detail-output {
-    padding: 0 1.25rem 1rem; max-height: 70vh; overflow-y: auto;
-    font-family: system-ui, sans-serif; line-height: 1.5; overflow-wrap: anywhere;
-  }
-  #detail-output h2 { font-size: 1.15rem; margin: 1.2rem 0 0.4rem; }
-  #detail-output h3 { font-size: 1rem; margin: 0.9rem 0 0.3rem; }
-  #detail-output li { margin-bottom: 0.5rem; }
-  #detail-output .text { white-space: pre-wrap; }
-  #detail-output pre {
-    background: #f4f4f4; padding: 0.75rem; overflow-x: auto; overflow-wrap: normal;
-  }
-
-  details#log-details { margin-top: 1rem; }
-  summary { cursor: pointer; padding: 0.3rem 0; }
-  #log { max-height: 40vh; overflow-y: auto; background: #f4f4f4; padding: 0.75rem; margin: 0.4rem 0 0; }
-
-  @media (max-width: 720px) {
-    body { margin: 1rem auto; }
-    .layout { flex-direction: column; }
-    #agent-list { width: 100%; }
-    #detail-output { max-height: none; }
-  }
-</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body>
-<h1>Agentic Dev Team Lab</h1>
-<p id="revision">Running commit:
-{% if revision.sha %}
-  <code title="{{ revision.sha }}">{{ revision.sha[:12] }}</code>
-  {% if revision.modified %}<strong>plus local tracked changes (not exactly this commit)</strong>
-  {% elif revision.modified is none %}(local changes unknown){% endif %}
-  · <a href="{{ repo }}/compare/{{ revision.sha }}...main" target="_blank" rel="noopener">GitHub: Compare with main</a>
-{% else %}unknown (Git unavailable){% endif %}
-</p>
-
-<div id="bars">
-  <div id="run-header" hidden>
-    <div><strong>Run:</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
-    <div id="run-header-brief"></div>
-    <div id="run-header-meta"></div>
+<a class="skip-link" href="#main">Skip to workspace</a>
+<aside class="sidebar" aria-label="Workspace navigation">
+  <a class="brand" href="#new-project" aria-label="Agentic Dev Team Lab home">
+    <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span>Agentic Dev Team<span class="brand-subtitle">Lab workspace</span></span>
+  </a>
+  <nav>
+    <a class="nav-link active" href="#new-project"><span aria-hidden="true">＋</span> New project</a>
+    <a class="nav-link" href="#history"><span aria-hidden="true">◷</span> Previous projects</a>
+    <a class="nav-link" href="#log-details"><span aria-hidden="true">≋</span> Activity</a>
+  </nav>
+  <div class="sidebar-note"><span class="connection-dot" aria-hidden="true"></span> Your development workspace
+    <p>From an idea to a candidate you can inspect, test, and download.</p>
   </div>
-  <div id="runbar">
-    <span id="run-status" role="status" tabindex="-1"></span>
-    <button id="stop-btn" onclick="stopRun()">Stop run</button>
-    <a id="download-project" download hidden>Download project</a>
+</aside>
+<main id="main" tabindex="-1">
+  <header class="workspace-header">
+    <span>Development workspace</span>
+    <span class="lab-label">Agentic Dev Team Lab</span>
+  </header>
+  <div class="workspace-content">
+    <section id="new-project" class="project-section" aria-labelledby="project-heading">
+      <div class="page-heading"><div><h1 id="project-heading">What are we building?</h1>
+        <p>Give your team a clear starting point. Follow the work as it takes shape.</p></div>
+      </div>
+    </section>
+      <div id="bars">
+        <div id="run-header" hidden>
+          <div><strong>Current run</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
+          <div id="run-header-brief"></div><div id="run-header-meta"></div>
+        </div>
+        <div id="runbar">
+          <span id="run-status" role="status" tabindex="-1"></span>
+          <button id="stop-btn" onclick="stopRun()">Stop run</button>
+          <a id="download-project" download hidden>Download project</a>
+        </div>
+        <div id="gatebar" role="alert">
+          <h2 id="gatebar-title" tabindex="-1" hidden></h2><span id="gatebar-text"></span>
+          <div id="gate-inner"><span id="gatebar-buttons"></span><button id="gatebar-view" hidden type="button"></button></div>
+        </div>
+      </div>
+      <div class="project-grid">
+        <form id="start" onsubmit="event.preventDefault(); startRun();">
+          <div class="composer-heading"><h2>Your project brief</h2><span>No special format needed</span></div>
+          <label class="sr-only" for="goal">Project brief</label>
+          <textarea id="goal" placeholder="What should your software do, and who is it for?&#10;&#10;Describe the problem, the outcome you want, and anything the team should keep in mind."></textarea>
+          <div class="composer-bottom">
+            <label class="autonomy-option" for="autonomous"><input type="checkbox" id="autonomous"><span><strong>Run autonomously</strong><span>Skip project approval prompts. Configured checks still run.</span></span></label>
+            <p id="start-error" role="alert" hidden></p>
+            <div class="start-actions"><button class="primary-action" type="submit">Start project <span aria-hidden="true">↗</span></button><span>You can stop a run at any time.</span></div>
+          </div>
+          <details class="advanced-settings" id="advanced-settings">
+            <summary>Advanced settings <span>Workflow, recovery, and build details</span></summary>
+            <div class="settings-content">
+              <label for="workflow">Workflow</label>
+              <select id="workflow"><option value="release">Sequential release</option><option value="feature-crews">Feature crews (experimental)</option></select>
+              <label id="example-row" hidden>Example<select id="example"><option value="">Custom brief</option>{% for example in examples %}<option value="{{ example }}">{{ example.replace('-', ' ') | title }}</option>{% endfor %}</select></label>
+              <p id="crew-hint" class="hint" hidden>Crews build in parallel where dependencies allow. Only examples with bundled checks run integration QA. Completed candidates and QA evidence remain available in Previous projects.</p>
+              <label class="checkbox-option" id="retry-row"><input type="checkbox" id="keep_retrying" checked><span>Retry recoverable failures<span class="hint">Recover network errors and malformed answers within the run-wide limit. Stop run ends it. Off: you decide each retry, or Operations does in an autonomous run.</span></span></label>
+              <label id="output-row">Intermediate output folder (optional)<input type="text" id="output_dir" placeholder="For example, ./runs"></label>
+              <p class="hint" id="output-hint" hidden>Completed candidates and QA evidence are retained in Previous projects. Set a folder only if you also want intermediate stage documents saved.</p>
+              <div class="build-details"><h3>Build details</h3><p id="revision">Running commit:
+              {% if revision.sha %}<code title="{{ revision.sha }}">{{ revision.sha[:12] }}</code>
+              {% if revision.modified %}<strong>plus local tracked changes (not exactly this commit)</strong>{% elif revision.modified is none %}(local changes unknown){% endif %}
+              <a href="{{ repo }}/compare/{{ revision.sha }}...main" target="_blank" rel="noopener">GitHub: Compare with main</a>
+              {% else %}unknown (Git unavailable){% endif %}</p></div>
+            </div>
+          </details>
+        </form>
+        <aside id="workspace-empty" class="workspace-guide" aria-label="What happens next">
+          <div class="guide-illustration" aria-hidden="true"><span class="guide-line"></span><span class="guide-line"></span><span class="guide-line"></span><span class="guide-node">✓</span></div>
+          <h2>A team, with a plan.</h2>
+          <p>Start with the outcome. Your team works through the scope, design, implementation, and checks.</p>
+          <ol class="guide-steps"><li><strong>Define the work</strong><span>A plan and team tailored to your brief.</span></li><li><strong>Follow the decisions</strong><span>See each stage and its output here.</span></li><li><strong>Inspect the result</strong><span>Download the candidate with its QA evidence.</span></li></ol>
+          <p class="guide-footnote">A completed run is not a deployment. Verification reports show exactly what was checked.</p>
+        </aside>
+      </div>
+    <section id="run-results" class="results-section" aria-labelledby="results-heading" hidden>
+      <div class="section-heading"><h2 id="results-heading">Run workspace</h2><span>Decisions, progress, and evidence</span></div>
+      <div class="layout"><div class="timeline-panel"><h3>Run timeline</h3><ul id="agent-list" aria-label="Run stages"></ul></div>
+        <div class="detail-panel"><div class="detail-header"><span id="detail-title">Select an agent</span><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
+      </div>
+      <section id="workboard" class="workboard-panel" aria-labelledby="workboard-heading" hidden>
+        <h3 id="workboard-heading">Workboard</h3>
+        <p>See who asked for a change, who owns it, and whether the revision passed verification.</p>
+        <ol id="workboard-list"></ol>
+      </section>
+    </section>
+    <details id="history" class="workspace-disclosure"><summary>Previous projects<span>Retained candidates and verification evidence</span></summary><div class="disclosure-content"><p>Run again starts fresh with the same brief and settings. Resume continues an interrupted Feature Crews run under the same run ID. Completed steps are reused; unfinished steps and integration QA run again.</p><ul id="history-list"></ul></div></details>
+    <details id="log-details" class="workspace-disclosure"><summary id="log-summary">Activity log</summary><pre id="log"></pre></details>
   </div>
-  <div id="gatebar" role="alert">
-    <h2 id="gatebar-title" tabindex="-1" hidden></h2>
-    <span id="gatebar-text"></span>
-    <div id="gate-inner">
-      <span id="gatebar-buttons"></span>
-      <button id="gatebar-view" hidden type="button"></button>
-    </div>
-  </div>
-</div>
-
-<form id="start" onsubmit="event.preventDefault(); startRun();">
-  <label>Workflow
-    <select id="workflow">
-      <option value="release">Sequential release</option>
-      <option value="feature-crews">Feature crews (experimental)</option>
-    </select>
-  </label>
-  <label id="example-row" hidden>Example
-    <select id="example">
-      <option value="">Custom brief</option>
-      {% for example in examples %}<option value="{{ example }}">{{ example.replace('-', ' ') | title }}</option>{% endfor %}
-    </select>
-  </label>
-  <p id="crew-hint" hidden>Crews build in parallel where dependencies allow. Only examples with bundled checks
-    run integration QA. Outputs stay in the preview. Retry a failed run from Previous projects.</p>
-  <label for="goal">Project brief</label>
-  <textarea id="goal" placeholder="Describe what you want built..."></textarea>
-  <label id="retry-row"><input type="checkbox" id="keep_retrying" checked> Retry recoverable failures
-    (network errors, malformed answers) until the run-wide limit; Stop run ends it.
-    Off: you decide each retry, or Operations does in an autonomous run.</label>
-  <label><input type="checkbox" id="autonomous"> Run autonomously (skip project approval prompts;
-    configured checks still run)</label>
-  <label id="output-row">Write outputs to (optional, e.g. ./runs):
-    <input type="text" id="output_dir" placeholder="./runs keeps this run's results on disk">
-  </label>
-  <p class="hint" id="output-hint" hidden>With no folder, this run's outputs live only on this page
-    until you start another run or restart the server.</p>
-  <p id="start-error" role="alert" hidden></p>
-  <button type="submit">Start</button>
-</form>
-
-<div class="layout">
-  <ul id="agent-list"></ul>
-  <div class="detail-panel">
-    <div class="detail-header">
-      <span id="detail-title">Select an agent</span>
-      <span>
-        <button id="copy-btn" style="display:none">Copy</button>
-        <label><input type="checkbox" id="follow-checkbox" checked> follow run</label>
-      </span>
-    </div>
-    <div id="detail-output" tabindex="0"></div>
-  </div>
-</div>
-
-<section id="workboard" hidden>
-  <h2>Workboard</h2>
-  <p>Who asked whom, about which owner revision, and how each request or check moved:
-    open, revised by its owner, then verified by the requester or the host's fresh QA.</p>
-  <ol id="workboard-list"></ol>
-</section>
-
-<details id="history">
-  <summary>Previous projects</summary>
-  <p>Run again starts fresh with the same brief and settings, in a new run.
-    Resume continues an interrupted feature-crew run under the same run ID: completed
-    steps are reused, unfinished steps and all integration QA run again.</p>
-  <ul id="history-list"></ul>
-</details>
-
-<details id="log-details">
-  <summary id="log-summary">Activity log</summary>
-  <pre id="log"></pre>
-</details>
+</main>
 
 <script>
 let stages = [];
@@ -945,6 +866,11 @@ document.getElementById('workflow').addEventListener('change', updateWorkflowFor
 document.getElementById('example').addEventListener('change', updateWorkflowForm);
 document.getElementById('output_dir').addEventListener('input', updateWorkflowForm);
 updateWorkflowForm();
+for (const target of ['history', 'log-details']) {
+  document.querySelector(`.nav-link[href="#${target}"]`).addEventListener('click', () => {
+    document.getElementById(target).open = true;
+  });
+}
 
 function startButton() { return document.querySelector('#start button'); }
 
@@ -1183,6 +1109,9 @@ function statusGlyph(status) {
 }
 
 function ensureRows(names) {
+  document.getElementById('run-results').hidden = names.length === 0;
+  document.getElementById('workspace-empty').hidden = names.length > 0;
+  document.querySelector('.project-grid').classList.toggle('has-run', names.length > 0);
   const list = document.getElementById('agent-list');
   if (list.children.length === names.length) return;
   list.innerHTML = '';
@@ -1350,6 +1279,9 @@ function resetRunView() {
   lastRenderedOutput = null;
   undownloadedResults = false;
   document.getElementById('agent-list').replaceChildren();
+  document.getElementById('run-results').hidden = true;
+  document.getElementById('workspace-empty').hidden = false;
+  document.querySelector('.project-grid').classList.remove('has-run');
   document.getElementById('log').textContent = '';
   document.getElementById('log-summary').textContent = 'Activity log';
 }

@@ -1,4 +1,6 @@
 import importlib.util
+from collections import Counter
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 from pathlib import Path
@@ -36,6 +38,32 @@ def download_summary(data):
 
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
 class WebFeatureCrewTests(TestCase):
+    def test_redesigned_workspace_preserves_workboard_and_resume(self):
+        class PageIDs(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.ids = Counter()
+
+            def handle_starttag(self, tag, attrs):
+                element_id = dict(attrs).get("id")
+                if element_id:
+                    self.ids[element_id] += 1
+
+        client = _import_webapp().app.test_client()
+        home = client.get("/")
+        self.assertEqual(home.status_code, 200)
+        html = home.get_data(as_text=True)
+        page = PageIDs()
+        page.feed(html)
+        for element_id in ("main", "workspace-empty", "run-results", "agent-list",
+                           "start", "gatebar", "workboard", "workboard-list", "history", "log-details"):
+            self.assertEqual(page.ids[element_id], 1, element_id)
+        self.assertFalse([key for key, count in page.ids.items() if count > 1])
+        self.assertIn("fetch('/resume'", html)
+        with client.get("/static/app.css") as css:
+            self.assertEqual(css.status_code, 200)
+            self.assertIn(".workboard-panel", css.get_data(as_text=True))
+
     def wait(self, client, predicate):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
