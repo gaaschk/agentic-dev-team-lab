@@ -80,6 +80,14 @@ For a Mac mini that runs independently of your laptop, see
 [the boot-time service setup](docs/mac-mini-service.md). It uses private router
 configuration, runs as your ordinary user, and keeps the UI on loopback.
 
+The workspace starts with a project brief and a Start project action. Autonomous
+mode skips optional project approval prompts; host checks still run. Expand
+advanced settings for the workflow, recovery preference, and optional intermediate
+output folder. Completed candidate downloads and their QA evidence remain in
+Previous projects. Intermediate stage documents need an output folder. Run
+progress, review requests, and results appear in the workspace below the brief;
+the activity log and build details are available without crowding the main form.
+
 `run.sh` also tees the server's output to `webapp.log` in the project root
 (git-ignored), in addition to the terminal, so activity can be inspected
 after the fact or from a session that isn't attached to that terminal —
