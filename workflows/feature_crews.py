@@ -156,6 +156,39 @@ def _batches(features):
             del remaining[f["id"]]
 
 
+def _check_backlog(backlog, required_ids):
+    features = [feature for epic in backlog["epics"] for feature in epic["features"]]
+    if not 1 <= len(features) <= 6:
+        raise InvalidArtifact(f"Backlog has {len(features)} features. Return 1 to 6 features total; "
+                              "do not return an empty backlog.")
+    if any(not epic["features"] for epic in backlog["epics"]):
+        raise InvalidArtifact("Every epic must contain a feature. Remove empty epics.")
+    counts = Counter(f["id"] for f in features)
+    duplicate = sorted(key for key, count in counts.items() if count > 1)
+    if duplicate:
+        raise InvalidArtifact(f"Duplicate feature IDs: {', '.join(duplicate)}.")
+    for feature in features:
+        feature_id = feature["id"]
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", feature_id):
+            raise InvalidArtifact(f"Invalid feature ID {feature_id[:70]!r}. Use 1 to 40 lowercase "
+                                  "letters, digits, or underscores, starting with a letter. "
+                                  "Update any dependencies that reference a renamed feature.")
+        if not feature["acceptance"]:
+            raise InvalidArtifact(f"Feature {feature_id!r} needs observable acceptance criteria.")
+        if len(set(feature["depends_on"])) != len(feature["depends_on"]):
+            raise InvalidArtifact(f"Feature {feature_id!r} repeats a dependency ID.")
+        unknown = set(feature["depends_on"]) - counts.keys()
+        if unknown:
+            raise InvalidArtifact(f"Feature {feature_id!r} has unknown dependency IDs: {', '.join(sorted(unknown))}.")
+    missing = set(required_ids) - counts.keys()
+    if missing:
+        raise InvalidArtifact(f"Backlog is missing integration-check owners: {', '.join(sorted(missing))}.")
+    try:
+        list(_batches(features))
+    except ValueError as exc:
+        raise InvalidArtifact(str(exc)) from None
+
+
 def _parallel(items, action):
     with ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(items, pool.map(action, items)))
@@ -230,11 +263,12 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             validate(result)
         return result, reservation
 
-    def call(role, label, instructions, payload, schema=None, *, validate=None):
+    def call(role, label, instructions, payload, schema=None, *, validate=None,
+             validation_version="peer-answer-coverage-v1"):
         check_stop()
         request = model_request(role, label, instructions, payload, schema)
-        # Earlier checkpoints saved schema-valid replies before checking answer coverage.
-        key = _digest(request if validate is None else ("peer-answer-coverage-v1", request))
+        # Revalidate old schema-only checkpoints before reuse.
+        key = _digest(request if validate is None else (validation_version, request))
         saved = checkpoint.completed(label, key) if checkpoint else None
         if checkpoint and saved is None and validate is not None:
             legacy = checkpoint.completed(label, _digest(request))
@@ -297,18 +331,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                    "Break the product brief into epics and 1 to 6 thin features total. "
                    "Use unique snake_case feature IDs, observable acceptance criteria, "
                    "and explicit dependency IDs. Include all required feature IDs when supplied. Leave out unrelated scope.",
-                   {"goal": goal, "required_feature_ids": required_ids}, BACKLOG)
+                   {"goal": goal, "required_feature_ids": required_ids}, BACKLOG,
+                   validate=lambda result: _check_backlog(result, required_ids),
+                   validation_version="backlog-v1")
     features = [f for epic in backlog["epics"] for f in epic["features"]]
-    if (not 1 <= len(features) <= 6 or any(not epic["features"] for epic in backlog["epics"])
-            or len({f["id"] for f in features}) != len(features)
-            or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", f["id"]) or not f["acceptance"]
-                   or len(set(f["depends_on"])) != len(f["depends_on"]) for f in features)):
-        raise ValueError("Backlog must have 1–6 uniquely identified features with acceptance criteria.")
     waves = list(_batches(features))
     by_id = {f["id"]: f for f in features}
     ids = list(by_id)
-    if set(required_ids) - by_id.keys():
-        raise ValueError("Backlog does not include every integration-check owner.")
     emit(json.dumps(backlog, indent=2))
     if not gate("Approve this feature backlog? [y/N] ", backlog):
         return None
