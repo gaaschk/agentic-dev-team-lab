@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from examples.loan_crew_pilot import BRIEF, CHECKS
 from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
+from team_agents.agent_retry import LocalInferenceTimeout, RunStopped
 from team_agents.candidate_store import candidate_digest
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunCheckpoint
@@ -236,6 +238,48 @@ class FeatureCrewTests(unittest.TestCase):
             run("Demo", decide=model, approve=lambda _: False, emit=events.append, checkpoint=checkpoint)
             self.assertEqual(model.calls, ["Product backlog"])
             self.assertIn("[checkpoint] Redoing a saved reply that failed validation: Product backlog", events)
+
+    def test_local_timeout_retries_only_the_failed_revision_within_the_checkpoint_budget(self):
+        target = "draft: reply and revise"
+        for outcome in ("recovered", "timed out", "stopped"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "run.sqlite3"
+                run_id = str(uuid4())
+                checkpoint = RunCheckpoint(path, run_id)
+                model, attempts, log = LoanModel(), [], []
+                stopped = Event()
+
+                def decide(system, task, *, stage, **kwargs):
+                    if stage == target:
+                        attempts.append((task, kwargs.get("timeout")))
+                        if len(attempts) == 1 or outcome == "timed out":
+                            if outcome == "stopped":
+                                stopped.set()
+                            raise LocalInferenceTimeout("Local model request timed out.")
+                    return model(system, task, stage=stage, **kwargs)
+
+                def check_stop():
+                    if stopped.is_set():
+                        raise RunStopped("Stopped by request.")
+
+                def execute():
+                    return run(BRIEF, decide=decide, approve=lambda _: True, emit=log.append,
+                               checkpoint=checkpoint, check_stop=check_stop)
+
+                if outcome == "recovered":
+                    self.assertIsNotNone(execute())
+                    self.assertEqual(model.calls.count(target), 1)
+                    self.assertTrue(any("Retrying this agent once" in line for line in log))
+                else:
+                    with self.assertRaises(RunStopped if outcome == "stopped" else LocalInferenceTimeout):
+                        execute()
+                    self.assertNotIn(target, model.calls)
+                self.assertEqual([seconds for _, seconds in attempts],
+                                 [None] if outcome == "stopped" else [None, 180])
+                self.assertTrue(all(task == attempts[0][0] for task, _ in attempts))
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM crew_calls WHERE stage = ?",
+                                                (target,)).fetchone()[0], len(attempts))
 
     def test_refuses_dependency_cycle(self):
         with self.assertRaisesRegex(ValueError, "cycle"):
