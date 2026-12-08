@@ -191,8 +191,8 @@ can't prove that a mapping fully captures a check.
 **Previous projects** lists work started in the web UI after this feature
 was added. **Run again** starts a fresh run with the same brief and run options.
 It does not resume an old worker, copy approvals, or overwrite its output.
-**Resume** appears only for an interrupted feature-crew run and continues it
-under the same run ID (see Feature crews).
+**Resume** continues an eligible failed or interrupted Feature Crews run under
+the same run ID (see Feature crews).
 History is stored locally in the git-ignored `.agents/project_history.sqlite3`.
 Avoid putting credentials in project briefs.
 
@@ -649,15 +649,16 @@ crews use the same approval and Stop controls. To retry a failed feature-crew
 run, choose **Run again** under **Previous projects**; the mode and example are kept.
 Run again starts a new linked run; it does not resume a checkpoint.
 
-**Resume** is separate. If the server stops mid-run (for example, it is killed or
-restarted), an interrupted recorded feature-crew run can continue under the same
-run ID. The host keeps a private, versioned SQLite checkpoint beside project
+**Resume** is separate. A recorded Feature Crews run can continue under the same
+run ID after a failure or server interruption if it has saved replies, remaining
+model-call budget, and no retained final candidate. The host keeps a private, versioned SQLite checkpoint beside project
 history (`.agents/run_checkpoints.sqlite3`, git-ignored). It holds only validated
 stage replies and completed approvals, each keyed by run ID, stage, and the exact
 input or artifact digest:
 
 - A completed reply is reused only for the identical stage input. Anything
-  unfinished, or any step whose input changed, calls the model again.
+  unfinished, any step whose input changed, or any old reply that fails current
+  validation calls the model again.
 - An approval is reused only for exactly the same artifact. A rejection or an
   unanswered prompt is never saved, so it cannot be bypassed.
 - Integration QA is never saved: it always runs fresh on the exact combined
@@ -665,9 +666,9 @@ input or artifact digest:
 - Each model call reserves budget (200 per run) in a committed transaction before
   it starts, so calls a crash left unfinished still count after a resume.
 - A per-run operating-system lock lets only one server process run or resume a
-  run; the OS releases it if that process dies. Stopped, rejected, failed and
-  completed runs are final and never resumable. A checkpoint that fails its
-  integrity check is refused before any model call.
+  run; the OS releases it if that process dies. Stopped, rejected, and completed
+  runs are final. Resume does not reset the budget or recover a corrupt checkpoint.
+  Use Run again if Resume is unavailable.
 
 The **Workboard** under the run shows each cross-crew request and failed check:
 requester, owner, the owner's design or file revision, and its lifecycle (open,
