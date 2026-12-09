@@ -185,7 +185,9 @@ class FeatureCrewTests(unittest.TestCase):
                               if unresolved and feature == "submit" else []}
                     if explicit or reconciliation_note:
                         self.assertNotIn("inbox", payload)
-                        self.assertNotIn("answers", payload["design"])
+                        self.assertNotIn("peer_designs", payload)
+                        self.assertEqual(set(payload["previous_own_design"]), {"interface", "plan"})
+                        self.assertIn("required interface missing from the contract", task)
                         self.assertNotIn("answers",
                             kwargs["response_format"]["json_schema"]["schema"]["properties"])
                     else:
