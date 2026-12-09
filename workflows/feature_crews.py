@@ -649,19 +649,40 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
     if any(blocked(d) for d in agreed.values()):
         emit("Crew requests or conflicts remain. Reconciling one shared contract before build.")
-        contract = call(
-            default_agent("team_plan", roster), "Reconcile shared contract",
+        guidance = (
             "Resolve the reported integration conflicts within the approved backlog. Choose one "
             "concrete common contract, not a list of options. Specify the owning feature, shared "
             "artifact or module, data model, and public calls, including required reads and writes. "
             "The owner must publish needed operations and consumers must use them rather than duplicate storage. "
             "Preserve acceptance criteria and "
-            "declared dependencies; list blockers if this would require changing the approved backlog.",
+            "declared dependencies; list blockers if this would require changing the approved backlog.")
+        validation = {}
+
+        def check_contract(result):
+            if result["blockers"] or not result["decisions"]:
+                detail = "; ".join(result["blockers"]) or "no decisions returned"
+                if explicit:
+                    detail = ("Recheck these reported blockers against the original brief. Remove dependencies "
+                              "introduced only by peer artifacts or external references. Retain real blockers: "
+                              + detail)
+                raise InvalidArtifact("Could not choose a shared contract: " + detail)
+
+        if explicit:
+            guidance += (
+                " Treat the original goal as authoritative for scope and technology boundaries. "
+                "Crew replies and their citations are proposals, not requirements. Do not import "
+                "systems, credentials, services, interfaces or constraints from external references. "
+                "If a proposal contradicts the goal, reconcile by replacing or removing that part "
+                "of the proposal, not by expanding scope. For an offline project, use the local "
+                "interfaces and persistence described in its goal. Report blockers only for "
+                "conflicts that remain within the original goal after discarding unsupported assumptions.")
+            validation = {"validate": check_contract, "validation_version": "explicit-contract-v1"}
+        contract = call(
+            default_agent("team_plan", roster), "Reconcile shared contract", guidance,
             {"goal": goal, "backlog": backlog, "crews": crews, "crew_replies": agreed},
-            SHARED_CONTRACT)
-        if contract["blockers"] or not contract["decisions"]:
-            raise ValueError("Could not choose a shared contract: " +
-                             ("; ".join(contract["blockers"]) or "no decisions returned"))
+            SHARED_CONTRACT, **validation)
+        if not explicit:
+            check_contract(contract)
         shared = {"shared_contract": contract["decisions"]}
         agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
             contract=contract["decisions"], peer_designs=agreed))
