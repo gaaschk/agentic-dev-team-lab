@@ -180,11 +180,17 @@ class FeatureCrewTests(unittest.TestCase):
                     result = {"verified": [r["request_id"] for r in met], "requests": waiting}
                 elif phase == "adopt shared contract":
                     self.assertEqual(payload["shared_contract"], final_decisions)
-                    result = {"interface": "revised interface", "plan": decision, "requests": [],
-                              "answers": [{"finding_id": m["finding_id"], "answer": "Aligned"}
-                                          for m in payload["inbox"]],
+                    result = {"interface": "revised interface", "plan": decision,
                               "blockers": ["Still no compatible interface"]
                               if unresolved and feature == "submit" else []}
+                    if explicit or reconciliation_note:
+                        self.assertNotIn("inbox", payload)
+                        self.assertNotIn("answers", payload["design"])
+                        self.assertNotIn("answers",
+                            kwargs["response_format"]["json_schema"]["schema"]["properties"])
+                    else:
+                        result.update(requests=[], answers=[
+                            {"finding_id": m["finding_id"], "answer": "Aligned"} for m in payload["inbox"]])
                 elif phase == "integration repair":
                     self.assertEqual(feature, "submit")
                     self.assertEqual(payload["failures"][0]["name"], "restart")
@@ -553,6 +559,10 @@ Use exactly these features.
         self.assertIn(note, result["collaboration"]["shared_contract"][0])
         self.assertIn("submit: build preview", stages)
         self.assertEqual(result["verification"], "NOT_RUN")
+
+    def test_explicit_adoption_still_stops_on_a_real_blocker(self):
+        with self.assertRaisesRegex(feature_crews.InvalidArtifact, "still has blockers"):
+            self.simulate(explicit=True, conflict=True, unresolved=True)
 
     def test_explicit_contract_still_stops_after_one_failed_correction(self):
         with self.assertRaisesRegex(feature_crews.InvalidArtifact, "Could not choose a shared contract"):
