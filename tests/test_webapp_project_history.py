@@ -1,4 +1,7 @@
+import html
 import importlib.util
+import re
+from uuid import uuid4
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +17,29 @@ from workflows.runner import Approval, Step
 
 @skipUnless(importlib.util.find_spec("flask"), "optional Flask web UI dependency not installed")
 class ProjectHistoryWebTests(TestCase):
+    def test_project_brief_preserves_original_text_for_current_and_saved_runs(self):
+        web = _import_webapp()
+        brief = "\nFirst line\n\n  preserve indentation <script>literal()</script> & text\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            history = ProjectHistory(Path(tmp) / "history.db")
+            past = history.start(brief, "")
+            history.update(past, "completed")
+            current = SimpleNamespace(run_id=str(uuid4()), goal="A different brief.\n" + brief)
+            with (patch.object(web, "project_history", history),
+                  patch.object(web, "run_state", {"io": current})):
+                client = web.app.test_client()
+                for run_id, original in ((past, brief), (current.run_id, current.goal)):
+                    response = client.get(f"/runs/{run_id}/brief")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    markup = response.get_data(as_text=True)
+                    self.assertNotIn("<script>", markup)
+                    self.assertEqual(html.unescape(re.search(
+                        r'<div class="project-brief-text">(.*?)</div>', markup, re.S).group(1)), original)
+                self.assertEqual(client.get(f"/runs/{uuid4()}/brief").status_code, 404)
+                self.assertEqual(client.post(f"/runs/{past}/brief").status_code, 405)
+                self.assertEqual(history.get(past)["status"], "completed")
+
     def test_start_revises_then_retry_creates_a_separate_run(self):
         web = _import_webapp()
         brief = "Keep this original request."

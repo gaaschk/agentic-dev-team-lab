@@ -1219,3 +1219,20 @@ main {
 .workboard-panel p { margin: 0 0 .75rem; }
 .workboard-panel ol { margin: 0; padding-inline-start: 1.4rem; }
 .workboard-panel li + li { margin-top: .75rem; }
+
+.project-brief-page {
+  width:min(100% - 32px, 860px);
+  margin:36px auto;
+}
+.project-brief-page p {
+  color:var(--muted);
+  margin:8px 0 20px;
+}
+.project-brief-text {
+  background:var(--white);
+  border:1px solid var(--line);
+  border-radius:12px;
+  padding:clamp(16px,4vw,32px);
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
