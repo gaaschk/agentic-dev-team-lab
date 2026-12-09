@@ -200,6 +200,39 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(plan_release.ask_role("Role", "Goal"), "Answer")
             self.assertIn("request ID:", output.getvalue())
 
+    def test_402_diagnostic_reports_authenticated_route_metadata_not_error_body(self):
+        from urllib.error import HTTPError
+
+        env = {"SMART_ROUTER_URL": "https://example.invalid", "SMART_ROUTER_API_KEY": "sensitive-test-key"}
+        with patch.dict("os.environ", env), patch.object(plan_release, "build_opener") as build:
+            def refused(request, timeout):
+                headers = {
+                    "X-Request-ID": request.get_header("X-request-id"),
+                    "X-Smart-Router-Upstream-Provider": "openrouter",
+                    "X-Smart-Router-Upstream-Model": "openrouter/google/test-model",
+                    "X-Smart-Router-Upstream-Status": "402",
+                }
+                raise HTTPError(request.full_url, 402, "private provider details", headers, None)
+
+            build.return_value.open.side_effect = refused
+            with self.assertRaises(SystemExit) as exc:
+                plan_release.ask_role("Role", "private prompt", model="smart-auto", stage="Audit")
+            message = str(exc.exception)
+            for label in ("HTTP 402", "requested model: smart-auto", "last upstream provider: openrouter",
+                          "model: openrouter/google/test-model", "status: 402"):
+                self.assertIn(label, message)
+            for secret in ("private provider details", "private prompt", "sensitive-test-key"):
+                self.assertNotIn(secret, message)
+
+    def test_route_metadata_requires_matching_request_and_safe_ids(self):
+        headers = {"X-Request-ID": "id", "X-Smart-Router-Upstream-Provider": "openrouter",
+                   "X-Smart-Router-Upstream-Model": "openrouter/test", "X-Smart-Router-Upstream-Status": "200"}
+        self.assertEqual(plan_release._route_diagnostic(headers, "other"), "upstream route unavailable")
+        headers["X-Smart-Router-Upstream-Model"] = "unsafe" + chr(10) + "line"
+        self.assertEqual(plan_release._route_diagnostic(headers, "id"), "upstream route unavailable")
+        self.assertIn("final upstream route unavailable", plan_release._route_diagnostic(
+            {"X-Request-ID": "id", "X-Routed-Model": "openrouter/initial"}, "id", old_router_success=True))
+
     def test_null_content_is_a_retryable_failure(self):
         """Regression: some routes return content=None; callers that parse
         JSON crashed on it instead of treating it as a failed call."""
