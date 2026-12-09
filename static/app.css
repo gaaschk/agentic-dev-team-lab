@@ -801,7 +801,16 @@ main {
   align-items:flex-start;
   min-width:0
 }
-.agent-row .name {
+.task-label {
+  min-width:0;
+  overflow-wrap:anywhere
+}
+.task-assignee {
+  display:block;
+  margin-top:2px;
+  color:var(--muted);
+  font-size:11px;
+  font-weight:500;
   overflow-wrap:anywhere
 }
 .agent-row .dot {

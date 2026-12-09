@@ -105,6 +105,7 @@ class WebIO:
         self.lock = threading.Lock()
         self.log = []
         self.stages = []
+        self.stage_assignments = {}
         self.pending_prompt = None
         self.pending_kind = None  # "approval" or "retry": how the client should render the gate
         self.pending_stage = None  # the step whose artifact this gate asks about
@@ -175,13 +176,34 @@ class WebIO:
         with self.lock:
             self.log.append(text)
 
+    def assign_stage(self, stage_name, agent_id, profile):
+        self._assign_stage(stage_name, {"agent": {
+            "id": agent_id, "name": profile.name, "role": profile.role,
+        }})
+
+    def assign_orchestrator(self, stage_name):
+        self._assign_stage(stage_name, {"executor": "orchestrator"})
+
+    def _assign_stage(self, stage_name, assignment):
+        with self.lock:
+            self.stage_assignments[stage_name] = assignment
+            for stage in self.stages:
+                if stage["name"] == stage_name and stage["status"] in {"pending", "running"}:
+                    stage.pop("agent", None)
+                    stage.pop("executor", None)
+                    stage.update(assignment)
+
+    def stage_row(self, name, status):
+        return {"name": name, "status": status, "output": None,
+                **self.stage_assignments.get(name, {})}
+
     def seed_stages(self, names):
         with self.lock:
-            self.stages = [{"name": name, "status": "pending", "output": None} for name in names]
+            self.stages = [self.stage_row(name, "pending") for name in names]
 
     def add_stages(self, names):
         with self.lock:
-            self.stages += [{"name": name, "status": "pending", "output": None} for name in names]
+            self.stages += [self.stage_row(name, "pending") for name in names]
 
     def reset_stages(self, names):
         with self.lock:
@@ -195,7 +217,7 @@ class WebIO:
                 if stage["name"] == name and stage["status"] == "pending":
                     stage["status"] = "running"
                     return
-            self.stages.append({"name": name, "status": "running", "output": None})
+            self.stages.append(self.stage_row(name, "running"))
 
     def finish_stage(self, name, output, ok=True, result=None):
         with self.lock:
@@ -618,13 +640,15 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     integration=IntegrationSuite(checks) if checks is not None else None,
                     progress=progress, check_stop=io.check_stop,
                     checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board,
-                    reconciliation_note=reconciliation_note)
+                    reconciliation_note=reconciliation_note, assignment=io.assign_stage,
+                    orchestrator_task=io.assign_orchestrator)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
                     outcome = "rejected"
                     return
                 verification = result["verification"]
+                io.assign_orchestrator("Combined implementation preview")
                 io.start_stage("Combined implementation preview")
                 progress("Combined implementation preview", "done",
                          {"verification": verification, **result["implementation_preview"]})
@@ -652,7 +676,18 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             managed = ManagedRelease(decide=team, review=partial(ask_agent_reviewer, decide=team),
                                      artifact_runner=native_artifacts, qa_decide=ops,
                                      check_stop=io.check_stop)
+            def assign_steps(nodes):
+                roster = getattr(managed, "roster", {})
+                for node in nodes:
+                    if not isinstance(node, Step):
+                        continue
+                    if node.agent in roster:
+                        io.assign_stage(node.name, node.agent, roster[node.agent])
+                    elif node.agent is None and node.kind in {"check", "evidence"}:
+                        io.assign_orchestrator(node.name)
+
             planning = managed.planning()
+            assign_steps(planning)
             def start_stage(name):  # between steps: nothing new starts after Stop
                 io.check_stop()
                 io.start_stage(name)
@@ -664,6 +699,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             io.seed_stages([planning[0].name])
             state = run_workflow(planning, {"goal": goal}, **controls)
             nodes = managed.approved_nodes(state["approved_team"])
+            assign_steps(nodes)
             io.add_stages([node.name for node in nodes if isinstance(node, Step)])
             controls["on_output"] = make_output_writer(run_dir, io, shared, nodes, publish=False)
             downstream = set()
@@ -826,7 +862,7 @@ PAGE = """
     <section id="run-results" class="results-section" aria-labelledby="results-heading" hidden>
       <div class="section-heading"><h2 id="results-heading">Run workspace</h2><span>Decisions, progress, and evidence</span></div>
       <div class="layout"><div class="timeline-panel"><h3 id="timeline-heading">Run timeline</h3><ul id="agent-list" aria-labelledby="timeline-heading" tabindex="0"></ul></div>
-        <div class="detail-panel"><div class="detail-header"><span id="detail-title">Select an agent</span><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
+        <div class="detail-panel"><div class="detail-header"><div><span id="detail-title">Select a task</span><span id="detail-assignee" class="task-assignee" hidden></span></div><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
       </div>
       <section id="workboard" class="workboard-panel" aria-labelledby="workboard-heading" hidden>
         <h3 id="workboard-heading">Workboard</h3>
@@ -1123,14 +1159,16 @@ function ensureRows(names) {
   document.getElementById('workspace-empty').hidden = names.length > 0;
   document.querySelector('.project-grid').classList.toggle('has-run', names.length > 0);
   const list = document.getElementById('agent-list');
-  if (list.children.length === names.length) return;
+  if (list.children.length === names.length && names.every((name, index) =>
+    list.children[index].firstElementChild?.dataset.name === name)) return;
   list.innerHTML = '';
   for (const name of names) {
     const li = document.createElement('li');
     const btn = document.createElement('button');
     btn.className = 'agent-row';
     btn.dataset.name = name;
-    btn.innerHTML = '<span><span class="dot"></span><span class="name"></span></span><span class="status"></span>';
+    btn.innerHTML = '<span><span class="dot"></span><span class="task-label"><span class="name"></span>'
+      + '<span class="task-assignee" hidden></span></span></span><span class="status"></span>';
     btn.onclick = () => selectStage(name, true);
     li.appendChild(btn);
     list.appendChild(li);
@@ -1161,10 +1199,20 @@ document.getElementById('agent-list').addEventListener('keydown', (e) => {
   revealTimelineRow(rows[next]);
 });
 
+function showAssignee(element, stage) {
+  const agent = stage?.agent;
+  element.textContent = agent ? (agent.name && agent.name !== agent.role
+    ? agent.name + ' · ' + agent.role : agent.role)
+    : stage?.executor === 'orchestrator' ? 'Orchestrator' : '';
+  element.hidden = !element.textContent;
+}
+
 function renderList() {
-  for (const stage of stages) {
-    const row = document.querySelector(`.agent-row[data-name="${stage.name}"]`);
+  const rows = document.getElementById('agent-list').children;
+  for (const [index, stage] of stages.entries()) {
+    const row = rows[index]?.firstElementChild;
     if (!row) continue;
+    showAssignee(row.querySelector('.task-assignee'), stage);
     row.querySelector('.name').textContent = stage.name;
     row.querySelector('.dot').textContent = statusGlyph(stage.status);
     row.querySelector('.status').textContent = stage.status;
@@ -1187,7 +1235,8 @@ function selectStage(name, manual) {
 function renderDetail() {
   const stage = stages.find(s => s.name === selected);
   document.getElementById('detail-title').textContent =
-    selected ? `${selected} \\u00b7 ${stage ? stage.status : ''}` : 'Select an agent';
+    selected ? `${selected} \\u00b7 ${stage ? stage.status : ''}` : 'Select a task';
+  showAssignee(document.getElementById('detail-assignee'), stage);
   const hasOutput = stage && stage.output !== null && stage.output !== undefined;
   document.getElementById('copy-btn').style.display = hasOutput ? 'inline-block' : 'none';
   const raw = hasOutput ? stage.output : '(no output yet)';

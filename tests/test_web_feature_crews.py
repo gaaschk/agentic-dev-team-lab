@@ -21,6 +21,7 @@ from zipfile import ZipFile
 
 from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
 from team_agents.project_history import ProjectHistory
+from team_agents.profiles import load_profiles, read_profile
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunLease
 from workflows import feature_crews
@@ -93,11 +94,16 @@ class WebFeatureCrewTests(TestCase):
             self.assertIn("Save and reopen a draft.", ask.call_args.args[1])
             stages = {stage["name"]: stage for stage in state["stages"]}
             self.assertEqual(stages["Product backlog"]["status"], "done")
+            self.assertNotIn("agent", stages["Product backlog"])
+            self.assertEqual(stages["Product backlog"]["executor"], "orchestrator")
+            self.assertEqual(stages["Feature crew staffing"]["agent"]["id"], "project_manager")
 
     def test_custom_brief_shows_parallel_workers_and_crew_messages_then_keeps_mode_on_retry(self):
         web = _import_webapp()
         ids = ("storage", "usage")
         parallel = Barrier(2)
+        both_building = Event()
+        finish_builds = Event()
 
         def ask(_, request, *, stage, **kwargs):
             if stage == "Product backlog":
@@ -126,6 +132,9 @@ class WebFeatureCrewTests(TestCase):
                     data = {"verified": ["followup:1:usage:1"], "requests": []}
                 elif phase == "build preview":
                     parallel.wait(timeout=4)
+                    both_building.set()
+                    if not finish_builds.wait(timeout=4):
+                        raise AssertionError("Test did not release the parallel builders")
                     data = {"files": [{"path": f"{feature}.py", "content": "pass"}]}
                 else:
                     raise AssertionError(stage)
@@ -136,7 +145,11 @@ class WebFeatureCrewTests(TestCase):
               patch.object(web, "run_state", {"io": None}),
               patch.object(web, "operations_preflight", return_value=None) as preflight,
               patch.object(web, "ask_role", side_effect=ask),
+              patch.object(feature_crews, "load_profiles") as load_roster,
               patch.object(web, "ManagedRelease") as sequential):
+            named_profile = Path(tmp) / "implementer.md"
+            named_profile.write_text("# Software Builder\n\n## Name\nTaylor\n\n## Goal\nBuild it.")
+            load_roster.return_value = {**load_profiles(), "implementer": read_profile(named_profile)}
             client = web.app.test_client()
             page = client.get("/").get_data(as_text=True)
             self.assertIn('value="feature-crews"', page)
@@ -145,11 +158,34 @@ class WebFeatureCrewTests(TestCase):
                                                "autonomous": True})
             self.assertEqual(reply.status_code, 200)
             preflight.assert_called_once_with(verify=False)
+            try:
+                self.assertTrue(both_building.wait(timeout=4))
+                active = client.get("/state").get_json()["stages"]
+                builders = [s for s in active if s["status"] == "running"]
+                self.assertEqual({s["name"] for s in builders},
+                                 {"storage: build preview", "usage: build preview"})
+                for stage in builders:
+                    self.assertEqual(stage["agent"], {
+                        "id": "implementer", "name": "Taylor", "role": "Software Builder",
+                    })
+            finally:
+                finish_builds.set()
             state = self.wait(client, lambda s: s["done"])
             self.assertEqual((state["workflow"], state["outcome"], state["verification"]),
                              ("feature-crews", "completed", "NOT_RUN"))
             stages = {s["name"]: s for s in state["stages"]}
             self.assertIn("storage", stages["Feature dependencies and build waves"]["output"])
+            self.assertNotIn("agent", stages["Feature dependencies and build waves"])
+            for name in ("Feature dependencies and build waves", "Combined implementation preview"):
+                self.assertEqual(stages[name]["executor"], "orchestrator")
+                self.assertNotIn("agent", stages[name])
+            self.assertNotIn("executor", stages["Product backlog"])
+            self.assertIn("agent", stages["Product backlog"])
+            self.assertEqual(stages["usage: design"]["agent"], {
+                "id": "architect", "name": "", "role": load_profiles()["architect"].role,
+            })
+            self.assertEqual(stages["usage: cross-crew challenge"]["agent"]["id"], "qa")
+            self.assertEqual(stages["storage: answer crew requests 1"]["agent"]["id"], "architect")
             self.assertIn("Return a stable ID", stages["usage: cross-crew challenge"]["output"])
             self.assertIn("Will return the ID", stages["storage: reply and revise"]["output"])
             self.assertIn("Use lookup(id)", stages["storage: answer crew requests 1"]["output"])
