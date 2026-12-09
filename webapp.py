@@ -773,7 +773,9 @@ PAGE = """
       <div id="bars">
         <div id="run-header" hidden>
           <div><strong>Current run</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
-          <div id="run-header-brief"></div><div id="run-header-meta"></div>
+          <div id="run-header-brief"></div>
+          <a id="run-header-view-brief" target="_blank" rel="noopener">View brief (new tab)</a>
+          <div id="run-header-meta"></div>
         </div>
         <div id="runbar">
           <span id="run-status" role="status" tabindex="-1"></span>
@@ -987,6 +989,7 @@ function renderRunHeader(state) {
   document.getElementById('run-header-badge').hidden = !state.autonomous;
   const brief = ((state.example_title || state.goal_excerpt) || '').trim();
   document.getElementById('run-header-brief').textContent = brief ? 'Brief: ' + brief : '';
+  document.getElementById('run-header-view-brief').href = projectBriefURL(state.run_id);
   const bits = [];
   if (state.keep_retrying) bits.push('Auto-retry on');
   if (state.output_dir) bits.push('Outputs: ' + state.output_dir);
@@ -1308,6 +1311,10 @@ function resetRunView() {
   document.getElementById('log-summary').textContent = 'Activity log';
 }
 
+function projectBriefURL(id) {
+  return '/runs/' + encodeURIComponent(id) + '/brief';
+}
+
 async function loadHistory() {
   const list = document.getElementById('history-list');
   try {
@@ -1335,7 +1342,6 @@ async function loadHistory() {
       if (project.example) badges.push('Example: ' + project.example);
       if (project.output_root) badges.push('Outputs: ' + project.output_root);
       const description = document.createElement('span');
-      description.title = project.brief;
       description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
         + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
         + new Date(project.created_at).toLocaleString();
@@ -1359,6 +1365,12 @@ async function loadHistory() {
         item.append(resumeWithDecision);
       }
       item.append(description);
+      const viewBrief = document.createElement('a');
+      viewBrief.href = projectBriefURL(project.id);
+      viewBrief.target = '_blank';
+      viewBrief.rel = 'noopener';
+      viewBrief.textContent = 'View brief (new tab)';
+      item.append(viewBrief);
       if (project.download_url) {
         const download = document.createElement('a');
         download.href = project.download_url;
@@ -1514,6 +1526,44 @@ def history():
             except (OSError, ValueError):
                 project["artifact_error"] = "Saved candidate is unavailable or failed its integrity check."
     return jsonify(projects=projects)
+
+
+PROJECT_BRIEF_PAGE = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project brief | Agentic Dev Team</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<main class="project-brief-page">
+  <h1>Project brief</h1>
+  <p>Original instructions for this run. Read-only.</p>
+  <div class="project-brief-text">{{ brief }}</div>
+</main>
+</body>
+</html>
+"""
+
+
+@app.get("/runs/<uuid:run_id>/brief")
+def project_brief(run_id):
+    current = run_state["io"]
+    if current is not None and current.run_id == str(run_id):
+        brief = current.goal
+    else:
+        try:
+            saved = project_history.get(run_id)
+        except (OSError, sqlite3.Error):
+            return "Could not load the project brief.", 503
+        if saved is None:
+            return "Project brief not found.", 404
+        brief = saved["brief"]
+    return render_template_string(PROJECT_BRIEF_PAGE, brief=brief), 200, {
+        "Cache-Control": "no-store",
+    }
 
 
 @app.route("/retry", methods=["POST"])
