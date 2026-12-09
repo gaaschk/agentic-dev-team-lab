@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -26,6 +27,27 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+_ROUTE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}\Z")
+_PROVIDERS = {"openrouter", "ollama", "bedrock"}
+
+
+def _route_diagnostic(headers, request_id, *, old_router_success=False):
+    if not headers or headers.get("X-Request-ID") != request_id:
+        return "upstream route unavailable"
+    model = headers.get("X-Smart-Router-Upstream-Model", "")
+    provider = headers.get("X-Smart-Router-Upstream-Provider", "")
+    status = headers.get("X-Smart-Router-Upstream-Status", "")
+    if (_ROUTE_ID.fullmatch(model) and provider in _PROVIDERS
+            and re.fullmatch(r"[1-5][0-9]{2}", status)):
+        return f"last upstream provider: {provider}; model: {model}; status: {status}"
+    if old_router_success:
+        routed = headers.get("X-Routed-Model", "")
+        if _ROUTE_ID.fullmatch(routed):
+            # Old responses can retain the initial selection after failover.
+            return f"router-reported model: {routed}; final upstream route unavailable"
+    return "upstream route unavailable"
+
+
 def ask_role(role, goal, *, response_format=None, model=None, stage="Model", timeout=120):
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
     if missing:
@@ -35,12 +57,17 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
     request_id = str(uuid4())
     started = time.monotonic()
 
-    def diagnostic(reason):
-        return f"{stage}: {reason} after {time.monotonic() - started:.1f}s (request ID: {request_id})."
+    selected_model = model or resolve_model()
+    requested = selected_model if _ROUTE_ID.fullmatch(selected_model) else "unavailable"
+
+    def diagnostic(reason, headers=None, *, old_router_success=False):
+        route = _route_diagnostic(headers, request_id, old_router_success=old_router_success)
+        return (f"{stage}: {reason} after {time.monotonic() - started:.1f}s "
+                f"(request ID: {request_id}; requested model: {requested}; {route}).")
     base = os.environ["SMART_ROUTER_URL"].rstrip("/")
     url = base.removesuffix("/v1") + "/v1/chat/completions"
     body = {
-        "model": model or resolve_model(),
+        "model": selected_model,
         "agent": False,
         "stream": False,
         "messages": [
@@ -71,8 +98,8 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             data = json.load(response)
             answer = data["choices"][0]["message"].get("content")
             if not isinstance(answer, str):
-                raise RetryableAgentError(diagnostic("router returned no text content"))
-            print(diagnostic("response received"), file=sys.stderr)
+                raise RetryableAgentError(diagnostic("router returned no text content", response.headers))
+            print(diagnostic("response received", response.headers, old_router_success=True), file=sys.stderr)
             return answer
     except HTTPError as exc:
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.
@@ -82,7 +109,7 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             error = RetryableAgentError
         else:
             error = SystemExit
-        raise error(diagnostic(f"router returned HTTP {exc.code}")) from None
+        raise error(diagnostic(f"router returned HTTP {exc.code}", exc.headers)) from None
     except TimeoutError:
         raise LocalInferenceTimeout(diagnostic("request timed out")) from None
     except URLError as exc:
