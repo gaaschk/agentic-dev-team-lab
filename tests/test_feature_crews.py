@@ -30,7 +30,7 @@ class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
-                 invalid_answers=0, explicit=False, board=lambda item: None):
+                 invalid_answers=0, explicit=False, bad_contract_replies=0, board=lambda item: None):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -75,6 +75,14 @@ class FeatureCrewTests(unittest.TestCase):
                     self.assertEqual(payload["crew_replies"]["submit"]["requests"], [need])
                 else:
                     self.assertIn("no status writer", payload["crew_replies"]["submit"]["blockers"][0])
+                if explicit:
+                    self.assertEqual(payload["goal"], brief)
+                    self.assertIn("Crew replies and their citations are proposals, not requirements", task)
+                    if events.count(stage) == 2:
+                        self.assertIn("Remove dependencies", payload["prior_validation_error"])
+                    if events.count(stage) <= bad_contract_replies:
+                        return json.dumps({"decisions": ["Use an external API"],
+                                           "blockers": ["Outside API requires credentials"]})
                 result = {"decisions": [decision], "blockers": []}
             else:
                 feature, phase = stage.split(": ", 1)
@@ -517,6 +525,16 @@ Use exactly these features.
             self.assertLess(resolution, events.index(f"{f}: adopt shared contract"))
             self.assertLess(events.index(f"{f}: adopt shared contract"), events.index(f"{f}: build preview"))
         self.assertIn("update_status", result["collaboration"]["shared_contract"][0])
+
+    def test_explicit_contract_recovers_from_an_out_of_scope_blocker(self):
+        result, stages = self.simulate(explicit=True, conflict=True, bad_contract_replies=1)
+        self.assertEqual(stages.count("Reconcile shared contract"), 2)
+        self.assertIn("update_status", result["collaboration"]["shared_contract"][0])
+        self.assertIn("submit: build preview", stages)
+
+    def test_explicit_contract_still_stops_after_one_failed_correction(self):
+        with self.assertRaisesRegex(feature_crews.InvalidArtifact, "Could not choose a shared contract"):
+            self.simulate(explicit=True, conflict=True, bad_contract_replies=2)
 
     def test_reconciliation_remains_bounded_and_stops_unresolved_design(self):
         with self.assertRaisesRegex(ValueError, "still has blockers after contract reconciliation"):
