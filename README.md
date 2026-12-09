@@ -672,6 +672,11 @@ history (`.agents/run_checkpoints.sqlite3`, git-ignored). It holds only validate
 stage replies and completed approvals, each keyed by run ID, stage, and the exact
 input or artifact digest:
 
+Use **Resume with decision** when the crews need a specific shared implementation
+decision. It applies to reconciliation for that attempt, without editing the
+original brief, skipping checks, or invalidating earlier work. If you need to
+resume again, supply the same decision to reuse matching downstream replies.
+Use a new run for changes to the brief itself.
 - A completed reply is reused only for the identical stage input. Anything
   unfinished, any step whose input changed, or any old reply that fails current
   validation calls the model again.

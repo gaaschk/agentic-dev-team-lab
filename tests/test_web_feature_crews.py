@@ -294,6 +294,30 @@ class WebResumeTests(TestCase):
             time.sleep(.02)
         self.fail(f"Run did not reach expected state: {state}")
 
+    def test_resume_endpoint_validates_and_passes_an_optional_decision(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "start_run", return_value=(True, None)) as start):
+            client = web.app.test_client()
+            run_id = web.project_history.start("Unchanged brief", "", workflow="feature-crews")
+            web.project_history.update(run_id, "failed")
+            checkpoint = web.run_checkpoint(run_id)
+            checkpoint.complete(checkpoint.reserve("stage", "a" * 64), {"saved": True})
+            for invalid in ({}, 1, "x" * 4001, chr(0)):
+                self.assertEqual(client.post("/resume", json={
+                    "run_id": run_id, "reconciliation_note": invalid}).status_code, 400)
+            start.assert_not_called()
+            self.assertEqual(client.post("/resume", json={
+                "run_id": run_id, "reconciliation_note": "  Store receipts locally.  "}).status_code, 200)
+            self.assertEqual(start.call_args.args, ("Unchanged brief",))
+            self.assertEqual(start.call_args.kwargs["reconciliation_note"], "Store receipts locally.")
+            self.assertEqual(start.call_args.kwargs["resume_id"], run_id)
+            html = client.get("/").get_data(as_text=True)
+            self.assertIn("Resume with decision", html)
+            self.assertIn("JSON.stringify({run_id: project.id, reconciliation_note: reconciliationNote})", html)
+
     def test_resume_is_validated_before_any_model_call(self):
         web = _import_webapp()
         with (tempfile.TemporaryDirectory() as tmp,

@@ -30,7 +30,8 @@ class FeatureCrewTests(unittest.TestCase):
     def simulate(self, *, overlap=False, cycle=False, ignore=False, reject=False,
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
-                 invalid_answers=0, explicit=False, bad_contract_replies=0, board=lambda item: None):
+                 invalid_answers=0, explicit=False, bad_contract_replies=0, board=lambda item: None,
+                 checkpoint=None, reconciliation_note=""):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -59,6 +60,9 @@ class FeatureCrewTests(unittest.TestCase):
 ## Shared requirements
 """ + requirement
 
+        final_decisions = ([f"Operator decision (within the original brief): {reconciliation_note}", decision]
+                           if reconciliation_note else [decision])
+
         def decide(_, task, *, stage, **kwargs):
             payload = json.loads(task.rsplit("\n", 1)[-1])
             events.append(stage)
@@ -71,6 +75,9 @@ class FeatureCrewTests(unittest.TestCase):
                 result = {"crews": [{"feature": f["id"], "lead": "architect", "critic": "qa",
                                      "builder": "implementer"} for f in features]}
             elif stage == "Reconcile shared contract":
+                if reconciliation_note:
+                    self.assertEqual(payload["operator_reconciliation_decision"], reconciliation_note)
+                    self.assertIn("without changing the original scope", task)
                 if peer_rounds:
                     self.assertEqual(payload["crew_replies"]["submit"]["requests"], [need])
                 else:
@@ -172,7 +179,7 @@ class FeatureCrewTests(unittest.TestCase):
                     met = asked[:1] if progressive else [] if waiting else asked
                     result = {"verified": [r["request_id"] for r in met], "requests": waiting}
                 elif phase == "adopt shared contract":
-                    self.assertEqual(payload["shared_contract"], [decision])
+                    self.assertEqual(payload["shared_contract"], final_decisions)
                     result = {"interface": "revised interface", "plan": decision, "requests": [],
                               "answers": [{"finding_id": m["finding_id"], "answer": "Aligned"}
                                           for m in payload["inbox"]],
@@ -193,7 +200,7 @@ class FeatureCrewTests(unittest.TestCase):
                     else:
                         self.assertEqual(payload["designs"]["draft"]["interface"], "revised interface")
                     if conflict:
-                        self.assertEqual(payload["shared_contract"], [decision])
+                        self.assertEqual(payload["shared_contract"], final_decisions)
                         self.assertTrue(all(x["plan"] == decision for x in payload["designs"].values()))
                     if feature == "submit":
                         self.assertEqual(set(payload["dependency_files"]), {"draft", "status"})
@@ -206,7 +213,8 @@ class FeatureCrewTests(unittest.TestCase):
         answers = iter([True, not reject])
         return run(brief, decide=decide,
                    approve=lambda _: next(answers), emit=lambda _: None,
-                   integration=integration, board=board), events
+                   integration=integration, board=board, checkpoint=checkpoint,
+                   reconciliation_note=reconciliation_note), events
 
     def test_parallel_collaboration_then_dependency_order(self):
         result, events = self.simulate()
@@ -531,6 +539,20 @@ Use exactly these features.
         self.assertEqual(stages.count("Reconcile shared contract"), 2)
         self.assertIn("update_status", result["collaboration"]["shared_contract"][0])
         self.assertIn("submit: build preview", stages)
+
+    def test_resume_with_decision_reuses_upstream_replies_and_keeps_contract(self):
+        note = "Intake owns the retry contract; each feature stores its own receipts."
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
+            with self.assertRaises(feature_crews.InvalidArtifact):
+                self.simulate(explicit=True, conflict=True, bad_contract_replies=2, checkpoint=checkpoint)
+            result, stages = self.simulate(explicit=True, conflict=True, checkpoint=checkpoint,
+                                           reconciliation_note=note)
+        self.assertEqual(stages[0], "Reconcile shared contract")
+        self.assertEqual(stages.count("Reconcile shared contract"), 1)
+        self.assertIn(note, result["collaboration"]["shared_contract"][0])
+        self.assertIn("submit: build preview", stages)
+        self.assertEqual(result["verification"], "NOT_RUN")
 
     def test_explicit_contract_still_stops_after_one_failed_correction(self):
         with self.assertRaisesRegex(feature_crews.InvalidArtifact, "Could not choose a shared contract"):
