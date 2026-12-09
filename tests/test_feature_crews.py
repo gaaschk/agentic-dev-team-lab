@@ -31,7 +31,7 @@ class FeatureCrewTests(unittest.TestCase):
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
                  invalid_answers=0, explicit=False, bad_contract_replies=0, board=lambda item: None,
-                 checkpoint=None, reconciliation_note=""):
+                 checkpoint=None, reconciliation_note="", amendable=False):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -91,6 +91,11 @@ class FeatureCrewTests(unittest.TestCase):
                         return json.dumps({"decisions": ["Use an external API"],
                                            "blockers": ["Outside API requires credentials"]})
                 result = {"decisions": [decision], "blockers": []}
+            elif stage == "Amend shared contract":
+                self.assertEqual(payload["shared_contract"], final_decisions)
+                self.assertEqual(payload["adoption_blockers"], {"submit": ["Still no compatible interface"]})
+                self.assertIn("Never broaden access", task)
+                result = {"decisions": ["Intake owns a linked-party read permission."], "blockers": []}
             else:
                 feature, phase = stage.split(": ", 1)
                 if phase == "design":
@@ -178,11 +183,14 @@ class FeatureCrewTests(unittest.TestCase):
                         self.assertIn(needs[number - 1]["concern"], interface)
                     met = asked[:1] if progressive else [] if waiting else asked
                     result = {"verified": [r["request_id"] for r in met], "requests": waiting}
-                elif phase == "adopt shared contract":
-                    self.assertEqual(payload["shared_contract"], final_decisions)
+                elif phase in ("adopt shared contract", "adopt amended contract"):
+                    expected = final_decisions + (["Intake owns a linked-party read permission."]
+                                                 if phase == "adopt amended contract" else [])
+                    self.assertEqual(payload["shared_contract"], expected)
                     result = {"interface": "revised interface", "plan": decision,
                               "blockers": ["Still no compatible interface"]
-                              if unresolved and feature == "submit" else []}
+                              if unresolved and feature == "submit"
+                              and (not amendable or phase == "adopt shared contract") else []}
                     if explicit or reconciliation_note:
                         self.assertNotIn("inbox", payload)
                         self.assertNotIn("peer_designs", payload)
@@ -208,7 +216,8 @@ class FeatureCrewTests(unittest.TestCase):
                     else:
                         self.assertEqual(payload["designs"]["draft"]["interface"], "revised interface")
                     if conflict:
-                        self.assertEqual(payload["shared_contract"], final_decisions)
+                        self.assertEqual(payload["shared_contract"], final_decisions + (
+                            ["Intake owns a linked-party read permission."] if amendable else []))
                         self.assertTrue(all(x["plan"] == decision for x in payload["designs"].values()))
                     if feature == "submit":
                         self.assertEqual(set(payload["dependency_files"]), {"draft", "status"})
@@ -560,6 +569,16 @@ Use exactly these features.
         self.assertEqual(stages.count("Reconcile shared contract"), 1)
         self.assertIn(note, result["collaboration"]["shared_contract"][0])
         self.assertIn("submit: build preview", stages)
+        self.assertEqual(result["verification"], "NOT_RUN")
+
+    def test_explicit_adoption_amends_one_missing_interface_before_build(self):
+        result, events = self.simulate(explicit=True, conflict=True, unresolved=True, amendable=True)
+        self.assertEqual(events.count("Amend shared contract"), 1)
+        for feature in ("draft", "status", "submit"):
+            self.assertLess(events.index("Amend shared contract"), events.index(f"{feature}: adopt amended contract"))
+            self.assertLess(events.index(f"{feature}: adopt amended contract"),
+                            events.index(f"{feature}: build preview"))
+        self.assertIn("linked-party read permission", result["collaboration"]["shared_contract"][-1])
         self.assertEqual(result["verification"], "NOT_RUN")
 
     def test_explicit_adoption_still_stops_on_a_real_blocker(self):

@@ -50,6 +50,15 @@ class InvalidArtifact(ValueError):
     """The model returned data that did not fit the requested artifact."""
 
 
+class AdoptionBlocker(InvalidArtifact):
+    """A structurally valid adoption that still needs a shared contract decision."""
+
+    def __init__(self, feature, blockers):
+        self.blockers = blockers
+        super().__init__(f"{feature} still has blockers after contract reconciliation: "
+                         + "; ".join(blockers))
+
+
 def _check_answer_ids(result, messages, crew, kind):
     expected = Counter(message["finding_id"] for message in messages)
     actual = Counter(answer["finding_id"] for answer in result["answers"])
@@ -504,7 +513,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return {feature: {key: design[key] for key in ("interface", "plan", "blockers") if key in design}
                 for feature, design in designs.items()}
 
-    def resolve(f, *, phase="reply and revise", peer_designs=initial, contract=None, messages=None):
+    def resolve(f, *, phase="reply and revise", peer_designs=initial, contract=None,
+                messages=None, collect_blockers=False):
         followup = messages is not None and contract is None
         messages = inbox[f] if messages is None else messages
         targets = [peer for peer in ids if peer != f]
@@ -583,20 +593,25 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
                 def check_adoption(result):
                     if result["blockers"]:
-                        raise InvalidArtifact(f"{f} still has blockers after contract reconciliation: "
-                                              + "; ".join(result["blockers"]))
+                        raise AdoptionBlocker(f, result["blockers"])
 
-                result = call(
-                    crews[f]["lead"], label,
-                    "Bring only your own feature plan and public interface into line with the shared "
-                    "contract. Your previous design is a draft, not a source of cross-crew commitments. "
-                    "Use other owners' published interfaces in the shared contract as binding; those owners "
-                    "are adopting the same contract in parallel. Do not block on work they have yet to "
-                    "write. Preserve the original brief and acceptance criteria. Report real blockers, "
-                    "including contradictions or a required interface missing from the contract, rather "
-                    "than assuming an interface not specified there.",
-                    context, adoption_schema,
-                    validate=check_adoption, validation_version="contract-adoption-v2")
+                try:
+                    result = call(
+                        crews[f]["lead"], label,
+                        "Bring only your own feature plan and public interface into line with the shared "
+                        "contract. Your previous design is a draft, not a source of cross-crew commitments. "
+                        "Use other owners' published interfaces in the shared contract as binding; those owners "
+                        "are adopting the same contract in parallel. Do not block on work they have yet to "
+                        "write. Preserve the original brief and acceptance criteria. Report real blockers, "
+                        "including contradictions or a required interface missing from the contract, rather "
+                        "than assuming an interface not specified there.",
+                        context, adoption_schema,
+                        validate=check_adoption, validation_version="contract-adoption-v2")
+                except AdoptionBlocker as exc:
+                    if not collect_blockers:
+                        raise
+                    # Not an approved design or a reusable checkpoint.
+                    return {"blockers": exc.blockers}
                 return normalized_adoption(result)
         if followup:
             peers = design_context(peer_designs)
@@ -769,8 +784,33 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         if reconciliation_note:
             decisions = ["Operator decision (within the original brief): " + reconciliation_note, *decisions]
         shared = {"shared_contract": decisions}
+        before_adoption = agreed
+        allow_amendment = explicit or bool(reconciliation_note)
         agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
-            contract=decisions, peer_designs=agreed))
+            contract=decisions, peer_designs=before_adoption, collect_blockers=allow_amendment))
+        adoption_blockers = {f: blocked(r) for f, r in agreed.items() if blocked(r)}
+        if allow_amendment and adoption_blockers:
+            emit("Contract adoption identified a missing decision. Requesting one narrow amendment.")
+            amendment = call(
+                default_agent("team_plan", roster), "Amend shared contract",
+                "Provide only the smallest additional, concrete decisions the crews need to adopt "
+                "the existing contract. Name the owning feature and exact missing API names, arguments, "
+                "values and behavior. Preserve every existing contract decision and the original brief. "
+                "Never broaden access, data exposure, authority, or scope to resolve a blocker. "
+                "For missing permission values, specify the owning authorization check, allowed "
+                "relationships, and deny behavior; do not replace a narrow check with a general read. "
+                "If an additive decision cannot preserve the original requirements, report a blocker.",
+                {"goal": goal, "backlog": backlog, "shared_contract": decisions,
+                 "adoption_blockers": adoption_blockers}, SHARED_CONTRACT,
+                validate=check_contract, validation_version="contract-amendment-v1")
+            decisions = [*decisions, *amendment["decisions"]]
+            shared = {"shared_contract": decisions}
+            # Every crew adopts the amended contract so the owner and its consumers
+            # cannot accidentally build against different authorization or API rules.
+            adoption_drafts = {f: agreed[f] if f not in adoption_blockers else before_adoption[f]
+                               for f in ids}
+            agreed = _parallel(ids, lambda f: resolve(f, phase="adopt amended contract",
+                contract=decisions, peer_designs=adoption_drafts))
         for f, result in agreed.items():
             if blocked(result):
                 raise ValueError(f"{f} still has blockers after contract reconciliation: " +
