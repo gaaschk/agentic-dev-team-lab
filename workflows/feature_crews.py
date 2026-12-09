@@ -264,7 +264,7 @@ def _combine(proposals):
 
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
-        board=lambda item: None):
+        board=lambda item: None, reconciliation_note=""):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
@@ -647,8 +647,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 emit(f"Crew follow-ups stalled at {open_issues} open issues; escalating to the PM.")
                 break
 
-    if any(blocked(d) for d in agreed.values()):
-        emit("Crew requests or conflicts remain. Reconciling one shared contract before build.")
+    if reconciliation_note or any(blocked(d) for d in agreed.values()):
+        if reconciliation_note:
+            emit("Reconciling the shared contract with the decision supplied on Resume.")
+        else:
+            emit("Crew requests or conflicts remain. Reconciling one shared contract before build.")
         guidance = (
             "Resolve the reported integration conflicts within the approved backlog. Choose one "
             "concrete common contract, not a list of options. Specify the owning feature, shared "
@@ -667,7 +670,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                               + detail)
                 raise InvalidArtifact("Could not choose a shared contract: " + detail)
 
-        if explicit:
+        if explicit or reconciliation_note:
             guidance += (
                 " Treat the original goal as authoritative for scope and technology boundaries. "
                 "Crew replies and their citations are proposals, not requirements. Do not import "
@@ -677,15 +680,24 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "interfaces and persistence described in its goal. Report blockers only for "
                 "conflicts that remain within the original goal after discarding unsupported assumptions.")
             validation = {"validate": check_contract, "validation_version": "explicit-contract-v1"}
+        payload = {"goal": goal, "backlog": backlog, "crews": crews, "crew_replies": agreed}
+        if reconciliation_note:
+            guidance += (
+                " The operator decision resolves an implementation detail within the original goal. "
+                "Apply it without changing the original scope, acceptance checks, permissions, "
+                "or safety boundaries. Report a blocker if the decision conflicts with those constraints.")
+            payload["operator_reconciliation_decision"] = reconciliation_note
         contract = call(
             default_agent("team_plan", roster), "Reconcile shared contract", guidance,
-            {"goal": goal, "backlog": backlog, "crews": crews, "crew_replies": agreed},
-            SHARED_CONTRACT, **validation)
-        if not explicit:
+            payload, SHARED_CONTRACT, **validation)
+        if not validation:
             check_contract(contract)
-        shared = {"shared_contract": contract["decisions"]}
+        decisions = contract["decisions"]
+        if reconciliation_note:
+            decisions = ["Operator decision (within the original brief): " + reconciliation_note, *decisions]
+        shared = {"shared_contract": decisions}
         agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
-            contract=contract["decisions"], peer_designs=agreed))
+            contract=decisions, peer_designs=agreed))
         for f, result in agreed.items():
             if blocked(result):
                 raise ValueError(f"{f} still has blockers after contract reconciliation: " +

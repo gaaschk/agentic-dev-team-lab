@@ -506,7 +506,8 @@ def retain_candidate(io, files, evidence, *, record):
 
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
-              record=False, parent_id=None, workflow="release", example=None, resume_id=None):
+              record=False, parent_id=None, workflow="release", example=None, resume_id=None,
+              reconciliation_note=""):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
@@ -616,7 +617,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     emit=lambda message: io.emit(message) if not message.startswith("{") else None,
                     integration=IntegrationSuite(checks) if checks is not None else None,
                     progress=progress, check_stop=io.check_stop,
-                    checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board)
+                    checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board,
+                    reconciliation_note=reconciliation_note)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
@@ -1346,6 +1348,15 @@ async function loadHistory() {
           + 'reused; unfinished steps and all integration QA run again.';
         resume.onclick = () => resumeProject(project, resume);
         item.append(resume);
+        const resumeWithDecision = document.createElement('button');
+        resumeWithDecision.type = 'button';
+        resumeWithDecision.textContent = 'Resume with decision';
+        resumeWithDecision.title = 'Give reconciliation one implementation decision for this attempt.';
+        resumeWithDecision.onclick = () => {
+          const decision = window.prompt('Decision for this attempt (keep the original scope and checks):');
+          if (decision?.trim()) resumeProject(project, resumeWithDecision, decision.trim());
+        };
+        item.append(resumeWithDecision);
       }
       item.append(description);
       if (project.download_url) {
@@ -1400,11 +1411,11 @@ async function retryProject(project, button) {
   }
 }
 
-async function resumeProject(project, button) {
+async function resumeProject(project, button, reconciliationNote = "") {
   button.disabled = true;
   try {
     const response = await fetch('/resume', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({run_id: project.id})});
+      body: JSON.stringify({run_id: project.id, reconciliation_note: reconciliationNote})});
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || 'Could not resume this project.');
     resetRunView();
@@ -1530,6 +1541,9 @@ def resume_project():
     checks the ID, its history row and its checkpoint before any model call."""
     body = request.get_json(silent=True)
     run_id = body.get("run_id") if isinstance(body, dict) else None
+    note = body.get("reconciliation_note", "") if isinstance(body, dict) else ""
+    if not isinstance(note, str) or len(note) > 4000 or "\x00" in note:
+        return jsonify(ok=False, error="Enter a reconciliation decision of at most 4,000 characters."), 400
     try:
         run_key(run_id)
     except CheckpointError:
@@ -1559,7 +1573,8 @@ def resume_project():
     if not remaining:
         return jsonify(ok=False, error="This run used its model-call budget. Use Run again for a fresh run."), 409
     started, error = start_run(old["brief"], autonomous=old["autonomous"], record=True,
-                               workflow="feature-crews", example=old["example"], resume_id=run_id)
+                               workflow="feature-crews", example=old["example"], resume_id=run_id,
+                               reconciliation_note=note.strip())
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
