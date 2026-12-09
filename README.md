@@ -80,6 +80,12 @@ the CLI.
 For a Mac mini that runs independently of your laptop, see
 [the boot-time service setup](docs/mac-mini-service.md). It uses private router
 configuration, runs as your ordinary user, and keeps the UI on loopback.
+When Smart Router runs on the same Mac, use its authenticated loopback URL
+(e.g. http://127.0.0.1:8001) in the private service configuration instead of
+routing long model requests through a public gateway. Verify the local endpoint
+accepts the same Router key before switching; restart only this service.
+Feature Crews retries a transport timeout once within the existing run budget.
+A longer local timeout cannot extend a gateway's own deadline.
 
 The workspace starts with a project brief and a Start project action. Autonomous
 mode skips optional project approval prompts; host checks still run. Expand

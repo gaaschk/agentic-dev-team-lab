@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
-from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError
+from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
 from team_agents.model_config import agent_model
 from team_agents.profiles import default_agent, load_profiles
@@ -383,12 +383,18 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     result, reservation = artifact(role, label, instructions, attempt_payload,
                                                    schema, key, validate, **transport)
                     break
-                except LocalInferenceTimeout as exc:
+                except TransientTimeout as exc:
                     if transport:
                         raise
                     check_stop()
-                    emit(f"{exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
-                    transport["timeout"] = TIMEOUT_RETRY_SECONDS
+                    if isinstance(exc, LocalInferenceTimeout):
+                        emit(f"{exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
+                        transport["timeout"] = TIMEOUT_RETRY_SECONDS
+                    else:
+                        # A gateway/connection deadline is not controlled by a
+                        # longer local HTTP read timeout.
+                        emit(f"{exc} Retrying this agent once after a router or connection timeout.")
+                        transport["timeout"] = MODEL_TIMEOUT_SECONDS
                 except InvalidArtifact as exc:
                     if corrected:
                         raise

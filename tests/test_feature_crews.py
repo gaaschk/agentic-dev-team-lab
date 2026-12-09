@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from examples.loan_crew_pilot import BRIEF, CHECKS
 from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
-from team_agents.agent_retry import LocalInferenceTimeout, RunStopped
+from team_agents.agent_retry import LocalInferenceTimeout, RunStopped, TransientTimeout
 from team_agents.candidate_store import candidate_digest
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunCheckpoint
@@ -390,6 +390,29 @@ Use exactly these features.
             run("Demo", decide=model, approve=lambda _: False, emit=events.append, checkpoint=checkpoint)
             self.assertEqual(model.calls, ["Product backlog"])
             self.assertIn("[checkpoint] Redoing a saved reply that failed validation: Product backlog", events)
+
+    def test_gateway_timeout_in_build_has_one_retry_at_the_normal_timeout(self):
+        target = "draft: build preview"
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered), tempfile.TemporaryDirectory() as tmp:
+                checkpoint = RunCheckpoint(Path(tmp) / "run.sqlite3", str(uuid4()))
+                model, attempts = LoanModel(), []
+
+                def decide(system, task, *, stage, **kwargs):
+                    if stage == target:
+                        attempts.append(kwargs["timeout"])
+                        if len(attempts) == 1 or not recovered:
+                            raise TransientTimeout("router returned HTTP 524")
+                    return model(system, task, stage=stage, **kwargs)
+
+                action = lambda: run(BRIEF, decide=decide, approve=lambda _: True,
+                                     emit=lambda _: None, checkpoint=checkpoint)
+                if recovered:
+                    self.assertTrue(action()["implementation_preview"]["files"])
+                else:
+                    with self.assertRaisesRegex(TransientTimeout, "HTTP 524"):
+                        action()
+                self.assertEqual(attempts, [feature_crews.MODEL_TIMEOUT_SECONDS] * 2)
 
     def test_local_timeout_retries_only_the_failed_revision_within_the_checkpoint_budget(self):
         target = "draft: reply and revise"
