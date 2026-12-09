@@ -525,6 +525,47 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                          "approved scope, report a blocker. Do not invent an alternative contract "
                          "or defer a missing operation to another round of requests.")
             context["shared_contract"] = contract
+            if explicit or reconciliation_note:
+                label = f"{f}: {phase}"
+                check_stop()
+                if checkpoint:
+                    # Keep exact prior successful adoptions, but do not reuse
+                    # blocked or invalid old list-shaped replies.
+                    previous = model_request(crews[f]["lead"], label, guidance, context, schema)
+                    keys = [_digest(("peer-answer-coverage-v1", previous)), _digest(previous)]
+                    for key in keys:
+                        old = checkpoint.completed(label, key)
+                        if old is None:
+                            continue
+                        try:
+                            _check(old, schema)
+                            _check_answer_ids(old, messages, f, "challenge")
+                        except InvalidArtifact:
+                            continue
+                        if not blocked(old):
+                            progress(label, "running", None)
+                            emit(f"[checkpoint] Reused completed reply: {label}")
+                            report(label, old)
+                            return old
+                # Reviews were already answered in earlier stages. The
+                # adoption artifact is only the final contract-aligned design.
+                peers = design_context(peer_designs)
+                context = {"feature": by_id[f], "design": peers[f], "peer_designs": peers,
+                           "shared_contract": contract, **brief_context}
+
+                def check_adoption(result):
+                    if result["blockers"]:
+                        raise InvalidArtifact(f"{f} still has blockers after contract reconciliation: "
+                                              + "; ".join(result["blockers"]))
+
+                result = call(
+                    crews[f]["lead"], label,
+                    "Revise your plan and public interface to implement the supplied shared contract. "
+                    "Preserve the original brief and acceptance criteria. Do not repeat or reopen prior "
+                    "review replies. List only remaining concrete conflicts with the contract in blockers.",
+                    context, obj(interface=STR, plan=STR, blockers=array(STR)),
+                    validate=check_adoption, validation_version="contract-adoption-v1")
+                return {**result, "answers": [], **({"requests": []} if targets else {})}
         if followup:
             peers = design_context(peer_designs)
             context.update(design=peers[f], peer_designs=peers)
