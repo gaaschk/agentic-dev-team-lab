@@ -528,7 +528,33 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             if explicit or reconciliation_note:
                 label = f"{f}: {phase}"
                 check_stop()
+                adoption_schema = obj(interface=STR, plan=STR, blockers=array(STR))
+                peers = design_context(peer_designs)
+
+                def normalized_adoption(result):
+                    return {**result, "answers": [], **({"requests": []} if targets else {})}
+
                 if checkpoint:
+                    # Reuse exact valid replies that already aligned to this contract
+                    # before we removed superseded peer drafts from the prompt.
+                    previous_adoption = model_request(
+                        crews[f]["lead"], label,
+                        "Revise your plan and public interface to implement the supplied shared contract. "
+                        "Preserve the original brief and acceptance criteria. Do not repeat or reopen prior "
+                        "review replies. List only remaining concrete conflicts with the contract in blockers.",
+                        {"feature": by_id[f], "design": peers[f], "peer_designs": peers,
+                         "shared_contract": contract, **brief_context}, adoption_schema)
+                    saved = checkpoint.completed(label, _digest(("contract-adoption-v1", previous_adoption)))
+                    if saved is not None:
+                        try:
+                            _check(saved, adoption_schema)
+                        except InvalidArtifact:
+                            saved = None
+                        if saved is not None and not saved["blockers"]:
+                            progress(label, "running", None)
+                            emit(f"[checkpoint] Reused completed reply: {label}")
+                            report(label, saved)
+                            return normalized_adoption(saved)
                     # Keep exact prior successful adoptions, but do not reuse
                     # blocked or invalid old list-shaped replies.
                     previous = model_request(crews[f]["lead"], label, guidance, context, schema)
@@ -549,9 +575,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                             return old
                 # Reviews were already answered in earlier stages. The
                 # adoption artifact is only the final contract-aligned design.
-                peers = design_context(peer_designs)
-                context = {"feature": by_id[f], "design": peers[f], "peer_designs": peers,
-                           "shared_contract": contract, **brief_context}
+                context = {
+                    "feature": by_id[f], "previous_own_design": {
+                        key: peers[f][key] for key in ("interface", "plan")},
+                    "shared_contract": contract, **brief_context,
+                }
 
                 def check_adoption(result):
                     if result["blockers"]:
@@ -560,12 +588,16 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
                 result = call(
                     crews[f]["lead"], label,
-                    "Revise your plan and public interface to implement the supplied shared contract. "
-                    "Preserve the original brief and acceptance criteria. Do not repeat or reopen prior "
-                    "review replies. List only remaining concrete conflicts with the contract in blockers.",
-                    context, obj(interface=STR, plan=STR, blockers=array(STR)),
-                    validate=check_adoption, validation_version="contract-adoption-v1")
-                return {**result, "answers": [], **({"requests": []} if targets else {})}
+                    "Bring only your own feature plan and public interface into line with the shared "
+                    "contract. Your previous design is a draft, not a source of cross-crew commitments. "
+                    "Use other owners' published interfaces in the shared contract as binding; those owners "
+                    "are adopting the same contract in parallel. Do not block on work they have yet to "
+                    "write. Preserve the original brief and acceptance criteria. Report real blockers, "
+                    "including contradictions or a required interface missing from the contract, rather "
+                    "than assuming an interface not specified there.",
+                    context, adoption_schema,
+                    validate=check_adoption, validation_version="contract-adoption-v2")
+                return normalized_adoption(result)
         if followup:
             peers = design_context(peer_designs)
             context.update(design=peers[f], peer_designs=peers)
