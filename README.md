@@ -398,6 +398,10 @@ lists the jobs it does when nobody else is chosen; each job, plus the
 `team_plan` and `operations` controllers, needs exactly one default. To run one
 on its own:
 
+The first heading is the role title. An optional `## Name` section gives the agent a display name.
+The web Run Timeline shows the assigned agent’s name and role (or just the role when unnamed).
+Host-executed tasks are labeled Orchestrator, not attributed to a roster agent.
+
 ```bash
 .venv/bin/python -m team_agents --list
 ```

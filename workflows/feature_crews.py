@@ -274,12 +274,15 @@ def _combine(proposals):
 
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
-        board=lambda item: None, reconciliation_note=""):
+        board=lambda item: None, reconciliation_note="", assignment=lambda *_: None,
+        orchestrator_task=lambda _: None):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
     exactly the same input or artifact, and reserves budget before each call.
-    board receives workboard item updates: who asked whom, about which revision."""
+    board receives workboard item updates: who asked whom, about which revision.
+    assignment receives a task label, roster ID, and the assigned profile.
+    orchestrator_task marks work performed without an agent."""
     roster = load_profiles() if roster is None else roster
 
     def post(item_id, kind, requester, owner, text, status, revision):
@@ -330,6 +333,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     def call(role, label, instructions, payload, schema=None, *, validate=None,
              validation_version="peer-answer-coverage-v1"):
         check_stop()
+        assignment(label, role, roster[role])
         request = model_request(role, label, instructions, payload, schema)
         # Revalidate old schema-only checkpoints before reuse.
         key = _digest(request if validate is None else (validation_version, request))
@@ -436,11 +440,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             _check(backlog, BACKLOG)
             _check_backlog(backlog, required_ids)
     except InvalidArtifact as exc:
+        orchestrator_task("Product backlog")
         progress("Product backlog", "running", None)
         progress("Product backlog", "failed", str(exc))
         raise
     explicit = backlog is not None
     if explicit:
+        orchestrator_task("Product backlog")
         progress("Product backlog", "running", None)
         emit("Product backlog: using the explicit features from the brief.")
         report("Product backlog", backlog)
@@ -486,8 +492,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         {"id": f["id"], "title": f["title"], "depends_on": f["depends_on"],
          **{seat: crews[f["id"]][seat] for seat in ("lead", "critic", "builder")}}
         for f in wave]} for number, wave in enumerate(waves, 1)]
+    orchestrator_task("Feature dependencies and build waves")
     report("Feature dependencies and build waves", {"waves": timeline, "max_parallel_builds": 3})
     for f in ids:
+        builder = crews[f]["builder"]
+        assignment(f"{f}: build preview", builder, roster[builder])
         progress(f"{f}: build preview", "pending", None)
     initial = _parallel(ids, lambda f: call(
         crews[f]["lead"], f"{f}: design", "Propose a plan and public interface. "
@@ -568,6 +577,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         except InvalidArtifact:
                             saved = None
                         if saved is not None and not saved["blockers"]:
+                            lead = crews[f]["lead"]
+                            assignment(label, lead, roster[lead])
                             progress(label, "running", None)
                             emit(f"[checkpoint] Reused completed reply: {label}")
                             report(label, saved)
@@ -586,6 +597,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         except InvalidArtifact:
                             continue
                         if not blocked(old):
+                            lead = crews[f]["lead"]
+                            assignment(label, lead, roster[lead])
                             progress(label, "running", None)
                             emit(f"[checkpoint] Reused completed reply: {label}")
                             report(label, old)
@@ -877,6 +890,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
     def observe(label, candidate):
         check_stop()
+        orchestrator_task(label)
         progress(label, "running", None)
         evidence = integration.run(candidate, check_stop=check_stop)
         report(label, evidence)

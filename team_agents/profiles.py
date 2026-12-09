@@ -24,6 +24,7 @@ class Profile:
     key: str = ""
     defaults: tuple[str, ...] = ()  # host jobs this agent fills when nobody else is chosen
     policies: tuple[str, ...] = ()
+    name: str = ""  # optional display name, independent of the role title
 
     def instructions(self):
         return (
@@ -59,7 +60,8 @@ def read_profile(path):
     if set(policies) - POLICIES:
         raise ValueError(f"Unknown Policy in {path.name}. Known: {', '.join(sorted(POLICIES))}.")
     return Profile(role, goal, parts.get("persona", ""), _items(parts, "capabilities"), text, phase,
-                   path.stem, _items(parts, "default for"), policies)
+                   path.stem, _items(parts, "default for"), policies,
+                   " ".join(parts.get("name", "").split()))
 
 
 # Names the runner uses itself.
