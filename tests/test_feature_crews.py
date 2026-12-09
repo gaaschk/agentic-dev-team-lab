@@ -31,7 +31,7 @@ class FeatureCrewTests(unittest.TestCase):
                  integration=None, foreign_repair=False, invalid_target=0, invalid_design=0,
                  long_design=False, conflict=False, unresolved=False, peer_rounds=0, progressive=False,
                  invalid_answers=0, explicit=False, bad_contract_replies=0, board=lambda item: None,
-                 checkpoint=None, reconciliation_note="", amendable=False):
+                 checkpoint=None, reconciliation_note="", amendable=False, second_gap=False):
         design_barrier = Barrier(2)
         build_barrier = Barrier(2)
         events = []
@@ -96,6 +96,11 @@ class FeatureCrewTests(unittest.TestCase):
                 self.assertEqual(payload["adoption_blockers"], {"submit": ["Still no compatible interface"]})
                 self.assertIn("Never broaden access", task)
                 result = {"decisions": ["Intake owns a linked-party read permission."], "blockers": []}
+            elif stage == "Amend shared contract 2":
+                self.assertEqual(payload["adoption_blockers"], {"status": ["Missing school read seam"]})
+                self.assertIn("Intake owns a linked-party read permission.", payload["shared_contract"])
+                result = {"decisions": ["Intake provides the selected school ID to authorized funding callers."],
+                          "blockers": []}
             else:
                 feature, phase = stage.split(": ", 1)
                 if phase == "design":
@@ -183,14 +188,18 @@ class FeatureCrewTests(unittest.TestCase):
                         self.assertIn(needs[number - 1]["concern"], interface)
                     met = asked[:1] if progressive else [] if waiting else asked
                     result = {"verified": [r["request_id"] for r in met], "requests": waiting}
-                elif phase in ("adopt shared contract", "adopt amended contract"):
+                elif phase == "adopt shared contract" or phase.startswith("adopt amended contract"):
                     expected = final_decisions + (["Intake owns a linked-party read permission."]
-                                                 if phase == "adopt amended contract" else [])
+                                                 if phase.startswith("adopt amended") else [])
+                    if phase == "adopt amended contract 2":
+                        expected = expected + ["Intake provides the selected school ID to authorized funding callers."]
                     self.assertEqual(payload["shared_contract"], expected)
                     result = {"interface": "revised interface", "plan": decision,
                               "blockers": ["Still no compatible interface"]
                               if unresolved and feature == "submit"
                               and (not amendable or phase == "adopt shared contract") else []}
+                    if second_gap and phase == "adopt amended contract" and feature == "status":
+                        result["blockers"] = ["Missing school read seam"]
                     if explicit or reconciliation_note:
                         self.assertNotIn("inbox", payload)
                         self.assertNotIn("peer_designs", payload)
@@ -217,7 +226,9 @@ class FeatureCrewTests(unittest.TestCase):
                         self.assertEqual(payload["designs"]["draft"]["interface"], "revised interface")
                     if conflict:
                         self.assertEqual(payload["shared_contract"], final_decisions + (
-                            ["Intake owns a linked-party read permission."] if amendable else []))
+                            ["Intake owns a linked-party read permission."] if amendable else []) + (
+                            ["Intake provides the selected school ID to authorized funding callers."]
+                            if second_gap else []))
                         self.assertTrue(all(x["plan"] == decision for x in payload["designs"].values()))
                     if feature == "submit":
                         self.assertEqual(set(payload["dependency_files"]), {"draft", "status"})
@@ -580,6 +591,15 @@ Use exactly these features.
                             events.index(f"{feature}: build preview"))
         self.assertIn("linked-party read permission", result["collaboration"]["shared_contract"][-1])
         self.assertEqual(result["verification"], "NOT_RUN")
+
+    def test_amendments_continue_when_new_gaps_replace_a_resolved_blocker(self):
+        result, events = self.simulate(explicit=True, conflict=True, unresolved=True,
+                                       amendable=True, second_gap=True)
+        self.assertIn("Amend shared contract 2", events)
+        self.assertNotIn("Amend shared contract 3", events)
+        self.assertLess(events.index("status: adopt amended contract 2"),
+                        events.index("status: build preview"))
+        self.assertIn("selected school ID", result["collaboration"]["shared_contract"][-1])
 
     def test_explicit_adoption_still_stops_on_a_real_blocker(self):
         with self.assertRaisesRegex(feature_crews.InvalidArtifact, "still has blockers"):

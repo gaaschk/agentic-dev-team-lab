@@ -42,6 +42,7 @@ LEGACY_TEXT_LIMITS = (
 MAX_FEATURE_ID = 80
 MAX_ITEMS = 24
 MAX_STALLED_CREW_ROUNDS = 2
+MAX_CONTRACT_AMENDMENTS = 3
 MODEL_TIMEOUT_SECONDS = 240
 TIMEOUT_RETRY_SECONDS = 360
 
@@ -788,11 +789,24 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         allow_amendment = explicit or bool(reconciliation_note)
         agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
             contract=decisions, peer_designs=before_adoption, collect_blockers=allow_amendment))
-        adoption_blockers = {f: blocked(r) for f, r in agreed.items() if blocked(r)}
-        if allow_amendment and adoption_blockers:
+        def blocker_keys(by_feature):
+            return {(feature, " ".join(issue.casefold().split()).rstrip("."))
+                    for feature, issues in by_feature.items() for issue in issues}
+
+        adoption_drafts = before_adoption
+        retired_blockers = set()
+        for number in range(1, MAX_CONTRACT_AMENDMENTS + 1):
+            adoption_blockers = {f: blocked(r) for f, r in agreed.items() if blocked(r)}
+            if not allow_amendment or not adoption_blockers:
+                break
+            current_blockers = blocker_keys(adoption_blockers)
+            if retired_blockers & current_blockers:
+                emit("An earlier adoption blocker returned; stopping amendments.")
+                break
+            suffix = "" if number == 1 else f" {number}"
             emit("Contract adoption identified a missing decision. Requesting one narrow amendment.")
             amendment = call(
-                default_agent("team_plan", roster), "Amend shared contract",
+                default_agent("team_plan", roster), f"Amend shared contract{suffix}",
                 "Provide only the smallest additional, concrete decisions the crews need to adopt "
                 "the existing contract. Name the owning feature and exact missing API names, arguments, "
                 "values and behavior. Preserve every existing contract decision and the original brief. "
@@ -803,19 +817,33 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 {"goal": goal, "backlog": backlog, "shared_contract": decisions,
                  "adoption_blockers": adoption_blockers}, SHARED_CONTRACT,
                 validate=check_contract, validation_version="contract-amendment-v1")
-            decisions = [*decisions, *amendment["decisions"]]
+            existing = {" ".join(d.casefold().split()).rstrip(".") for d in decisions}
+            additions = []
+            for d in amendment["decisions"]:
+                key = " ".join(d.casefold().split()).rstrip(".")
+                if key not in existing:
+                    additions.append(d)
+                    existing.add(key)
+            if not additions:
+                emit("The amendment added no new decision; stopping amendments.")
+                break
+            decisions = [*decisions, *additions]
             shared = {"shared_contract": decisions}
-            # Every crew adopts the amended contract so the owner and its consumers
-            # cannot accidentally build against different authorization or API rules.
-            adoption_drafts = {f: agreed[f] if f not in adoption_blockers else before_adoption[f]
+            # Every crew adopts the same amendment. Preserve the last usable
+            # own design for blockers; these are drafts, not wider authority.
+            adoption_drafts = {f: agreed[f] if f not in adoption_blockers else adoption_drafts[f]
                                for f in ids}
-            agreed = _parallel(ids, lambda f: resolve(f, phase="adopt amended contract",
-                contract=decisions, peer_designs=adoption_drafts))
+            agreed = _parallel(ids, lambda f: resolve(f, phase=f"adopt amended contract{suffix}",
+                contract=decisions, peer_designs=adoption_drafts, collect_blockers=True))
+            next_blockers = blocker_keys({f: blocked(r) for f, r in agreed.items() if blocked(r)})
+            resolved = current_blockers - next_blockers
+            if next_blockers and not resolved:
+                emit("The amendment cleared no blockers; stopping amendments.")
+                break
+            retired_blockers.update(resolved)
         for f, result in agreed.items():
             if blocked(result):
-                raise ValueError(f"{f} still has blockers after contract reconciliation: " +
-                                 "; ".join(blocked(result)))
-
+                raise AdoptionBlocker(f, blocked(result))
     collaboration = {"crews": crews, "initial_designs": initial, "critiques": critiques,
                      "revised_designs": agreed, "waves": [[f["id"] for f in w] for w in waves],
                      **({"first_replies": first_replies} if exchanges or shared else {}),
