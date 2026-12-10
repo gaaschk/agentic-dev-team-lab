@@ -54,6 +54,28 @@ def verdict(workspace, interruption, state, candidate):
             "repair_blocker": evidence.get("repair_blocker")}
 
 
+
+def early_verdict(workspace, state):
+    """Record failure before the restart barrier without persisting model text."""
+    run_id = state["run_id"]
+    key = run_key(run_id)
+    database = workspace / "run_checkpoints.sqlite3"
+    attempts = []
+    total = 0
+    if database.is_file():
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            total, = db.execute("SELECT count(*) FROM crew_calls WHERE run_id=?", (key,)).fetchone()
+            attempts = db.execute("SELECT stage, state FROM crew_calls WHERE run_id=? "
+                                  "AND state != 'done' ORDER BY id DESC LIMIT 8", (key,)).fetchall()
+    return {"passed": False, "run_id": run_id, "resumed_without_replaying_intake": False,
+            "source_commit": (workspace / "source.commit").read_text(encoding="ascii").strip(),
+            "restart_reached": False, "model_calls": total, "browser_verdict": state["verification"],
+            "run_outcome": state["outcome"],
+            "failed_stages": [stage["name"] for stage in state.get("stages", [])
+                              if stage["status"] == "failed"][:16],
+            "unfinished_attempts": [{"stage": stage, "status": status} for stage, status in attempts]}
+
+
 def child(workspace, mode, max_calls):
     # Scope only this subprocess. No live browser server or production data is opened.
     for key in list(os.environ):
@@ -101,6 +123,8 @@ def child(workspace, mode, max_calls):
             state = client.get("/state").get_json()
             if state["done"]:
                 if mode == "fresh":
+                    record = early_verdict(workspace, state)
+                    (workspace / "proof.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
                     print("The run finished before the planned restart.", file=sys.stderr)
                     return 1
                 record = verdict(workspace, interruption, state, webapp.candidate_store().load(state["run_id"]))
@@ -170,6 +194,8 @@ def main():
     print(f"Isolated proof directory: {workspace}", flush=True)
     if work("fresh") != RESTART or not (workspace / "interruption.json").is_file():
         print("The proof did not reach its committed Intake restart point.", file=sys.stderr)
+        if (workspace / "proof.json").is_file():
+            print((workspace / "proof.json").read_text(encoding="utf-8"))
         return 1
     status = work("resume")
     if (workspace / "proof.json").is_file():
