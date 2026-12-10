@@ -229,10 +229,13 @@ class WebIO:
         snapshots = []
         for stage in reversed(self.stages):
             copy = dict(stage)
-            if stage["status"] == "failed" and stage["name"] in completed:
+            name = stage["name"]
+            key = ("integration",) if stage.get("executor") == "orchestrator" and re.fullmatch(
+                r"Integration QA(?: retest(?: [0-9]+)?)?", name) else ("task", name)
+            if stage["status"] == "failed" and key in completed:
                 copy["impact"] = "superseded"
             if stage["status"] == "done":
-                completed.add(stage["name"])
+                completed.add(key)
             snapshots.append(copy)
         return list(reversed(snapshots))
 
@@ -267,14 +270,14 @@ class WebIO:
                 self.stages.append(stage)
             stage.update(status="deferred", output=reason, html=to_html(reason))
 
-    def finish_stage(self, name, output, ok=True, result=None, *, waiting=False):
+    def finish_stage(self, name, output, ok=True, result=None, *, waiting=False, not_run=False):
         with self.lock:
             for stage in reversed(self.stages):
                 if stage["name"] == name and stage["status"] == "running":
-                    stage["status"] = "waiting" if waiting else ("done" if ok else "failed")
+                    stage["status"] = ("waiting" if waiting else "not_run" if not_run else
+                                       "done" if ok else "failed")
                     stage["output"] = output
-                    # What the page shows; a failed stage has only its message.
-                    stage["html"] = to_html(result if ok and result is not None else output)
+                    stage["html"] = to_html(result if result is not None else output)
                     return
 
     def prompt(self, text):
@@ -741,7 +744,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                             io.start_stage(name)
                         io.finish_stage(name, result if isinstance(result, str)
                                         else json.dumps(result, indent=2), status == "done", result,
-                                        waiting=status == "waiting")
+                                        waiting=status == "waiting", not_run=status == "not_run")
 
                 metrics = CrewMetrics(project_history.path.parent / "crew_metrics.sqlite3") if record else None
                 recovery_cap = load_recovery_cap()
@@ -1665,6 +1668,9 @@ function stageStatus(stage) {
   if (stage.impact === 'superseded') return 'Failed · superseded';
   if (stage.status === 'waiting') return 'Needs decision';
   if (stage.status === 'deferred') return 'Deferred · not run';
+  if (stage.status === 'not_run') return 'Not run';
+  if (stage.executor === 'orchestrator' && /^Integration QA(?: retest(?: [0-9]+)?)?$/.test(stage.name)
+      && stage.status === 'done') return 'Passed';
   return stage.status;
 }
 
