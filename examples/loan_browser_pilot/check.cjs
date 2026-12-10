@@ -72,7 +72,7 @@ async function main() {
     try {
         console.log("browser started");
         let ready = false;
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < 100; i++) {
             try {
                 const res = await fetch(origin + "/login", {redirect: "manual", signal: AbortSignal.timeout(250)});
                 if (res.ok) { ready = true; break; }

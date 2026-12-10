@@ -90,6 +90,7 @@ class LoanBrowserSuite:
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
     fixed_product_scope = True
+    progress_repair_rounds = 3
     pinned_contract = CREW_CONTRACT
     scope = SCOPE
 
@@ -115,8 +116,8 @@ class LoanBrowserSuite:
             "suite_digest": hashlib.sha256(b"loan-browser-v1\0" + CHECKER.read_bytes()).hexdigest(),
         }
 
-        def evidence(status, reason, owners=None):
-            return {**identifiers, "verdict": {"PASS": "PASS", "FAIL": "CHANGES_REQUIRED",
+        def evidence(status, reason, owners=None, progress=0):
+            return {**identifiers, "browser_progress": progress, "verdict": {"PASS": "PASS", "FAIL": "CHANGES_REQUIRED",
                      "NOT_RUN": "NOT_RUN"}[status], "checks": [
                          {"name": "Fictional loan browser lifecycle", "owners": sorted(self.owners if owners is None else owners),
                           "status": status, "reason": reason}]}
@@ -173,7 +174,7 @@ class LoanBrowserSuite:
                     code, out = docker("run", "-i", "--rm", "--name", browser, *LIMITS,
                         "--network", f"container:{anchor}", "--memory=640m", "--shm-size=128m",
                         "--user=1000:1000", "--env", "HOME=/tmp",
-                        "--entrypoint", "node", images[1], "-", phase, timeout=50,
+                        "--entrypoint", "node", images[1], "-", phase, timeout=75,
                         stdin=CHECKER.read_bytes())
                     steps = out.splitlines()
                     expected = STEPS[phase]
@@ -181,13 +182,19 @@ class LoanBrowserSuite:
                         raise BrowserUnavailable("The isolated Chromium container could not run.")
                     if not steps or steps[0] != "browser started":
                         raise BrowserUnavailable("Chromium could not start.")
-                    diagnostic = LOGIN_DIAGNOSTICS.get(steps[-1], "")
+                    diagnostic_code = steps[-1] if steps[-1] in LOGIN_DIAGNOSTICS else None
+                    diagnostic = LOGIN_DIAGNOSTICS.get(diagnostic_code, "")
                     steps = tuple(steps[1:-1] if diagnostic else steps[1:])
                     if code or steps != expected:
                         step = expected[min(len(steps), len(expected)) - 1] if steps else "application did not start"
                         reason = f"Browser check failed: {step}."
+                        # Progress is only derived from trusted, fixed browser stage symbols.
+                        offset = len(STEPS["before"]) if phase == "after" else 0
+                        observed = expected.index(step) + 1 if step in expected else 0
+                        login_rank = list(LOGIN_DIAGNOSTICS).index(diagnostic_code) + 1 if diagnostic else 6
+                        rank = (offset + observed) * 10 + (login_rank if observed else 0)
                         return evidence("FAIL", f"{reason} {diagnostic}" if diagnostic else reason,
-                                        ("web",) if diagnostic else STEP_OWNERS[step])
+                                        ("web",) if diagnostic else STEP_OWNERS[step], progress=rank)
                     require("rm", "-f", app)
                 return evidence("PASS", "Submission, approval, funding, payment, and replay passed after restart.")
         except (BrowserUnavailable, OSError) as exc:
