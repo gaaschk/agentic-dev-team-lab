@@ -134,6 +134,10 @@ class BrowserGateTests(TestCase):
                 elif phase == "reply and revise":
                     result = {"interface": "draft interface", "plan": "Build", "requests": [],
                               "answers": [], "blockers": []}
+                elif phase == "adopt pinned sample contract":
+                    self.assertIn("shared_contract", task)
+                    self.assertIn("writable isolated volume", task)
+                    result = {"interface": "Use the pinned interface.", "plan": "Build", "blockers": []}
                 elif phase == "verify funding handoff":
                     result = {"usable": False, "reason": "Funding did not publish opening principal."}
                 elif phase == "repair handoff for servicing":
