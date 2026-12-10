@@ -1071,6 +1071,16 @@ PAGE = """
     </section>
     <section id="log-details" data-workspace-view aria-labelledby="log-summary" hidden>
       <div class="page-heading"><h1 id="log-summary">Activity log</h1><p>Live events for the current run.</p></div>
+      <details class="advanced-settings" id="connector-catalog">
+        <summary>Connectors</summary>
+        <p class="hint">Configured means server settings are present, not that delivery was verified.</p>
+        <dl>
+          <dt>GitHub issue intake <strong>{{ "Configured" if github_configured else "Off" }}</strong></dt>
+          <dd>Queues signed issues from the configured public repository. You choose which tasks to start.</dd>
+          <dt>Slack decision replies <strong>{{ "Configured" if slack_configured else "Off" }}</strong></dt>
+          <dd>Sends product questions to the configured owner's private chat. Inbox keeps the questions and replies.</dd>
+        </dl>
+      </details>
       <pre id="log" tabindex="0" aria-label="Run activity"></pre>
     </section>
   </div>
@@ -2143,7 +2153,9 @@ def index():
                        "brief": load_brief(name),
                        "has_checks": name == "loan-browser-pilot" or load_integration_checks(name) is not None}
                 for name in EXAMPLES}
-    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=examples)
+    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=examples,
+                                  github_configured=webhook_config(os.environ) is not None,
+                                  slack_configured=slack_config(os.environ) is not None)
 
 
 @app.get("/samples/<example>/checks.json")
