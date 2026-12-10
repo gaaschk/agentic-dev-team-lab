@@ -56,6 +56,19 @@ class BrowserGateTests(TestCase):
         self.assertIn("unqualified", suite.delivery_issues("web", files)[0])
         self.assertEqual(suite.delivery_issues("intake", files), [])
 
+    def test_literal_backslash_before_html_attribute_quotes_is_web_only(self):
+        files = [{**f, "content": f["content"].replace(
+            'name="role"', 'name=' + chr(92) * 2 + '"role' + chr(92) * 2 + '"')}
+                 if f["path"] == "app.py" else f for f in FILES]
+        suite = LoanBrowserSuite()
+        with patch("workflows.browser_qa._docker") as docker:
+            report = suite.run(files)
+        docker.assert_not_called()
+        self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(report["checks"][0]["owners"], ["web"])
+        self.assertIn("literal backslashes", report["checks"][0]["reason"])
+        self.assertEqual(suite.delivery_issues("web", FILES), [])
+
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_missing_visible_contract_fields_are_web_only_not_a_submission_failure(self):
         files = [{**f, "content": f["content"].replace('id="status"', 'id="different"')}
