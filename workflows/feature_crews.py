@@ -661,28 +661,59 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     if result["blockers"]:
                         raise AdoptionBlocker(f, result["blockers"])
 
+                adoption_prompt = (
+                    "Bring only your own feature plan and public interface into line with the shared "
+                    "contract. Your previous design is a draft, not a source of cross-crew commitments. "
+                    "Use other owners' published interfaces in the shared contract as binding; those owners "
+                    "are adopting the same contract in parallel. Do not block on work they have yet to "
+                    "write. Preserve the original brief and acceptance criteria. Report real blockers, "
+                    "including contradictions or a required interface missing from the contract, rather "
+                    "than assuming an interface not specified there."
+                    + (" Discard assumptions from earlier drafts when the brief or an operator decision "
+                       "rules them out. Do not ask the operator to confirm implementation choices "
+                       "that the brief already resolves." if ask_operator else "")
+                    + (" The pinned sample contract already resolves names, data shapes, role rules "
+                       "and the writable test database. Supersede conflicting peer proposals. "
+                       "Checking implementation later is not a blocker now. List only factual "
+                       "contradictions within the pinned contract itself."
+                       if pinned_contract else "")
+                )
+                adoption_version = "contract-adoption-v2"
+                if pinned_contract:
+                    # A prior design is not a second source of truth. Feeding it
+                    # back here encourages treating discarded names as blockers.
+                    # Exact previously validated replies may still be reused.
+                    if checkpoint:
+                        legacy = model_request(crews[f]["lead"], label, adoption_prompt,
+                                               context, adoption_schema)
+                        saved = checkpoint.completed(label, _digest((adoption_version, legacy)))
+                        if saved is not None:
+                            try:
+                                _check(saved, adoption_schema)
+                                check_adoption(saved)
+                            except InvalidArtifact:
+                                pass
+                            else:
+                                lead = crews[f]["lead"]
+                                assignment(label, lead, roster[lead])
+                                progress(label, "running", None)
+                                emit(f"[checkpoint] Reused completed reply: {label}")
+                                report(label, saved)
+                                return normalized_adoption(saved)
+                    context.pop("previous_own_design", None)
+                    adoption_prompt = (
+                        "Write this feature's final design from the original brief and the supplied host-pinned "
+                        "shared contract. Use the listed table, function, data shape, roles and file names exactly. "
+                        "The contract overrides all earlier design choices. Other crews adopt it in parallel. "
+                        "No earlier draft or task is a requirement. Only report a blocker if two requirements "
+                        "actually conflict within the supplied brief and contract, or a required interface is "
+                        "missing from both. Otherwise return an empty blockers list. This is a design, not a test."
+                    )
+                    adoption_version = "pinned-contract-adoption-v3"
                 try:
                     result = call(
-                        crews[f]["lead"], label,
-                        "Bring only your own feature plan and public interface into line with the shared "
-                        "contract. Your previous design is a draft, not a source of cross-crew commitments. "
-                        "Use other owners' published interfaces in the shared contract as binding; those owners "
-                        "are adopting the same contract in parallel. Do not block on work they have yet to "
-                        "write. Preserve the original brief and acceptance criteria. Report real blockers, "
-                        "including contradictions or a required interface missing from the contract, rather "
-                        "than assuming an interface not specified there."
-                        + (" Discard assumptions from earlier drafts when the brief or an operator decision "
-                           "rules them out. Do not ask the operator to confirm implementation choices "
-                           "that the brief already resolves." if ask_operator else "")
-                        + (" The pinned sample contract already resolves names, data shapes, role rules "
-                           "and the writable test database. Supersede conflicting peer proposals. "
-                           "Checking implementation later is not a blocker now. List only factual "
-                           "contradictions within the pinned contract itself."
-                           if pinned_contract else ""),
-                        context, adoption_schema,
-                        # Adoption errors are technical blockers. Only the explicit
-                        # owner-question path below can park a feature for a decision.
-                        validate=check_adoption, validation_version="contract-adoption-v2")
+                        crews[f]["lead"], label, adoption_prompt, context, adoption_schema,
+                        validate=check_adoption, validation_version=adoption_version)
                 except AdoptionBlocker as exc:
                     if not collect_blockers:
                         raise
