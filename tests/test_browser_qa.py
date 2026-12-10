@@ -38,6 +38,24 @@ class BrowserGateTests(TestCase):
         self.assertEqual(result["checks"][0]["owners"], ["servicing"])
         self.assertIn("servicing.py must define top-level init_schema(db)", result["checks"][0]["reason"])
 
+    def test_shared_sqlite_rejects_python_module_as_database_namespace(self):
+        replacements = {
+            "app.py": ("FROM loan", "FROM intake.applications"),
+            "funding.py": ("UPDATE loan", "UPDATE intake.applications"),
+            "servicing.py": ("FROM payment", "FROM servicing.payments"),
+        }
+        files = [{**f, "content": f["content"].replace(*replacements[f["path"]])}
+                 if f["path"] in replacements else f for f in FILES]
+        suite = LoanBrowserSuite()
+        with patch("workflows.browser_qa._docker") as docker:
+            result = suite.run(files)
+        docker.assert_not_called()
+        self.assertEqual(result["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(sorted(check["owners"][0] for check in result["checks"]),
+                         ["funding", "servicing", "web"])
+        self.assertIn("unqualified", suite.delivery_issues("web", files)[0])
+        self.assertEqual(suite.delivery_issues("intake", files), [])
+
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_missing_visible_contract_fields_are_web_only_not_a_submission_failure(self):
         files = [{**f, "content": f["content"].replace('id="status"', 'id="different"')}
