@@ -53,20 +53,27 @@ async function action(page, label, suffix) {
     assert.equal(new URL(page.url()).pathname, appPath);
 }
 
+// Detect correct values decorated by a label without exposing page text in evidence.
+function includesLabel(text, value) {
+    const colon = text.indexOf(":");
+    return colon > 0 && text.slice(colon + 1).trim() === String(value);
+}
+
 async function state(page, status, balance, count) {
     await page.waitForLoadState("domcontentloaded");
     const fields = ["#status", "#balance-cents", "#payment-count"];
     const nodes = fields.map(id => page.locator(id));
     const visible = await Promise.all(nodes.map(node => node.count().then(n => n === 1 && node.isVisible())));
     if (!visible.every(Boolean)) throw new BrowserObservation("application-fields");
-    if ((await nodes[0].innerText()).trim() !== String(status)) {
-        throw new BrowserObservation("application-status");
+    const actual = await Promise.all(nodes.map(async node => (await node.innerText()).trim()));
+    const expected = [status, balance, count];
+    const mismatches = expected.flatMap((value, i) =>
+        value === undefined || actual[i] === String(value) ? [] : [i]);
+    if (mismatches.length && mismatches.every(i => includesLabel(actual[i], expected[i]))) {
+        throw new BrowserObservation("application-labels");
     }
-    if (balance !== undefined &&
-        ((await nodes[1].innerText()).trim() !== String(balance) ||
-         (await nodes[2].innerText()).trim() !== String(count))) {
-        throw new BrowserObservation("application-payments");
-    }
+    if (mismatches.includes(0)) throw new BrowserObservation("application-status");
+    if (mismatches.length) throw new BrowserObservation("application-payments");
 }
 
 async function postPayment(page, second = false) {

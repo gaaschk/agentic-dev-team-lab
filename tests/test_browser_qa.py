@@ -68,6 +68,18 @@ class BrowserGateTests(TestCase):
         self.assertIn("IDs status, balance-cents, and payment-count", observation["reason"])
 
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_correct_status_and_balance_with_labels_route_only_to_web(self):
+        files = [{**f, "content": f["content"].replace('id="status">', 'id="status">Status: ')
+                  .replace('id="balance-cents">', 'id="balance-cents">Balance: ')}
+                 if f["path"] == "app.py" else f for f in FILES]
+        report = LoanBrowserSuite().run(files)
+        observation = report["checks"][0]
+        self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(observation["owners"], ["web"])
+        self.assertIn("field text includes labels", observation["reason"])
+        self.assertIn("borrower draft view", observation["reason"])
+
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_misread_status_tuple_is_distinct_from_missing_markup(self):
         files = [{**f, "content": f["content"].replace('id="status">{status}', 'id="status">1')}
                  if f["path"] == "app.py" else f for f in FILES]
@@ -142,7 +154,7 @@ class BrowserGateTests(TestCase):
             ("staff sign-in after restart", "persisted balance after restart"),
             ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
         ]
-        for markers, rank in zip(observations, (202, 230, 250)):
+        for markers, rank in zip(observations, (202, 231, 251)):
             def docker(*args, **kwargs):
                 if args[0] == "image":
                     return 0, "sha256:" + "1" * 64
