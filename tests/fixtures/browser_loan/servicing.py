@@ -8,7 +8,7 @@ def init_schema(db):
 def balance(db):
     principal = funding.opening_principal(db, 1)
     if principal is None:
-        return "", 0
+        return 0, 0
     count, total = db.execute("SELECT COUNT(*), COALESCE(SUM(cents),0) FROM payment").fetchone()
     return principal - total, count
 

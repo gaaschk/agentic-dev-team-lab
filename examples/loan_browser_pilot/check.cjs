@@ -54,15 +54,18 @@ async function action(page, label, suffix) {
 }
 
 async function state(page, status, balance, count) {
-    const visibleText = async (id, expected) => {
-        const item = page.locator(id);
-        await item.waitFor({state: "visible"});
-        assert.equal((await item.innerText()).trim(), String(expected));
-    };
-    await visibleText("#status", status);
-    if (balance !== undefined) {
-        await visibleText("#balance-cents", balance);
-        await visibleText("#payment-count", count);
+    await page.waitForLoadState("domcontentloaded");
+    const fields = ["#status", "#balance-cents", "#payment-count"];
+    const nodes = fields.map(id => page.locator(id));
+    const visible = await Promise.all(nodes.map(node => node.count().then(n => n === 1 && node.isVisible())));
+    if (!visible.every(Boolean)) throw new BrowserObservation("application-fields");
+    if ((await nodes[0].innerText()).trim() !== String(status)) {
+        throw new BrowserObservation("application-status");
+    }
+    if (balance !== undefined &&
+        ((await nodes[1].innerText()).trim() !== String(balance) ||
+         (await nodes[2].innerText()).trim() !== String(count))) {
+        throw new BrowserObservation("application-payments");
     }
 }
 
@@ -95,10 +98,12 @@ async function main() {
         if (phase === "before") {
             console.log("borrower isolation");
             await (await login(browser, "other_borrower", false)).context.close();
-            console.log("borrower submission");
+            console.log("borrower draft view");
             const borrower = await login(browser, "borrower");
             await state(borrower.page, "Draft");
+            console.log("borrower submits draft");
             await action(borrower.page, "Submit application", "submit");
+            console.log("borrower submission persists");
             await state(borrower.page, "Submitted");
             console.log("staff approval and funding");
             const staff = await login(browser, "staff");
