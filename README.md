@@ -879,13 +879,15 @@ last 30 days are retained.
 ### Prepare an Operations policy PR
 
 On the operator's computer, `python -m team_agents.ops_proposal --metrics
-/path/to/crew_metrics.sqlite3 --stage "web: build preview" --route smart-auto`
+/path/to/crew_metrics.sqlite3 --stage "web: build preview" --route smart-auto --verify`
 exports a review bundle only when enough observations justify a higher
 ceiling. Its patch touches only `config/crew_recovery.json`, includes the
 measured route evidence, and passes the same schema check used by the server.
-Apply the patch on a separate branch, run the verification command printed
-in the bundle, and submit it for review. The running service cannot apply,
-push, merge or deploy the proposal. The host enforces an absolute 600-second
+With `--verify`, the command reads metrics without changing them and applies
+the patch only in a disposable snapshot of committed HEAD. The bundle includes
+the exact base and tested policy digest. Apply the patch on a separate branch
+and submit it for review. The running service cannot apply, push, merge or
+deploy the proposal. The host enforces an absolute 600-second
 ceiling and the existing call budget still applies.
 
 ### Re-review older Inbox questions
