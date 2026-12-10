@@ -67,6 +67,46 @@ class StageDocumentWritingTests(TestCase):
         self.assertEqual([s["status"] for s in io.stages], ["failed", "deferred", "deferred"])
         self.assertIn("Waiting for the Funding contract.", io.stages[1]["html"])
 
+    def test_failed_attempt_stays_distinct_until_same_stage_completes(self):
+        web = _import_webapp()
+        io = web.WebIO()
+        io.start_stage("Repair")
+        io.finish_stage("Repair", "First failure", ok=False)
+        io.start_stage("Repair")
+        with patch.object(web, "run_state", {"io": io}):
+            client = web.app.test_client()
+            earlier, current = client.get("/state").get_json()["stages"]
+            self.assertNotEqual(earlier["attempt_id"], current["attempt_id"])
+            self.assertNotIn("impact", earlier)
+            io.finish_stage("Repair", "Later artifact", ok=True)
+            recovered, result = client.get("/state").get_json()["stages"]
+            self.assertEqual((recovered["impact"], recovered["status"], recovered["output"]),
+                             ("superseded", "failed", "First failure"))
+            self.assertEqual(result["attempt_id"], current["attempt_id"])
+            self.assertEqual(result["output"], "Later artifact")
+
+    def test_approval_identifies_latest_matching_attempt_not_the_first(self):
+        from threading import Thread
+        from time import monotonic, sleep
+        web = _import_webapp()
+        io = web.WebIO()
+        for output, ok in (("previous", False), ("replacement", True)):
+            io.start_stage("Review")
+            io.finish_stage("Review", output, ok=ok)
+        gate = Thread(target=io.prompt, args=("Approve the change?",), daemon=True)
+        gate.start()
+        until = monotonic() + 2
+        while io.pending_prompt is None and monotonic() < until:
+            sleep(.005)
+        try:
+            with patch.object(web, "run_state", {"io": io}):
+                state = web.app.test_client().get("/state").get_json()
+            self.assertEqual(state["pending_stage"], "Review")
+            self.assertEqual(state["pending_stage_id"], state["stages"][-1]["attempt_id"])
+        finally:
+            io.answer_prompt(io.pending_id, "y")
+            gate.join(2)
+
     def test_writes_markdown_and_json_for_a_dict_result(self):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp)

@@ -115,10 +115,12 @@ class WebIO:
         self.lock = threading.Lock()
         self.log = []
         self.stages = []
+        self.next_attempt_id = 0
         self.stage_assignments = {}
         self.pending_prompt = None
         self.pending_kind = None  # "approval" or "retry": how the client should render the gate
         self.pending_stage = None  # the step whose artifact this gate asks about
+        self.pending_stage_id = None
         self.pending_id = 0
         self.answer_event = threading.Event()
         self.answer = ""
@@ -218,8 +220,21 @@ class WebIO:
                     stage.update(assignment)
 
     def stage_row(self, name, status):
-        return {"name": name, "status": status, "output": None,
+        self.next_attempt_id += 1
+        return {"name": name, "attempt_id": self.next_attempt_id, "status": status, "output": None,
                 **self.stage_assignments.get(name, {})}
+
+    def stage_snapshots(self):
+        completed = set()
+        snapshots = []
+        for stage in reversed(self.stages):
+            copy = dict(stage)
+            if stage["status"] == "failed" and stage["name"] in completed:
+                copy["impact"] = "superseded"
+            if stage["status"] == "done":
+                completed.add(stage["name"])
+            snapshots.append(copy)
+        return list(reversed(snapshots))
 
     def seed_stages(self, names):
         with self.lock:
@@ -272,14 +287,17 @@ class WebIO:
             self.pending_id += 1
             self.pending_prompt = text
             self.pending_kind = "retry" if "failed. [r] retry once" in low else "approval"
-            self.pending_stage = next((stage["name"] for stage in reversed(self.stages)
-                                       if stage["status"] in ("done", "failed")), None)
+            stage = next((stage for stage in reversed(self.stages)
+                          if stage["status"] in ("done", "failed")), None)
+            self.pending_stage = stage["name"] if stage else None
+            self.pending_stage_id = stage["attempt_id"] if stage else None
             self.answer_event.clear()
         self.answer_event.wait()
         with self.lock:
             self.pending_prompt = None
             self.pending_kind = None
             self.pending_stage = None
+            self.pending_stage_id = None
         self.check_stop()
         return self.answer
 
@@ -1557,8 +1575,9 @@ function renderGate(state) {
       bar.style.display = 'block';
       document.title = '(!) Approval needed';
       // H1: show the artifact this gate decides on, even if follow is off.
-      if (state.pending_stage && stages.some(s => s.name === state.pending_stage)) {
-        selected = state.pending_stage;
+      const gateAttempt = state.pending_stage_id ?? [...stages].reverse().find(s => s.name === state.pending_stage)?.attempt_id;
+      if (gateAttempt !== undefined && gateAttempt !== null && stages.some(s => s.attempt_id === gateAttempt)) {
+        selected = gateAttempt;
         renderList();
         renderDetail();
         view.textContent = 'View artifact';
@@ -1566,7 +1585,7 @@ function renderGate(state) {
         view.onclick = () => {
           openCurrentRun();
           showRunView('timeline');
-          selected = state.pending_stage;
+          selected = gateAttempt;
           following = false;
           document.getElementById('follow-checkbox').checked = false;
           renderList();
@@ -1591,20 +1610,20 @@ function statusGlyph(status) {
   return {deferred: '\\u2013', pending: '\\u25cb', running: '\\u25cf', done: '\\u2713', failed: '\\u2717'}[status] || '\\u25cb';
 }
 
-function ensureRows(names) {
-  document.getElementById('run-results').hidden = names.length === 0;
+function ensureRows(attemptIds) {
+  document.getElementById('run-results').hidden = attemptIds.length === 0;
   const list = document.getElementById('agent-list');
-  if (list.children.length === names.length && names.every((name, index) =>
-    list.children[index].firstElementChild?.dataset.name === name)) return;
+  if (list.children.length === attemptIds.length && attemptIds.every((id, index) =>
+    list.children[index].firstElementChild?.dataset.attemptId === String(id))) return;
   list.innerHTML = '';
-  for (const name of names) {
+  for (const id of attemptIds) {
     const li = document.createElement('li');
     const btn = document.createElement('button');
     btn.className = 'agent-row';
-    btn.dataset.name = name;
+    btn.dataset.attemptId = String(id);
     btn.innerHTML = '<span><span class="dot"></span><span class="task-label"><span class="name"></span>'
       + '<span class="task-assignee" hidden></span></span></span><span class="status"></span>';
-    btn.onclick = () => selectStage(name, true);
+    btn.onclick = () => selectStage(id, true);
     li.appendChild(btn);
     list.appendChild(li);
   }
@@ -1643,6 +1662,7 @@ function showAssignee(element, stage) {
 }
 
 function stageStatus(stage) {
+  if (stage.impact === 'superseded') return 'Failed · superseded';
   if (stage.status === 'waiting') return 'Needs decision';
   if (stage.status === 'deferred') return 'Deferred · not run';
   return stage.status;
@@ -1657,14 +1677,15 @@ function renderList() {
     row.querySelector('.name').textContent = stage.name;
     row.querySelector('.dot').textContent = statusGlyph(stage.status);
     row.querySelector('.status').textContent = stageStatus(stage);
-    row.className = 'agent-row status-' + stage.status + (stage.name === selected ? ' selected' : '');
+    const presentation = stage.impact === 'superseded' ? 'superseded' : stage.status;
+    row.className = 'agent-row status-' + presentation + (stage.attempt_id === selected ? ' selected' : '');
     row.disabled = stage.status === 'pending';
-    row.setAttribute('aria-current', stage.name === selected ? 'true' : 'false');
+    row.setAttribute('aria-current', stage.attempt_id === selected ? 'true' : 'false');
   }
 }
 
-function selectStage(name, manual) {
-  selected = name;
+function selectStage(attemptId, manual) {
+  selected = attemptId;
   if (manual) {
     following = false;
     document.getElementById('follow-checkbox').checked = false;
@@ -1674,9 +1695,9 @@ function selectStage(name, manual) {
 }
 
 function renderDetail() {
-  const stage = stages.find(s => s.name === selected);
+  const stage = stages.find(s => s.attempt_id === selected);
   document.getElementById('detail-title').textContent =
-    selected ? `${selected} \\u00b7 ${stage ? stageStatus(stage) : ''}` : 'Select a task';
+    stage ? `${stage.name} · ${stageStatus(stage)}` : 'Select a task';
   showAssignee(document.getElementById('detail-assignee'), stage);
   const hasOutput = stage && stage.output !== null && stage.output !== undefined;
   document.getElementById('copy-btn').style.display = hasOutput ? 'inline-block' : 'none';
@@ -1693,8 +1714,8 @@ function autoFollow() {
   if (!following) return;
   const runningStage = stages.find(s => s.status === 'running');
   const target = runningStage
-    ? runningStage.name
-    : [...stages].reverse().find(s => s.status !== 'pending')?.name;
+    ? runningStage.attempt_id
+    : [...stages].reverse().find(s => s.status !== 'pending')?.attempt_id;
   if (target && target !== selected) {
     selected = target;
     renderList();
@@ -1745,8 +1766,8 @@ async function poll() {
     if (displayedSegment) resetRunView();
     displayedSegment = state.segment_id;
   }
-  stages = state.stages;
-  ensureRows(stages.map(s => s.name));
+  stages = state.stages.map((stage, index) => ({...stage, attempt_id: stage.attempt_id ?? index + 1}));
+  ensureRows(stages.map(s => s.attempt_id));
   renderList();
   autoFollow();
   renderDetail();
@@ -2685,8 +2706,9 @@ def state():
         return jsonify(log=[], stages=[], pending_prompt=None, pending_kind=None, pending_stage=None,
                        pending_id=None, done=True, run_id=None, stopping=False)
     with io.lock:
-        return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
+        return jsonify(log=list(io.log), stages=io.stage_snapshots(), pending_prompt=io.pending_prompt,
                         pending_kind=io.pending_kind, pending_stage=io.pending_stage,
+                        pending_stage_id=io.pending_stage_id,
                         pending_id=io.pending_id, done=io.done, run_id=io.run_id, segment_id=io.segment_id,
                         stopping=io.stop_event.is_set(), outcome=io.outcome,
                         workflow=io.workflow, verification=io.verification,
