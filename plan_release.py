@@ -13,7 +13,7 @@ from uuid import uuid4
 from team_agents.agent_retry import (AgentRetry, LocalInferenceTimeout, RetryableAgentError,
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
-from team_agents.crew_metrics import OBSERVE_CALL, token_count, verified_cost
+from team_agents.crew_metrics import CREW_QUEUE_WAIT, OBSERVE_CALL, token_count, verified_cost
 from team_agents.role_agents import run as native_artifacts
 from examples import EXAMPLES, load_brief, load_integration_checks
 from runtimes import select_reviewer
@@ -72,17 +72,20 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
 
     def diagnostic(reason, headers=None, *, old_router_success=False, usage=None):
         elapsed = time.monotonic() - started
+        queue_wait = CREW_QUEUE_WAIT.get()
         if observer := OBSERVE_CALL.get():
             provider, upstream, _ = _verified_route(headers, request_id) or (None, None, None)
             usage = usage if isinstance(usage, dict) else {}
             observer({"stage": stage, "requested": requested, "provider": provider, "model": upstream,
                       "outcome": reason.split(" (", 1)[0], "elapsed": elapsed, "timeout": timeout,
+                      "queue_wait": queue_wait,
                       "input_tokens": token_count(usage.get("prompt_tokens")),
                       "output_tokens": token_count(usage.get("completion_tokens")),
                       "cost_usd": verified_cost(usage.get("cost")) if provider else None})
         route = _route_diagnostic(headers, request_id, old_router_success=old_router_success)
+        queue = "" if queue_wait is None else f"; crew dispatch queue: {queue_wait:.3f}s"
         return (f"{stage}: {reason} after {elapsed:.1f}s "
-                f"(request ID: {request_id}; requested model: {requested}; {route}).")
+                f"(request ID: {request_id}; requested model: {requested}; {route}{queue}).")
     base = os.environ["SMART_ROUTER_URL"].rstrip("/")
     url = base.removesuffix("/v1") + "/v1/chat/completions"
     body = {
