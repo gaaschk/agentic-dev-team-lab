@@ -1377,11 +1377,23 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return evidence
 
     evidence = [observe("Integration QA", files)]
-    if evidence[0]["verdict"] == "CHANGES_REQUIRED":
-        failed = [check for check in evidence[0]["checks"] if check["status"] == "FAIL"]
+    max_repairs = min(3, getattr(type(integration), "progress_repair_rounds", 1))
+    for repair_round in range(1, max_repairs + 1):
+        previous = evidence[-1]
+        if previous["verdict"] != "CHANGES_REQUIRED":
+            break
+        if repair_round > 1:
+            baseline, current = evidence[-2].get("browser_progress"), previous.get("browser_progress")
+            if type(baseline) is not int or type(current) is not int or current <= baseline:
+                emit("Browser repair stopped: the independent check did not progress.")
+                break
+        suffix = "" if repair_round == 1 else f" {repair_round}"
+        failed = [check for check in previous["checks"] if check["status"] == "FAIL"]
         owners = [f for f in ids if any(f in check["owners"] for check in failed)]
-        emit("Integration checks failed. Giving the owning crews one repair round.")
-        candidate = "candidate " + evidence[0].get("candidate_digest", "")[:12]
+        if not owners:
+            break
+        emit(f"Integration checks failed. Giving the owning crews repair round {repair_round}.")
+        candidate = "candidate " + previous.get("candidate_digest", "")[:12]
         for check in failed:
             post(f"qa:{check['name']}", "check", "Integration QA",
                  ", ".join(f for f in ids if f in check["owners"]), check["name"], "failed", candidate)
@@ -1400,7 +1412,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
         def repair(f):
             return owned(f, "integration repair", call(
-                crews[f]["builder"], f"{f}: integration repair",
+                crews[f]["builder"], f"{f}: integration repair{suffix}",
                 "Use the failing host observations to repair only your feature's files. "
                 "Return every original file path with its final content. Do not change paths or checks. "
                 "If passing also needs a concrete change in files another crew owns, do not edit them: "
@@ -1424,12 +1436,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             owner = item["target"]
             tracked_request(item, sender, status, _files_revision(owner_files),
                             [owner_files, proposals[sender]["files"], observed],
-                            f"{owner}: answer repair requests", f"{sender}: recheck repair requests")
+                            f"{owner}: answer repair requests{suffix}", f"{sender}: recheck repair requests{suffix}")
 
         incoming, mine = {f: [] for f in ids}, {}
         for sender in owners:
             for index, need in enumerate(repairs[sender]["requests"], 1):
-                item = {"finding_id": f"repair:{sender}:{index}", "from_feature": sender, **need}
+                prefix = "repair" if repair_round == 1 else f"repair-r{repair_round}"
+                item = {"finding_id": f"{prefix}:{sender}:{index}", "from_feature": sender, **need}
                 incoming[need["target"]].append(item)
                 mine.setdefault(sender, []).append(item)
                 repair_request(item, sender, "open", proposals[need["target"]]["files"])
@@ -1442,7 +1455,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
             def answer(t):
                 reply = owned(t, "repair answer", call(
-                    crews[t]["builder"], f"{t}: answer repair requests",
+                    crews[t]["builder"], f"{t}: answer repair requests{suffix}",
                     "Peer crews need these concrete changes in files you own to pass the failing host "
                     "checks. Answer every request by finding_id and return every one of your original "
                     "file paths with its final content. Do not edit other crews' files.",
@@ -1461,7 +1474,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
             def recheck(s, replies):
                 return call(
-                    crews[s]["builder"], f"{s}: recheck repair requests",
+                    crews[s]["builder"], f"{s}: recheck repair requests{suffix}",
                     "Check whether the owners' updated files meet each of your requests. List the "
                     "finding_id of each met request in verified and any unmet need in requests. "
                     "This step does not edit files.",
@@ -1485,7 +1498,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             repair_requests = {"repair_requests": {"requests": mine, "owner_answers": replies,
                                                    "requester_rechecks": rechecks}}
         files = _combine(proposals)
-        evidence.append(observe("Integration QA retest", files))
+        evidence.append(observe("Integration QA retest" + suffix, files))
         retest = {c["name"]: c["status"] for c in evidence[-1]["checks"]}
         for check in failed:
             # Only fresh host QA of the exact combined candidate closes a check.

@@ -50,6 +50,12 @@ class BrowserGateTests(TestCase):
     def test_pm_splits_stalled_handoff_repair_to_another_roster_agent(self):
         self.simulate(True, restaff=True)
 
+    def test_browser_repair_retries_on_proven_forward_progress(self):
+        self.simulate(True, repair_ranks=[11, 24], expected_qa="PASS")
+
+    def test_browser_repair_stops_when_observation_does_not_advance(self):
+        self.simulate(True, repair_ranks=[11, 11, 24], expected_qa="CHANGES_REQUIRED")
+
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
 
@@ -111,7 +117,8 @@ class BrowserGateTests(TestCase):
                               if e["id"].startswith("handoff:")], ["open", "revised", "verified"])
 
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
-                 broken_web=False, missing_app=False, restaff=False):
+                 broken_web=False, missing_app=False, restaff=False,
+                 repair_ranks=None, expected_qa="PASS"):
         suite = LoanBrowserSuite()
         events, board, assignments = [], [], {}
         def assign(label, role, _profile):
@@ -175,6 +182,11 @@ class BrowserGateTests(TestCase):
                         result = {"files": [{"path": "web/IMPLEMENTATION_BLOCKERS.md", "content": "No entry point."}]}
                     else:
                         result = {"files": [{"path": PATHS[feature], "content": (FIXTURE / PATHS[feature]).read_text()}]}
+                elif phase.startswith("integration repair"):
+                    self.assertEqual(feature, "web")
+                    result = {"files": [{"path": "app.py",
+                               "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
+                              "requests": []}
                 elif phase == "deliver required artifacts":
                     self.assertEqual(feature, "web")
                     self.assertIn("Missing required: app.py", task)
@@ -192,8 +204,12 @@ class BrowserGateTests(TestCase):
         def ask(*_):
             self.fail("A technical handoff must not reach the operator")
 
+        outcomes = [{"verdict": "CHANGES_REQUIRED", "browser_progress": rank,
+                     "checks": [{"name": "Browser", "owners": ["web"], "status": "FAIL",
+                                 "reason": "Fixture observation."}]} for rank in repair_ranks or []]
+        outcomes.append({"verdict": "PASS", "checks": []})
         with (nullcontext() if use_browser else
-              patch.object(suite, "run", return_value={"verdict": "PASS", "checks": []})) as runner:
+              patch.object(suite, "run", side_effect=outcomes)) as runner:
             if missing_app:
                 with self.assertRaisesRegex(ValueError, "Missing required: app.py"):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
@@ -205,7 +221,10 @@ class BrowserGateTests(TestCase):
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
                              emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
                              adaptive_staffing=restaff, assignment=assign)
-                self.assertEqual(result["verification"], "PASS", result["integration_evidence"])
+                self.assertEqual(result["verification"], expected_qa, result["integration_evidence"])
+                if repair_ranks:
+                    self.assertEqual(runner.call_count, 3 if expected_qa == "PASS" else 2)
+                    self.assertEqual("web: integration repair 2" in events, expected_qa == "PASS")
                 if use_browser:
                     self.assertEqual(result["integration_evidence"][-1]["checks"][0]["status"], "PASS")
                 if not replay:
