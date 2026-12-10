@@ -431,6 +431,10 @@ class WebResumeTests(TestCase):
                 if repair_fails:
                     self.assertEqual(builds, {"independent": 1})
                     self.assertIn("not an owner decision", "\n".join(state["log"]))
+                    stages = {stage["name"]: stage["status"] for stage in state["stages"]}
+                    self.assertEqual(stages["blocked: adopt corrected contract"], "failed")
+                    self.assertEqual(stages["blocked: build preview"], "failed")
+                    self.assertNotIn("waiting", stages.values())
                 else:
                     self.assertEqual(builds, {"independent": 1, "blocked": 1, "dependent": 1})
                 return
@@ -438,6 +442,10 @@ class WebResumeTests(TestCase):
                 if not answer_while_building:
                     state = self.wait(client, lambda s: s["done"], timeout=5)
                     self.assertEqual(state["outcome"], "waiting")
+                    stages = {stage["name"]: stage["status"] for stage in state["stages"]}
+                    self.assertEqual(stages["blocked: build preview"], "waiting")
+                    self.assertEqual(stages["dependent: build preview"], "waiting")
+                    self.assertNotEqual(stages["blocked: adopt shared contract"], "waiting")
                     self.assertFalse(state["artifact_saved"])
                     self.assertEqual(client.get(f"/runs/{state['run_id']}/download").status_code, 404)
                     # Rebuild the process-local view and read the same durable question.

@@ -335,7 +335,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return result, reservation
 
     def call(role, label, instructions, payload, schema=None, *, validate=None,
-             validation_version="peer-answer-coverage-v1", blocker_status="failed"):
+             validation_version="peer-answer-coverage-v1"):
         check_stop()
         assignment(label, role, roster[role])
         request = model_request(role, label, instructions, payload, schema)
@@ -414,7 +414,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             if checkpoint:
                 checkpoint.complete(reservation, result)
         except (Exception, SystemExit) as exc:
-            progress(label, blocker_status if isinstance(exc, AdoptionBlocker) else "failed", str(exc))
+            progress(label, "failed", str(exc))
             raise
         progress(label, "done", result)
         return result
@@ -637,8 +637,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                            "rules them out. Do not ask the operator to confirm implementation choices "
                            "that the brief already resolves." if ask_operator else ""),
                         context, adoption_schema,
-                        validate=check_adoption, validation_version="contract-adoption-v2",
-                        blocker_status="waiting" if ask_operator else "failed")
+                        # Adoption errors are technical blockers. Only the explicit
+                        # owner-question path below can park a feature for a decision.
+                        validate=check_adoption, validation_version="contract-adoption-v2")
                 except AdoptionBlocker as exc:
                     if not collect_blockers:
                         raise
