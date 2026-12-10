@@ -20,6 +20,25 @@ from test_webapp import _import_webapp
 
 @unittest.skipUnless(git.GIT and importlib.util.find_spec("flask"), "Git and Flask required")
 class ConnectorLoopTests(unittest.TestCase):
+    def test_activity_catalog_only_displays_configuration_booleans(self):
+        web = _import_webapp()
+        client = web.app.test_client()
+        with patch.dict(os.environ, {}, clear=True):
+            html = client.get("/").get_data(as_text=True)
+            self.assertIn("GitHub issue intake <strong>Off</strong>", html)
+            self.assertIn("Slack decision replies <strong>Off</strong>", html)
+        with (patch.dict(os.environ, {**github.CONFIG, **slack.ENV}, clear=True),
+              patch.object(web, "slack_decisions") as slack_bridge,
+              patch.object(web, "github_task_queue") as github_queue):
+            html = client.get("/").get_data(as_text=True)
+            self.assertIn("GitHub issue intake <strong>Configured</strong>", html)
+            self.assertIn("Slack decision replies <strong>Configured</strong>", html)
+            self.assertIn("not that delivery was verified", html)
+            for value in (github.SECRET, github.CONFIG["LAB_GITHUB_TASK_REPOSITORY"], *slack.ENV.values()):
+                self.assertNotIn(value, html)
+            slack_bridge.assert_not_called()
+            github_queue.assert_not_called()
+
     def test_issue_question_reply_and_isolated_branch_share_one_run(self):
         web = _import_webapp()
         with tempfile.TemporaryDirectory() as tmp:
