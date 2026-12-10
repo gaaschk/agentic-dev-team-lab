@@ -690,10 +690,12 @@ crews use the same approval and Stop controls. To retry a failed feature-crew
 run, choose **Run again** under **Previous projects**; the mode and example are kept.
 Run again starts a new linked run; it does not resume a checkpoint.
 
-**Decision inbox** is for owner choices after crew reconciliation. Before
-posting, the project manager makes a bounded pass to resolve routine
-implementation gaps within the brief and prior decisions. A genuine scope,
-preference, or authority decision can still reach the inbox. It shows the question, affected crews, and where to answer.
+**Decision inbox** is for unresolved choices about the product. The project
+manager resolves crew coordination and implementation gaps using the brief and
+prior decisions. A product-side reviewer checks proposed questions before they
+can reach the inbox and returns technical or already answered choices to the
+team. Existing permission and approval gates stay separate. The inbox shows the
+question, affected crews, and where to answer.
 Crews whose designs and dependencies are ready keep building. If the remaining
 work needs your answer, the run shows **Waiting for your decision**, not Failed.
 The answer and checkpoint survive a server restart. Sending the answer continues

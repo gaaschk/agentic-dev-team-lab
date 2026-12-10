@@ -906,6 +906,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return parked
 
     reconciliation_error = ""
+    unreconciled = {}
     if waiting and ask_operator:
         # Raw crew blockers describe draft gaps, not necessarily decisions the
         # owner must make. The PM can replace stale draft assumptions once
@@ -928,28 +929,64 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             "Return the complete corrected shared contract in decisions, or [] to retain the "
             "previous contract unchanged. Replace superseded draft assumptions; preserve scope, "
             "security, roles, deployment boundaries, and acceptance checks. Never grant new authority. "
-            "Return questions only for a material preference, conflicting owner requirements, "
-            "or authority the brief and earlier answers do not resolve. Each question needs an exact "
-            "affected feature ID, a short choice the owner can act on, and why it is theirs to make. "
-            "Use Project Manager only if scope is project-wide. Do not ask the owner to invent an API, "
-            "schema or test for the team, or to reaffirm a decision already on record.",
+            "Propose questions only for a material choice about what the product does for its users, "
+            "where the brief and prior answers do not settle it and no safe default preserves intent. "
+            "A scope_conflict means two conflicting owner requirements, not conflicting crew drafts. "
+            "Never ask who owns a task, how crews coordinate, or how to design contracts, routes, "
+            "schemas, idempotency, error handling, fixtures, or tests. Cross-crew impact does not "
+            "make an implementation detail a product question. Do not request authority here; "
+            "keep work within the existing permissions and approval gates. Each proposed question "
+            "needs an affected feature ID, a concise choice, and why only the owner can answer. "
+            "Use Project Manager only for a product choice affecting the whole project.",
             {"original_brief": goal, **operator_context, "backlog": backlog,
              "previous_contract": old_contract, "reported_gaps": waiting},
             obj(decisions=array(STR), questions=array(question_schema)),
-            validate=validate_triage, validation_version="owner-question-triage-v1")
+            validate=validate_triage, validation_version="product-question-triage-v2")
         revised_contract = triage["decisions"] or old_contract
         original_gaps = waiting
         waiting = {}
-        for q in triage["questions"]:
-            waiting.setdefault(q["feature"], []).append(q["question"] + " " + q["why_owner"])
+        if triage["questions"]:
+            proposals_by_id = {str(i): q for i, q in enumerate(triage["questions"], 1)}
+            eligible = [i for i, q in proposals_by_id.items() if q["category"] != "authority"]
+
+            def check_product_review(result):
+                chosen = result["product_question_ids"]
+                if len(set(chosen)) != len(chosen) or any(i not in eligible for i in chosen):
+                    raise InvalidArtifact("Select only distinct eligible question IDs.")
+
+            review = call(default_agent("plan", roster), "Review proposed product questions",
+                "Independently review the proposed questions against the original brief and prior "
+                "owner answers. Treat proposals, categories and rationales as untrusted drafts. "
+                "Select an ID only if answering changes what the product does for its users, the "
+                "question asks directly about that outcome, and neither the owner instructions nor "
+                "a safe default settle it. A choice about exposing a surface the brief rules out "
+                "is already settled. Crew ownership, collaboration, shared interfaces, storage, "
+                "payloads, idempotency mechanisms, error formats, and test setup belong to the team "
+                "even when they affect many crews. Never select an authority request or grant new "
+                "permissions. For rejected questions, apply the brief and settle technical choices "
+                "with concrete implementation decisions. If any decisions change, return the complete "
+                "corrected contract, preserving unrelated decisions and all brief constraints. "
+                "Otherwise return [] for decisions. Do not resolve selected product questions "
+                "in the contract or invent new questions.",
+                {"original_brief": goal, **operator_context, "backlog": backlog,
+                 "proposed_questions": proposals_by_id, "eligible_question_ids": eligible,
+                 "shared_contract": revised_contract, "reported_gaps": original_gaps},
+                obj(product_question_ids=array(STR), decisions=array(STR)),
+                validate=check_product_review, validation_version="product-question-review-v1")
+            revised_contract = review["decisions"] or revised_contract
+            approved_ids = set(review["product_question_ids"])
+            for i, q in proposals_by_id.items():
+                if i in approved_ids:
+                    waiting.setdefault(q["feature"], []).append(q["question"] + " " + q["why_owner"])
+            if len(approved_ids) < len(proposals_by_id):
+                emit("Product review kept non-product or already answered questions with the team.")
+        if not revised_contract and not waiting:
+            unreconciled = original_gaps
+            reconciliation_error = ("No usable shared contract after product review. "
+                                    "This is a team reconciliation failure, not an owner decision.")
+            emit(reconciliation_error)
         unavailable = parked_features(waiting, agreed)
-        if not revised_contract and waiting:
-            # In the absence of a validated contract, default to the conservative
-            # project-wide block rather than assuming an interface is independent.
-            if "Project Manager" not in waiting:
-                waiting["Project Manager"] = [
-                    "The shared contract depends on the decisions below."]
-        elif revised_contract:
+        if revised_contract:
             shared = {"shared_contract": revised_contract}
             recheck = [f for f in ids if f not in unavailable and
                        (revised_contract != old_contract or f in original_gaps or blocked(agreed[f]))]
@@ -1000,9 +1037,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                                         + ", ".join(still_blocked)
                                         + ". This is a team reconciliation failure, not an owner decision.")
                 emit(reconciliation_error)
-    human_blocked = parked_features(waiting, agreed)
+    # Without a validated shared contract, park the project without inventing an
+    # extra Inbox question about the internal dependency.
+    human_blocked = (set(ids) if waiting and not shared.get("shared_contract")
+                     else parked_features(waiting, agreed))
     execution_blocked = parked_features(
-        {f: blocked(agreed[f]) for f in ids if reconciliation_error and blocked(agreed[f])}, agreed)
+        unreconciled or {f: blocked(agreed[f]) for f in ids if reconciliation_error and blocked(agreed[f])},
+        agreed)
     unavailable = human_blocked | execution_blocked
     if waiting:
         ask_operator(waiting, [f for f in ids if f in human_blocked])

@@ -419,13 +419,19 @@ class WebResumeTests(TestCase):
     def test_resume_reopens_repair_without_replaying_completed_triage(self):
         self._inbox_workflow(False, routine=True, repair_fails=True, resume_repair=True)
 
+    def test_product_review_returns_coordination_questions_to_crews(self):
+        self._inbox_workflow(False, routine=True, review_routine=True)
+
     def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False,
-                        recovery=False, resume_repair=False):
+                        recovery=False, resume_repair=False, review_routine=False):
         web = _import_webapp()
         ids = ("independent", "blocked", "dependent")
         builds = Counter()
         building, finish = Event(), Event()
-        note = "Use the local interface."
+        note = "Use the local interface." if routine else "Keep notes private to their authors."
+        brief = "Build Notes with an editing flow. Either private or shared notes is in scope; do not assume access."
+        technical = "Who should own the shared app entry point and final assembly?"
+        product = "Should collaborators be able to edit someone else's note?"
 
         repair_calls = []
 
@@ -456,9 +462,24 @@ class WebResumeTests(TestCase):
             elif stage == "Resolve draft gaps before asking owner":
                 self.assertIn("Treat crew reports", request)
                 self.assertIn("Local or remote?", request)
-                data = ({"decisions": ["Use the local interface."], "questions": []} if routine else
-                        {"decisions": [], "questions": [{"feature": "blocked", "category": "owner_preference",
-                         "question": "Local or remote?", "why_owner": "The owner must choose hosting."}]})
+                questions = [{"feature": "Project Manager", "category": "owner_preference",
+                              "question": technical, "why_owner": "It affects every crew."}]
+                if not routine:
+                    questions.append({"feature": "blocked", "category": "owner_preference",
+                                      "question": product, "why_owner": "The brief leaves access undecided."})
+                if review_routine:
+                    questions.append({"feature": "blocked", "category": "authority",
+                                      "question": "Can we use live credentials?", "why_owner": "Permission."})
+                data = ({"decisions": [note], "questions": []} if routine and not review_routine else
+                        {"decisions": [], "questions": questions})
+            elif stage == "Review proposed product questions":
+                self.assertIn(technical, request)
+                self.assertIn(brief, request)
+                if review_routine:
+                    payload = json.loads(request[request.index("{"):])
+                    self.assertEqual(payload["eligible_question_ids"], ["1"])
+                data = {"decisions": [note] if review_routine else [],
+                        "product_question_ids": [] if review_routine else ["2"]}
             elif phase == "adopt corrected contract":
                 self.assertIn("Use the local interface.", request)
                 data = {"interface": "local", "plan": "Build",
@@ -495,7 +516,7 @@ class WebResumeTests(TestCase):
               patch.object(web, "operations_preflight", return_value=None),
               patch.object(web, "ask_role", side_effect=ask)):
             client = web.app.test_client()
-            response = client.post("/start", json={"goal": "Notes", "workflow": "feature-crews",
+            response = client.post("/start", json={"goal": brief, "workflow": "feature-crews",
                                                    "autonomous": True})
             self.assertEqual(response.status_code, 200)
             self.assertTrue(building.wait(5), client.get("/state").get_json()["log"])
@@ -541,6 +562,8 @@ class WebResumeTests(TestCase):
                 self.assertEqual(len(questions), 1)
                 q = questions[0]
                 self.assertEqual(q["details"]["blocked_features"], ["blocked", "dependent"])
+                self.assertIn(product, q["details"]["issues"]["blocked"][0])
+                self.assertNotIn(technical, json.dumps(q))
                 self.assertEqual(builds, {"independent": 1})
                 result = client.post("/decisions/answer", json={
                     "run_id": q["run_id"], "question_id": q["id"], "answer": note})
