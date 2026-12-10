@@ -771,6 +771,22 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Queue an explicitly labeled GitHub issue
+
+The GitHub connector is off by default. To enable it on an operator-controlled
+deployment, configure one public repository with `LAB_GITHUB_TASK_REPOSITORY`
+(owner/repo) and set `LAB_GITHUB_WEBHOOK_SECRET` in the private service config.
+Use the same high-entropy secret in GitHub and subscribe to Issues with a JSON
+body. Deliver only to the intended `/connectors/github/webhook` endpoint using
+HTTPS. The opt-in label defaults to `agentic-team` and is configurable with
+`LAB_GITHUB_TASK_LABEL`. See [GitHub's signature validation reference](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries).
+
+The host validates the signature before processing, accepts only a public issue
+from the configured repo carrying the opt-in label, and deduplicates both
+deliveries and issue numbers. Open **Queued GitHub tasks** in New Project to
+review them. The queue stores only the issue reference and title. It does not
+pass issue bodies to agents, start a run, write to GitHub or send to Slack.
+
 ### Reuse a project template
 
 In **History**, choose **Save as template** on a Feature Crews run and give it a
