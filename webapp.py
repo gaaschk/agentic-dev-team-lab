@@ -38,6 +38,7 @@ from team_agents.decision_advice import draft_decision
 from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
 from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
+from team_agents.repo_input import RepoInputError, draft_patch, load_public_snapshot
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
@@ -563,7 +564,7 @@ def continue_waiting(run_id):
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None,
-              reconciliation_note="", integration_checks=None, review_legacy=False):
+              reconciliation_note="", integration_checks=None, review_legacy=False, repo_snapshot=None):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
@@ -600,7 +601,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             try:
                 io.run_id = project_history.start(goal, output_dir or "", autonomous,
                                                   keep_retrying, parent_id, workflow=workflow, example=example,
-                                                  integration_checks=integration_checks)
+                                                  integration_checks=integration_checks, repo_snapshot=repo_snapshot)
             except (OSError, sqlite3.Error, KeyError):
                 return False, "Could not save the project in local history."
         if record and workflow == "feature-crews":
@@ -612,6 +613,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 if resume_id is not None:
                     # Re-check after claiming the run so another server cannot replace its result.
                     saved_run = project_history.get(resume_id)
+                    repo_snapshot = project_history.repo_input(resume_id)
                     if (not saved_run or saved_run["workflow"] != "feature-crews"
                             or saved_run["status"] not in RESUMABLE_STATUSES
                             or candidate_store().load(resume_id) is not None
@@ -753,7 +755,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     orchestrator_task=io.assign_orchestrator,
                     ask_operator=ask_operator if record else None,
                     legacy_questions=legacy_batch or None, workspace_root=scratch,
-                    adaptive_staffing=True)
+                    adaptive_staffing=True, repo_snapshot=repo_snapshot)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
@@ -769,6 +771,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     "reason": "No host integration suite was supplied."}])[-1]
                 evidence = {**evidence, "workflow": workflow,
                             "scope": (suite.scope if suite else "Draft only: no independent integration checks were supplied.")}
+                if repo_snapshot and not draft_patch(repo_snapshot, files):
+                    raise RepoInputError("The draft contains no changes to the selected repository files.")
                 retain_candidate(io, files, evidence, record=record)
                 with io.lock:
                     rejected = io.rejected
@@ -949,6 +953,16 @@ PAGE = """
           <p class="brief-note hint" id="brief-note" role="status" hidden></p>
           <label class="sr-only" for="goal">Project brief</label>
           <textarea id="goal" placeholder="What should your software do, and who is it for?&#10;&#10;Describe the problem, the outcome you want, and anything the team should keep in mind."></textarea>
+          <details class="advanced-settings" id="repo-source">
+            <summary>Work on an existing public GitHub project</summary>
+            <p class="hint">Pin a commit and select up to eight source files. Output is a draft patch. Nothing is pushed or executed.</p>
+            <label for="repo-url">Repository URL</label>
+            <input type="url" id="repo-url" placeholder="https://github.com/owner/repository">
+            <label for="repo-commit">Full commit SHA</label>
+            <input type="text" id="repo-commit" maxlength="40" spellcheck="false">
+            <label for="repo-files">Selected file paths, one per line</label>
+            <textarea id="repo-files" rows="3" spellcheck="false"></textarea>
+          </details>
           <div class="composer-bottom">
             <label class="autonomy-option" for="autonomous"><input type="checkbox" id="autonomous"><span><strong>Run autonomously</strong><span>Skip project approval prompts. Configured checks still run.</span></span></label>
             <p id="start-error" role="alert" hidden></p>
@@ -1165,6 +1179,10 @@ async function startRun() {
   }
   startButton().dataset.warned = '';
   let integration_checks;
+  const url = document.getElementById('repo-url').value.trim();
+  const repo = url ? {url, commit: document.getElementById('repo-commit').value.trim(),
+    paths: document.getElementById('repo-files').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean)}
+    : undefined;
   const checkFile = !example && document.getElementById('integration-checks').files[0];
   if (checkFile) {
     try {
@@ -1180,7 +1198,7 @@ async function startRun() {
   try {
     const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({goal: example ? '' : goal, autonomous, workflow: 'feature-crews', example,
-                            integration_checks})});
+                            integration_checks, repo})});
     const body = await res.json();
     if (!body.ok) {
       showStartError(body.error || 'A run is already in progress.');
@@ -1693,6 +1711,12 @@ async function loadHistory() {
         viewHandoffs.textContent = 'View crew handoffs (new tab)';
         actions.append(viewHandoffs);
       }
+      if (project.patch_url) {
+        const patch = document.createElement('a');
+        patch.href = project.patch_url;
+        patch.textContent = 'Download draft patch';
+        actions.append(patch);
+      }
       if (project.download_url) {
         const download = document.createElement('a');
         download.href = project.download_url;
@@ -1991,6 +2015,19 @@ def start():
     if not isinstance(goal, str) or not goal.strip():
         return jsonify(ok=False, error="Enter a project brief first."), 400
     integration_checks = body.get("integration_checks")
+    repo = body.get("repo")
+    snapshot = None
+    if repo is not None:
+        if (workflow != "feature-crews" or example or integration_checks is not None
+                or not isinstance(repo, dict) or set(repo) != {"url", "commit", "paths"}):
+            return jsonify(ok=False, error="Repository mode needs a custom brief without runnable checks."), 400
+        live = run_state["io"]
+        if live is not None and not live.done:
+            return jsonify(ok=False, error="A project is already running."), 409
+        try:
+            snapshot = load_public_snapshot(repo["url"], repo["commit"], repo["paths"])
+        except RepoInputError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
     if integration_checks is not None:
         if workflow != "feature-crews" or example:
             return jsonify(ok=False, error="Supply integration checks only with a custom Feature Crews brief."), 400
@@ -2009,7 +2046,7 @@ def start():
     started, error = start_run(goal, autonomous=bool(body.get("autonomous")), output_dir=output_dir,
                                keep_retrying=workflow == "release" and bool(body.get("keep_retrying", True)),
                                record=True, workflow=workflow, example=example,
-                               integration_checks=integration_checks)
+                               integration_checks=integration_checks, repo_snapshot=snapshot)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -2043,7 +2080,9 @@ def history():
                     project.update(download_url=f"/runs/{project['id']}/download",
                                    verification=retained["evidence"]["verdict"],
                                    verification_scope=retained["evidence"].get("scope", ""))
-            except (OSError, ValueError):
+                    if project_history.repo_input(project["id"]):
+                        project["patch_url"] = f"/runs/{project['id']}/patch"
+            except (OSError, sqlite3.Error, ValueError):
                 project["artifact_error"] = "Saved candidate is unavailable or failed its integrity check."
     return jsonify(projects=projects)
 
@@ -2147,11 +2186,15 @@ def retry_project():
         return jsonify(ok=False, error="Could not load local project history."), 503
     if old is None:
         return jsonify(ok=False, error="That project was not found."), 404
+    try:
+        snapshot = project_history.repo_input(run_id)
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(ok=False, error="Could not load the saved repository snapshot."), 503
     started, error = start_run(old["brief"], autonomous=old["autonomous"],
                                output_dir=old["output_root"] or None,
                                keep_retrying=old["auto_retry"], record=True, parent_id=run_id,
                                workflow=old["workflow"], example=old["example"],
-                               integration_checks=old["integration_checks"])
+                               integration_checks=old["integration_checks"], repo_snapshot=snapshot)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -2337,6 +2380,25 @@ DOWNLOAD_LABELS = {
     "NOT_RUN": ("draft", "Integration QA did not run. This is an unverified draft."),
 }
 WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
+
+
+@app.get("/runs/<uuid:run_id>/patch")
+def download_repo_patch(run_id):
+    try:
+        snapshot = project_history.repo_input(str(run_id))
+        retained = candidate_store().load(str(run_id)) if snapshot else None
+        if not retained:
+            return "No repository patch is available for this run.", 404
+        patch = draft_patch(snapshot, retained["files"])
+        if not patch:
+            return "No changes were proposed for the selected files.", 404
+        filename = f"draft-{snapshot['commit'][:12]}.patch"
+        response = send_file(BytesIO(patch.encode("utf-8")), as_attachment=True,
+                             download_name=filename, mimetype="text/x-patch")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (OSError, sqlite3.Error, ValueError):
+        return "Could not verify the saved draft patch.", 503
 
 
 @app.route("/runs/<run_id>/download")

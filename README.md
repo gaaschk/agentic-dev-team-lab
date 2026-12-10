@@ -771,6 +771,20 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Draft a change to an existing public GitHub project
+
+In **New project**, write a brief and open **Work on an existing public GitHub
+project**. Enter the GitHub repository URL, a full commit SHA, and up to eight
+specific UTF-8 files. The host reads public GitHub commit/tree/blob metadata
+without credentials, verifies that each selected file belongs to the pinned
+commit, and saves that snapshot locally. Retry and Resume reuse it.
+
+Feature crews can only propose edits to the selected files. From **History**,
+choose **Download draft patch**. The filename identifies its base commit. The
+patch has not run repository code or tests and is never pushed automatically.
+This first slice does not support private repos, new files, deletions, protected
+paths, or uploaded checks alongside the repository input.
+
 ### Recover a stalled handoff with another roster agent
 
 If the owner cannot satisfy a required handoff after the first repair,
