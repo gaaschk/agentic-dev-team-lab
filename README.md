@@ -771,6 +771,22 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Measured Feature Crews timeouts
+
+Recorded browser runs save a bounded local sample of model attempts by stage
+family, requested route, and verified upstream provider/model when available.
+The record contains elapsed time, configured timeout, outcome, and reported token
+usage or cost when supplied. It never contains prompts, model replies or secrets.
+Elapsed time is end to end; it is not inferred provider inference or queue time.
+
+Operations keeps the normal timeout for mixed or sparse samples. With at least
+20 recent completions on a consistent upstream, it may raise the initial stage
+timeout using p95 plus headroom, up to 360 seconds. A local timeout is a lower
+bound, not a successful sample. A gateway timeout is not a reason to extend local
+inference time. Model selection, the persisted call budget, and the existing
+bounded retry and Stop controls are unchanged. At most 5,000 samples from the
+last 30 days are retained.
+
 ### Re-review older Inbox questions
 
 In **Inbox**, **Return to crews** re-reviews an unanswered older batch against

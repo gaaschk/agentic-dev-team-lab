@@ -35,12 +35,14 @@ from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_history import ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
 from team_agents.decision_advice import draft_decision
+from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
+from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
-from workflows.feature_crews import WaitingForDecision, run as run_feature_crews
+from workflows.feature_crews import MODEL_TIMEOUT_SECONDS, WaitingForDecision, run as run_feature_crews
 from workflows.integration_qa import IntegrationSuite, select_suite
 from workflows.managed import ManagedRelease
 from workflows.release import default_team
@@ -686,14 +688,36 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                                         else json.dumps(result, indent=2), status == "done", result,
                                         waiting=status == "waiting")
 
+                metrics = CrewMetrics(project_history.path.parent / "crew_metrics.sqlite3") if record else None
+
+                def observe_attempt(sample):
+                    try:
+                        metrics.record(sample)
+                    except (OSError, sqlite3.Error, ValueError):
+                        pass  # local metrics must never lose an otherwise valid model response
+
                 def decide(*args, **kwargs):
                     # The transport emits request IDs from executor threads, not the web worker.
                     thread_id = threading.get_ident()
                     previous = _thread_io.get(thread_id)
                     _thread_io[thread_id] = io
+                    observation = OBSERVE_CALL.set(observe_attempt if metrics else None)
                     try:
+                        if metrics and kwargs.get("timeout") == MODEL_TIMEOUT_SECONDS:
+                            try:
+                                recommendation = metrics.recommend(kwargs["stage"], kwargs.get("model")
+                                                                   or resolve_model(), MODEL_TIMEOUT_SECONDS)
+                            except (OSError, sqlite3.Error, ValueError):
+                                recommendation = None
+                            if recommendation and recommendation["timeout"] > kwargs["timeout"]:
+                                kwargs["timeout"] = recommendation["timeout"]
+                                io.emit(f"[operations] {kwargs['stage']}: timeout {kwargs['timeout']}s "
+                                        f"from {recommendation['samples']} "
+                                        f"{recommendation['provider']}/{recommendation['model']} completions "
+                                        f"(p95 {recommendation['p95']}s).")
                         return io.guard(ask_role)(*args, **kwargs)
                     finally:
+                        OBSERVE_CALL.reset(observation)
                         if previous is None:
                             _thread_io.pop(thread_id, None)
                         else:
