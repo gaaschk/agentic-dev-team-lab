@@ -80,7 +80,7 @@ class CrewMetrics:
             db.execute("DELETE FROM model_calls WHERE observed_at < ? OR id <= "
                        "(SELECT MAX(id) FROM model_calls) - ?", (now - RETENTION_SECONDS, MAX_ROWS))
 
-    def recommend(self, stage, requested, default):
+    def recommend(self, stage, requested, default, *, ceiling=360):
         if not self.path.exists():
             return None
         with closing(self._connect()) as db:
@@ -103,7 +103,7 @@ class CrewMetrics:
         # Don't tighten the deadline in the presence of censored completions.
         timeout_floor = max((elapsed for _, _, outcome, elapsed in rows if outcome == "request timed out"),
                             default=0)
-        seconds = min(360, max(default, math.ceil(1.25 * max(p95, timeout_floor) + 10)))
+        seconds = min(ceiling, max(default, math.ceil(1.25 * max(p95, timeout_floor) + 10)))
         return {"timeout": seconds, "provider": provider, "model": model,
                 "p95": round(p95, 1), "samples": count}
 

@@ -36,6 +36,7 @@ from team_agents.project_history import DECISION_TRIAGE_VERSION, ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
 from team_agents.decision_advice import draft_decision
 from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
+from team_agents.recovery_policy import load_cap as load_recovery_cap
 from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.repo_input import RepoInputError, draft_patch, load_public_snapshot
@@ -695,6 +696,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                                         waiting=status == "waiting")
 
                 metrics = CrewMetrics(project_history.path.parent / "crew_metrics.sqlite3") if record else None
+                recovery_cap = load_recovery_cap()
 
                 def observe_attempt(sample):
                     try:
@@ -712,7 +714,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         if metrics and kwargs.get("timeout") == MODEL_TIMEOUT_SECONDS:
                             try:
                                 recommendation = metrics.recommend(kwargs["stage"], kwargs.get("model")
-                                                                   or resolve_model(), MODEL_TIMEOUT_SECONDS)
+                                                                   or resolve_model(), MODEL_TIMEOUT_SECONDS,
+                                                                   ceiling=recovery_cap)
                             except (OSError, sqlite3.Error, ValueError):
                                 recommendation = None
                             if recommendation and recommendation["timeout"] > kwargs["timeout"]:

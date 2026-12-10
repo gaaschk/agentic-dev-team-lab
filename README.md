@@ -845,6 +845,18 @@ inference time. Model selection, the persisted call budget, and the existing
 bounded retry and Stop controls are unchanged. At most 5,000 samples from the
 last 30 days are retained.
 
+### Prepare an Operations policy PR
+
+On the operator's computer, `python -m team_agents.ops_proposal --metrics
+/path/to/crew_metrics.sqlite3 --stage "web: build preview" --route smart-auto`
+exports a review bundle only when enough observations justify a higher
+ceiling. Its patch touches only `config/crew_recovery.json`, includes the
+measured route evidence, and passes the same schema check used by the server.
+Apply the patch on a separate branch, run the verification command printed
+in the bundle, and submit it for review. The running service cannot apply,
+push, merge or deploy the proposal. The host enforces an absolute 600-second
+ceiling and the existing call budget still applies.
+
 ### Re-review older Inbox questions
 
 In **Inbox**, **Return to crews** re-reviews an unanswered older batch against
