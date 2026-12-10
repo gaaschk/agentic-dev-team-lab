@@ -891,29 +891,99 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 if not ask_operator:
                     raise AdoptionBlocker(f, blocked(result))
                 waiting[f] = blocked(result)
-    unavailable = set(ids) if "Project Manager" in waiting else set(waiting)
-    if waiting:
-        # Dependency declarations are not the only evidence: unresolved peer
-        # requests also identify interfaces not safe for either side to assume.
-        unavailable.update(r["target"] for f in waiting if f in agreed
-                           for r in agreed[f].get("requests", ()))
+
+    def parked_features(questions, designs):
+        parked = set(ids) if "Project Manager" in questions else set(questions)
+        # Don't leave the owner of an unresolved peer interface producing a draft
+        # against the other side's unconfirmed assumptions.
+        parked.update(r["target"] for f in questions if isinstance(designs.get(f), dict)
+                      for r in designs[f].get("requests", ()))
         for wave in waves:
             for feature in wave:
-                if unavailable.intersection(feature["depends_on"]):
-                    unavailable.add(feature["id"])
-        ask_operator(waiting, [f for f in ids if f in unavailable])
-        for f in ids:
-            if f in unavailable:
-                label = f"{f}: build preview"
-                progress(label, "running", None)
+                if parked.intersection(feature["depends_on"]):
+                    parked.add(feature["id"])
+        return parked
+
+    reconciliation_error = ""
+    if waiting and ask_operator:
+        # Raw crew blockers describe draft gaps, not necessarily decisions the
+        # owner must make. The PM can replace stale draft assumptions once
+        # before the host publishes an actual decision to the Inbox.
+        old_contract = shared["shared_contract"]
+        question_schema = obj(
+            feature={**STR, "enum": [*ids, "Project Manager"]},
+            category={**STR, "enum": ["scope_conflict", "owner_preference", "authority"]},
+            question=STR, why_owner=STR)
+
+        def validate_triage(result):
+            if not (result["decisions"] or old_contract or result["questions"]):
+                raise InvalidArtifact("No contract and no specific owner decision were supplied.")
+
+        triage = call(default_agent("team_plan", roster), "Resolve draft gaps before asking owner",
+            "Read the original brief and prior owner decisions before triaging each reported gap. "
+            "Treat crew reports and previous contract decisions as proposals, not requirements. "
+            "Choose a concrete, reversible default for routine implementation gaps (routes, schema, "
+            "ownership, fixtures, tests), or apply the brief where it already answers them. "
+            "Return the complete corrected shared contract in decisions, or [] to retain the "
+            "previous contract unchanged. Replace superseded draft assumptions; preserve scope, "
+            "security, roles, deployment boundaries, and acceptance checks. Never grant new authority. "
+            "Return questions only for a material preference, conflicting owner requirements, "
+            "or authority the brief and earlier answers do not resolve. Each question needs an exact "
+            "affected feature ID, a short choice the owner can act on, and why it is theirs to make. "
+            "Use Project Manager only if scope is project-wide. Do not ask the owner to invent an API, "
+            "schema or test for the team, or to reaffirm a decision already on record.",
+            {"original_brief": goal, **operator_context, "backlog": backlog,
+             "previous_contract": old_contract, "reported_gaps": waiting},
+            obj(decisions=array(STR), questions=array(question_schema)),
+            validate=validate_triage, validation_version="owner-question-triage-v1")
+        revised_contract = triage["decisions"] or old_contract
+        original_gaps = waiting
+        waiting = {}
+        for q in triage["questions"]:
+            waiting.setdefault(q["feature"], []).append(q["question"] + " " + q["why_owner"])
+        unavailable = parked_features(waiting, agreed)
+        if not revised_contract and waiting:
+            # In the absence of a validated contract, default to the conservative
+            # project-wide block rather than assuming an interface is independent.
+            if "Project Manager" not in waiting:
+                waiting["Project Manager"] = [
+                    "The shared contract depends on the decisions below."]
+        elif revised_contract:
+            shared = {"shared_contract": revised_contract}
+            recheck = [f for f in ids if f not in unavailable and
+                       (revised_contract != old_contract or f in original_gaps or blocked(agreed[f]))]
+            drafts = {f: agreed[f] if not blocked(agreed[f]) else adoption_drafts[f] for f in ids}
+            agreed.update(_parallel(recheck, lambda f: resolve(
+                f, phase="adopt corrected contract", contract=revised_contract,
+                peer_designs=drafts, collect_blockers=True)))
+            still_blocked = [f for f in ids if f not in unavailable and blocked(agreed[f])]
+            if still_blocked:
+                reconciliation_error = ("Crews could not adopt the corrected contract for "
+                                        + ", ".join(still_blocked)
+                                        + ". This is a team reconciliation failure, not an owner decision.")
+                emit(reconciliation_error)
+    human_blocked = parked_features(waiting, agreed)
+    execution_blocked = parked_features(
+        {f: blocked(agreed[f]) for f in ids if reconciliation_error and blocked(agreed[f])}, agreed)
+    unavailable = human_blocked | execution_blocked
+    if waiting:
+        ask_operator(waiting, [f for f in ids if f in human_blocked])
+    for f in ids:
+        if f in unavailable:
+            label = f"{f}: build preview"
+            progress(label, "running", None)
+            if f in human_blocked:
                 progress(label, "waiting", "Waiting for a decision affecting this feature or a dependency.")
+            else:
+                progress(label, "failed", "Build deferred because this design or a dependency "
+                         "could not adopt the corrected contract.")
     collaboration = {"crews": crews, "initial_designs": initial, "critiques": critiques,
                      "revised_designs": agreed, "waves": [[f["id"] for f in w] for w in waves],
                      **({"first_replies": first_replies} if exchanges or shared else {}),
                      **({"crew_followups": exchanges} if exchanges else {}), **shared}
     emit(json.dumps(collaboration, indent=2))
     ready_designs = {f: design for f, design in agreed.items() if f not in unavailable}
-    approval = ({"revised_designs": ready_designs, **shared} if waiting else collaboration)
+    approval = ({"revised_designs": ready_designs, **shared} if unavailable else collaboration)
     if ready_designs and not gate("Approve these designs for implementation preview? [y/N] ", approval):
         return None
 
@@ -943,6 +1013,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             None)))
     if waiting:
         raise WaitingForDecision()
+    if reconciliation_error:
+        raise ValueError(reconciliation_error)
     files = _combine(proposals)
     result = {"backlog": backlog, "collaboration": collaboration,
               "implementation_preview": {"files": files}, "verification": "NOT_RUN"}

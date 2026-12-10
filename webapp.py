@@ -34,6 +34,7 @@ from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
 from team_agents.project_history import ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
+from team_agents.decision_advice import draft_decision
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
@@ -266,6 +267,7 @@ class WebIO:
 
 run_state = {"io": None}
 run_lock = threading.Lock()
+adviser_lock = threading.Lock()  # one optional model call at a time, separate from the run
 # Only incomplete Feature Crews runs can resume. Explicit Stop and rejection stay final.
 INTERRUPTED_STATUSES = ("started", "running")
 RESUMABLE_STATUSES = (*INTERRUPTED_STATUSES, "failed", "waiting")
@@ -1669,6 +1671,50 @@ async function attachIfRunning(attempt = 0) {
 }
 
 let inboxSnapshot = '';
+function adviserControls(question, answer) {
+  const panel = document.createElement('div');
+  panel.className = 'decision-adviser';
+  const suggest = document.createElement('button');
+  suggest.type = 'button';
+  suggest.textContent = 'Ask adviser';
+  suggest.title = 'Make one model request to draft a reply. Nothing is submitted.';
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  const preview = document.createElement('div');
+  preview.hidden = true;
+  const reason = document.createElement('p');
+  const draft = document.createElement('pre');
+  const use = document.createElement('button');
+  use.type = 'button';
+  use.textContent = 'Use draft';
+  use.onclick = () => {
+    if (answer.value.trim() && !window.confirm('Replace the text you entered with this draft?')) return;
+    answer.value = draft.textContent;
+    answer.focus();
+  };
+  preview.append(reason, draft, use);
+  panel.append(suggest, status, preview);
+  suggest.onclick = async () => {
+    suggest.disabled = true;
+    status.textContent = 'Adviser is drafting…';
+    try {
+      const response = await fetch('/decisions/suggest', {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({run_id: question.run_id, question_id: question.id})});
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error || 'Could not draft a reply.');
+      reason.textContent = result.advice.label + ': ' + result.advice.reason;
+      draft.textContent = result.advice.draft;
+      preview.hidden = false;
+      status.textContent = 'Draft only. Review it before sending.';
+    } catch (error) {
+      status.textContent = error.message;
+      suggest.disabled = false;
+    }
+  };
+  return panel;
+}
+
 async function updateInbox() {
   try {
     const response = await fetch('/decisions', {cache: 'no-store'});
@@ -1715,7 +1761,7 @@ async function updateInbox() {
         answer.required = true;
         answer.maxLength = 4000;
         label.append(answer);
-        form.append(label);
+        form.append(label, adviserControls(q, answer));
         button.textContent = 'Send decision';
       } else {
         button.textContent = 'Continue with saved decision';
@@ -1959,6 +2005,41 @@ def decisions():
             visible.append({**{k: q[k] for k in ("id", "run_id", "project")},
                             "details": details, "answered": q["answer"] is not None})
     return jsonify(questions=visible), 200, {"Cache-Control": "no-store"}
+
+
+@app.post("/decisions/suggest")
+def suggest_decision():
+    """Drafting never answers the question or starts a run."""
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    try:
+        run_key(run_id)
+    except CheckpointError:
+        return jsonify(ok=False, error="Choose a project in the Decision inbox."), 400
+    qid = body.get("question_id")
+    if not isinstance(qid, str) or not re.fullmatch(r"[0-9a-f]{64}", qid):
+        return jsonify(ok=False, error="Choose an open question."), 400
+
+    def open_question():
+        return next((q for q in project_history.decisions(run_id)
+                     if q["id"] == qid and q["answer"] is None
+                     and q["status"] in {"running", "waiting", "started"}), None)
+
+    if not adviser_lock.acquire(blocking=False):
+        return jsonify(ok=False, error="The adviser is working on another draft. Try again shortly."), 409
+    try:
+        project = project_history.get(run_id)
+        question = open_question() if project and project["workflow"] == "feature-crews" else None
+        if question is None:
+            return jsonify(ok=False, error="This question is no longer open."), 409
+        advice = draft_decision(project["brief"], question["details"], ask=ask_role)
+        if open_question() is None:
+            return jsonify(ok=False, error="The question was closed while the adviser was drafting."), 409
+    except (OSError, sqlite3.Error, ValueError, TypeError, SystemExit):
+        return jsonify(ok=False, error="The adviser couldn’t draft a reply. You can still answer directly."), 503
+    finally:
+        adviser_lock.release()
+    return jsonify(ok=True, advice=advice), 200, {"Cache-Control": "no-store"}
 
 
 @app.post("/decisions/answer")

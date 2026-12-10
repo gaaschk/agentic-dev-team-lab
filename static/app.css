@@ -1307,3 +1307,14 @@ main {
   .sidebar { position: sticky; top: 0; }
   .workspace-gate { position: static; }
 }
+
+.decision-adviser { margin-block: .6rem; }
+.decision-adviser p { color: var(--muted); margin-block: .45rem; }
+.decision-adviser pre {
+  padding: .75rem;
+  border-radius: .45rem;
+  background: #edf2f8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
