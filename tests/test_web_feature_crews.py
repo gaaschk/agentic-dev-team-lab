@@ -483,10 +483,12 @@ class WebResumeTests(TestCase):
 
             ask.return_value = json.dumps({"classification": "routine",
                                            "reason": "The brief already says local.",
-                                           "draft": "Use SQLite locally."})
+                                           "owner_choice": "",
+                                           "directives": ["Use SQLite locally."]})
             response = client.post("/decisions/suggest", json=request)
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.get_json()["advice"]["draft"], "Use SQLite locally.")
+            self.assertEqual(response.get_json()["advice"]["owner_choice"], "")
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertIn("Decision Adviser", ask.call_args.args[0])
             self.assertIn("Use fictional data and local storage", ask.call_args.args[1])
@@ -501,7 +503,7 @@ class WebResumeTests(TestCase):
             self.assertIsNone(history.decisions(run_id)[0]["answer"])
             history.answer_decision(run_id, qid, "Use SQLite.")
             self.assertEqual(client.post("/decisions/suggest", json=request).status_code, 409)
-            self.assertEqual(ask.call_count, 2)
+            self.assertEqual(ask.call_count, 3)
             start.assert_not_called()
 
     def test_stopping_parked_run_closes_question(self):

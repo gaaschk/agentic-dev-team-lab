@@ -1677,12 +1677,13 @@ function adviserControls(question, answer) {
   const suggest = document.createElement('button');
   suggest.type = 'button';
   suggest.textContent = 'Ask adviser';
-  suggest.title = 'Make one model request to draft a reply. Nothing is submitted.';
+  suggest.title = 'Draft a reply you can edit. Nothing is submitted.';
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
   const preview = document.createElement('div');
   preview.hidden = true;
   const reason = document.createElement('p');
+  const choice = document.createElement('p');
   const draft = document.createElement('pre');
   const use = document.createElement('button');
   use.type = 'button';
@@ -1692,7 +1693,7 @@ function adviserControls(question, answer) {
     answer.value = draft.textContent;
     answer.focus();
   };
-  preview.append(reason, draft, use);
+  preview.append(reason, choice, draft, use);
   panel.append(suggest, status, preview);
   suggest.onclick = async () => {
     suggest.disabled = true;
@@ -1704,6 +1705,8 @@ function adviserControls(question, answer) {
       const result = await response.json();
       if (!result.ok) throw new Error(result.error || 'Could not draft a reply.');
       reason.textContent = result.advice.label + ': ' + result.advice.reason;
+      choice.hidden = !result.advice.owner_choice;
+      choice.textContent = result.advice.owner_choice ? 'Your choice: ' + result.advice.owner_choice : '';
       draft.textContent = result.advice.draft;
       preview.hidden = false;
       status.textContent = 'Draft only. Review it before sending.';
