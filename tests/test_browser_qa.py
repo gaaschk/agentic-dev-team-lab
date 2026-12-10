@@ -56,6 +56,45 @@ class BrowserGateTests(TestCase):
     def test_browser_repair_stops_when_observation_does_not_advance(self):
         self.simulate(True, repair_ranks=[11, 11, 24], expected_qa="CHANGES_REQUIRED")
 
+    def test_trusted_restart_markers_increase_repair_progress(self):
+        from workflows.browser_qa import STEPS
+        observations = [
+            ("staff sign-in after restart", "diagnostic:login-post"),
+            ("staff sign-in after restart", "persisted balance after restart"),
+            ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
+        ]
+        for markers, rank in zip(observations, (62, 76, 86)):
+            def docker(*args, **kwargs):
+                if args[0] == "image":
+                    return 0, "sha256:" + "1" * 64
+                if "--entrypoint" in args and "node" in args:
+                    before = args[-1] == "before"
+                    return (0 if before else 1), "\n".join(
+                        ("browser started", *(STEPS["before"] if before else markers)))
+                return 0, ""
+
+            with self.subTest(markers=markers), patch("workflows.browser_qa._docker", side_effect=docker):
+                report = LoanBrowserSuite().run(FILES)
+                self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+                self.assertEqual(report["browser_progress"], rank)
+
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_real_browser_rollback_preserves_funded_state_with_private_host_umask(self):
+        from team_agents.candidate_store import candidate_digest
+        suite = LoanBrowserSuite()
+        replacement = [{**f, "content": f["content"] + "\n# distinct replacement release\n"}
+                       if f["path"] == "app.py" else f for f in FILES]
+        prior_umask = os.umask(0o077)
+        try:
+            report = suite.rehearse_rollback(FILES, replacement)
+        finally:
+            os.umask(prior_umask)
+        self.assertTrue(report["rollback_verified"], report)
+        self.assertEqual(report["completed_releases"],
+                         [candidate_digest(FILES), candidate_digest(replacement), candidate_digest(FILES)])
+        with self.assertRaisesRegex(ValueError, "two distinct releases"):
+            suite.rehearse_rollback(FILES, FILES)
+
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
 
