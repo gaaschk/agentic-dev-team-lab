@@ -113,35 +113,73 @@ class ProjectHistory:
             id TEXT NOT NULL, run_id TEXT NOT NULL, details TEXT NOT NULL,
             answer TEXT, created_at TEXT NOT NULL, PRIMARY KEY (run_id, id))""")
 
-    def ask_decision(self, run_id, question_id, details):
+    def _reviews(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS decision_reviews (
+            run_id TEXT NOT NULL, question_id TEXT NOT NULL, reviewed_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, question_id))""")
+
+    def claim_decision_review(self, run_id, expected):
+        """Claim an unchanged, unanswered legacy Inbox batch before starting re-review."""
         with closing(self._connect()) as db, db:
             self._questions(db)
-            db.execute("INSERT OR IGNORE INTO decision_questions VALUES (?, ?, ?, NULL, ?)",
-                       (question_id, run_id, json.dumps(details), _now()))
+            self._reviews(db)
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT q.id, q.details FROM decision_questions q
+                WHERE q.run_id = ? AND q.answer IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM decision_reviews d WHERE d.run_id = q.run_id AND d.question_id = q.id
+                )""", (run_id,)).fetchall()
+            if ({qid for qid, _ in rows} != set(expected)
+                    or any(json.loads(details).get("triage_version") for _, details in rows)):
+                return False
+            return bool(db.execute("""UPDATE runs SET status = 'running', updated_at = ?
+                WHERE id = ? AND status IN ('waiting', 'running') AND workflow = 'feature-crews'
+                """, (_now(), run_id)).rowcount)
+
+    def ask_decision(self, run_id, question_id, details, *, replaces=()):
+        """Publish a genuine replacement and archive old questions in one transaction.
+        A return with no product question archives originals without fabricating answers."""
+        with closing(self._connect()) as db, db:
+            self._questions(db)
+            self._reviews(db)
+            if question_id is not None:
+                db.execute("INSERT OR IGNORE INTO decision_questions VALUES (?, ?, ?, NULL, ?)",
+                           (question_id, run_id, json.dumps(details), _now()))
+            db.executemany("""INSERT OR IGNORE INTO decision_reviews
+                SELECT run_id, id, ? FROM decision_questions
+                WHERE run_id = ? AND id = ? AND answer IS NULL""",
+                [(_now(), run_id, previous) for previous in replaces])
 
     def decisions(self, run_id=None):
         with closing(self._connect()) as db:
             self._questions(db)
+            self._reviews(db)
             sql = """SELECT q.id, q.run_id, q.details, q.answer, r.status,
-                            substr(r.brief, 1, 200)
-                       FROM decision_questions q JOIN runs r ON q.run_id = r.id"""
+                            substr(r.brief, 1, 200), d.reviewed_at
+                       FROM decision_questions q JOIN runs r ON q.run_id = r.id
+                       LEFT JOIN decision_reviews d ON d.run_id = q.run_id AND d.question_id = q.id"""
             if run_id is None:
                 rows = db.execute(sql + " WHERE r.status IN ('running', 'waiting', 'started') "
-                                  "ORDER BY q.created_at, q.rowid").fetchall()
+                                  "AND d.reviewed_at IS NULL ORDER BY q.created_at, q.rowid").fetchall()
             else:
                 rows = db.execute(sql + " WHERE q.run_id = ? ORDER BY q.created_at, q.rowid",
                                   (run_id,)).fetchall()
         return [{"id": qid, "run_id": rid, "details": json.loads(details),
-                 "answer": answer, "status": status, "project": brief.splitlines()[0] if brief else ""}
-                for qid, rid, details, answer, status, brief in rows]
+                 "answer": answer, "status": status, "project": brief.splitlines()[0] if brief else "",
+                 "reviewed_at": reviewed_at}
+                for qid, rid, details, answer, status, brief, reviewed_at in rows]
 
     def answer_decision(self, run_id, question_id, answer):
         with closing(self._connect()) as db, db:
             self._questions(db)
+            self._reviews(db)
             return bool(db.execute("""
                 UPDATE decision_questions SET answer = ?
-                 WHERE run_id = ? AND id = ? AND answer IS NULL AND EXISTS (
-                    SELECT 1 FROM runs WHERE id = ? AND status IN ('running', 'waiting', 'started')
+                 WHERE run_id = ? AND id = ? AND answer IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM decision_reviews d WHERE d.run_id = decision_questions.run_id
+                    AND d.question_id = decision_questions.id
+                 ) AND EXISTS (
+                    SELECT 1 FROM runs WHERE id = ? AND (status = 'waiting' OR
+                      (status IN ('running', 'started') AND json_extract(details, '$.triage_version') = 2))
                  )""", (answer, run_id, question_id, run_id)).rowcount)
 
     def stop_waiting(self, run_id):
