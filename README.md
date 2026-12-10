@@ -1018,3 +1018,22 @@ the live Dev Team's data or enable connectors. The printed scratch directory
 contains `proof.json` and a private log; discard it once you no longer need
 the evidence. A successful proof is for a fictional local app, not a
 production certification.
+
+### Run two independent local instances
+
+One Dev Team web instance accepts one active project at a time. Feature crews
+within a project can already work in parallel. To stage separate projects on
+one computer, create an existing, distinct mode-0700 directory per instance
+and use its own private service config. Set `LAB_INSTANCE_DATA` to that absolute
+directory and `LAB_PORT` to a different loopback port in each config. Start
+each with `python scripts/serve.py --config /path/to/its-private-config.json`.
+
+An opt-in instance keeps its project history, Inbox, checkpoints, candidate
+downloads, connector queue, run scratch space, and crew memory in its own
+directory. Two serving processes cannot claim the same directory. It accepts
+Feature Crews only and does not accept an arbitrary output path or permit
+unrestricted host shell access. The default existing service and saved data
+are unchanged, and GitHub and Slack connectors remain off in these staging
+instances. This is process and storage separation for trusted local
+operators, not authentication or isolation between untrusted customers.
+Do not expose these staging instances to the network.
