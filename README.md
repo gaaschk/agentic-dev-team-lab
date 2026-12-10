@@ -968,3 +968,16 @@ records another payment, then starts the base again against the same disposable
 SQLite database. Both payments must survive and replay without duplication.
 The JSON report records the exact artifact digests in launch order. This does
 not deploy anything or read or restore a live database.
+
+### Controlled crew recovery drill
+
+```sh
+LAB_TEST_BROWSER_QA=1 PYTHONPATH=tests python -B -m unittest \
+  test_browser_qa.BrowserGateTests.test_recovery_drill_preserves_independent_work_and_finishes_browser_qa
+```
+
+This scripts one local model timeout and one rejected handoff. Independent
+Funding design finishes while Intake waits, Intake retries once, and the PM
+assigns the unresolved handoff to a different roster agent. The corrected
+handoff is saved and the integrated fixture completes real Chromium QA.
+This does not call a model provider or prove a fresh model-generated build.
