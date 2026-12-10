@@ -31,8 +31,14 @@ async function login(browser, role, visible = true) {
         posted, redirected, page.getByRole("button", {name: "Sign in", exact: true}).click().catch(() => null),
     ]);
     if (!post) throw new BrowserObservation("login-post");
-    if (![302, 303].includes(post.status()) || !response) throw new BrowserObservation("login-redirect");
+    const location = post.headers().location;
+    let redirectsToApplication = false;
+    try { redirectsToApplication = !!location && new URL(location, origin).href === origin + appPath; } catch {}
+    if (![302, 303].includes(post.status()) || !redirectsToApplication) {
+        throw new BrowserObservation("login-redirect");
+    }
     if (!(await context.cookies(origin)).length) throw new BrowserObservation("login-session");
+    if (!response) throw new BrowserObservation("login-page");
     if (!(visible ? [200] : [403, 404]).includes(response.status())) {
         throw new BrowserObservation("login-status");
     }

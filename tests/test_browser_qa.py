@@ -27,6 +27,17 @@ class BrowserGateTests(TestCase):
         self.assertEqual(result["verdict"], "NOT_RUN")
         self.assertIn("candidate_digest", result)
 
+    def test_missing_servicing_schema_is_routed_to_servicing_before_any_browser_start(self):
+        files = [{**f, "content": f["content"].replace("def init_schema(", "def other_schema(")}
+                 if f["path"] == "servicing.py" else f for f in FILES]
+        with patch("workflows.browser_qa._docker") as docker:
+            result = LoanBrowserSuite().run(files)
+        docker.assert_not_called()
+        self.assertEqual(result["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(result["browser_progress"], -1)
+        self.assertEqual(result["checks"][0]["owners"], ["servicing"])
+        self.assertIn("servicing.py must define top-level init_schema(db)", result["checks"][0]["reason"])
+
     @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_web_composer_selects_browser_gate_and_reports_missing_runtime(self):
         import webapp
@@ -64,7 +75,7 @@ class BrowserGateTests(TestCase):
             ("staff sign-in after restart", "persisted balance after restart"),
             ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
         ]
-        for markers, rank in zip(observations, (62, 76, 86)):
+        for markers, rank in zip(observations, (62, 77, 87)):
             def docker(*args, **kwargs):
                 if args[0] == "image":
                     return 0, "sha256:" + "1" * 64
@@ -360,3 +371,13 @@ class BrowserGateTests(TestCase):
         self.assertEqual(login_failure["verdict"], "CHANGES_REQUIRED", login_failure)
         self.assertEqual(login_failure["checks"][0]["owners"], ["web"])
         self.assertIn("did not receive a valid POST /login response", login_failure["checks"][0]["reason"])
+
+        broken_read = [{**f, "content": f["content"].replace(
+            "balance, count = servicing.balance(db)", "raise RuntimeError('fixture read failed')")}
+            if f["path"] == "app.py" else f for f in FILES]
+        read_failure = suite.run(broken_read)
+        self.assertEqual(read_failure["verdict"], "CHANGES_REQUIRED", read_failure)
+        observation = read_failure["checks"][0]
+        self.assertEqual(observation["owners"], ["servicing", "web"])
+        self.assertIn("POST /login redirected correctly", observation["reason"])
+        self.assertNotIn("fixture read failed", observation["reason"])

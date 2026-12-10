@@ -93,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     with closing(sqlite3.connect(DB)) as db, db:
+        intake.init_schema(db)
+        funding.init_schema(db)
+        servicing.init_schema(db)
         intake.seed(db)
-        funding.schema(db)
-        servicing.schema(db)
     HTTPServer(("127.0.0.1", 8080), Handler).serve_forever()

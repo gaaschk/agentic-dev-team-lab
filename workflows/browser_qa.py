@@ -1,4 +1,5 @@
 """Trusted browser gate for the bundled fictional loan sample only."""
+import ast
 import hashlib
 from io import BytesIO
 from pathlib import Path
@@ -51,8 +52,29 @@ LOGIN_DIAGNOSTICS = {
                               "send the HTTP status before Set-Cookie and Location headers."),
     "diagnostic:login-redirect": "POST /login must return a 302 or 303 redirect to /applications/1.",
     "diagnostic:login-session": "The login redirect did not leave a browser session cookie.",
+    "diagnostic:login-page": ("POST /login redirected correctly, but GET /applications/1 never returned "
+                              "an HTTP response. Check the authenticated page handler and the peer schema "
+                              "initializers, including servicing.init_schema(db)."),
     "diagnostic:login-status": "The signed-in application page returned the wrong visibility status for this role.",
 }
+
+
+def _schema_contract_checks(files):
+    """Confirm the pinned sample's schema entry points without importing candidate code."""
+    by_path = {f["path"]: f["content"] for f in files}
+    checks = []
+    for owner in ("intake", "funding", "servicing"):
+        path = owner + ".py"
+        try:
+            source = ast.parse(by_path[path])
+            funcs = {node.name for node in source.body if isinstance(node, ast.FunctionDef)}
+        except (KeyError, SyntaxError, ValueError, RecursionError):
+            funcs = set()
+        if "init_schema" not in funcs:
+            checks.append({"name": f"{owner} schema contract", "owners": [owner], "status": "FAIL",
+                           "reason": (f"{path} must define top-level init_schema(db) using the shared SQLite "
+                                      "connection. Create the crew-owned tables before Web serves a request.")})
+    return checks
 
 
 def _container_source_mode(member):
@@ -157,6 +179,14 @@ class LoanBrowserSuite:
             identifiers["release_order"] = [candidate_digest(releases[release]) for _, release in phases]
         if any(not any(f["path"] == "app.py" for f in release) for release in releases.values()):
             return evidence("FAIL", "Missing app.py, the web crew's entry point.", ("web",))
+        for release, candidate in releases.items():
+            if checks := _schema_contract_checks(candidate):
+                if replacement is not None:
+                    identifiers["completed_releases"] = []
+                    for check in checks:
+                        check["reason"] += f" Invalid {release} release."
+                return {**identifiers, "browser_progress": -len(checks),
+                        "verdict": "CHANGES_REQUIRED", "checks": checks}
         prefix = "lab-loan-" + uuid4().hex
         anchor, app, browser, data, source = (
             f"{prefix}-{part}" for part in ("net", "app", "browser", "db", "source"))
@@ -230,9 +260,10 @@ class LoanBrowserSuite:
                         # Progress is only derived from trusted, fixed browser stage symbols.
                         offset = len(STEPS["before"]) if phase != "before" else 0
                         observed = expected.index(step) + 1 if step in expected else 0
-                        login_rank = list(LOGIN_DIAGNOSTICS).index(diagnostic_code) + 1 if diagnostic else 6
+                        login_rank = list(LOGIN_DIAGNOSTICS).index(diagnostic_code) + 1 if diagnostic else 7
                         rank = (offset + observed) * 10 + (login_rank if observed else 0)
                         return evidence("FAIL", f"{reason} {diagnostic}" if diagnostic else reason,
+                                        ("web", "servicing") if diagnostic_code == "diagnostic:login-page" else
                                         ("web",) if diagnostic else STEP_OWNERS[step], progress=rank)
                     completed_releases.append(candidate_digest(releases[release]))
                     require("rm", "-f", app)
