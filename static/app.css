@@ -1252,7 +1252,8 @@ main {
 }
 .agent-row.status-superseded .dot,
 .agent-row.status-waiting .dot,
-.agent-row.status-deferred .dot { color: var(--muted); }
+.agent-row.status-deferred .dot,
+.agent-row.status-not_run .dot { color: var(--muted); }
 .decision-question button + button { margin-inline-start: .5rem; }
 
 /* Each destination shares the workspace shell but has its own reading surface. */

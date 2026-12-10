@@ -371,6 +371,10 @@ class BrowserGateTests(TestCase):
                              adaptive_staffing=restaff, assignment=assign, progress=progress)
                 self.assertEqual(result["verification"], expected_qa, result["integration_evidence"])
                 if repair_ranks:
+                    self.assertIn(("Integration QA", "failed"), timeline)
+                    self.assertIn(("Integration QA retest", "failed"), timeline)
+                    if expected_qa == "PASS":
+                        self.assertIn(("Integration QA retest 2", "done"), timeline)
                     self.assertEqual(runner.call_count, 3 if expected_qa == "PASS" else 2)
                     self.assertEqual("web: integration repair 2" in events, expected_qa == "PASS")
                 if use_browser:

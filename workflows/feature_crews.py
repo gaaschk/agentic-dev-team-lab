@@ -1400,7 +1400,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         orchestrator_task(label)
         progress(label, "running", None)
         evidence = integration.run(candidate, check_stop=check_stop)
-        report(label, evidence)
+        check_stop()
+        status = {"PASS": "done", "CHANGES_REQUIRED": "failed"}.get(evidence["verdict"], "not_run")
+        progress(label, status, evidence)
         return evidence
 
     evidence = [observe("Integration QA", files)]

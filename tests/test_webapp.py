@@ -107,6 +107,23 @@ class StageDocumentWritingTests(TestCase):
             io.answer_prompt(io.pending_id, "y")
             gate.join(2)
 
+    def test_qa_retest_supersedes_failure_only_on_pass_and_retains_evidence(self):
+        io = _import_webapp().WebIO()
+        stages = [("Integration QA", False, False), ("Integration QA retest", False, True),
+                  ("Integration QA retest 2", True, False)]
+        for name, passed, not_run in stages:
+            io.assign_orchestrator(name)
+            io.start_stage(name)
+            io.finish_stage(name, "host trace", ok=passed, not_run=not_run,
+                            result={"checks": [{"reason": "Exact host observation"}]})
+            if not passed:
+                self.assertNotIn("impact", io.stage_snapshots()[0])
+        first, unavailable, passed = io.stage_snapshots()
+        self.assertEqual((first["status"], first["impact"]), ("failed", "superseded"))
+        self.assertIn("Exact host observation", first["html"])
+        self.assertEqual(unavailable["status"], "not_run")
+        self.assertEqual(passed["status"], "done")
+
     def test_writes_markdown_and_json_for_a_dict_result(self):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
