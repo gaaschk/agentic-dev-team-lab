@@ -32,7 +32,7 @@ from team_agents.implementer_agent import is_safe_relative_path
 from team_agents.markdown import render_document, to_html
 from team_agents.operations import Operations, list_routes
 from team_agents.profiles import default_agent, load_profiles
-from team_agents.project_history import ProjectHistory
+from team_agents.project_history import DECISION_TRIAGE_VERSION, ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
 from team_agents.decision_advice import draft_decision
 from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
@@ -625,7 +625,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     open_questions = [q for q in questions if not q["reviewed_at"] and q["answer"] is None]
                     if review_legacy:
                         if (saved_run["status"] not in {"waiting", "running"} or not open_questions
-                                or any(q["details"].get("triage_version") for q in open_questions)):
+                                or any(q["details"].get("triage_version", 0) >= DECISION_TRIAGE_VERSION for q in open_questions)):
                             lease.release()
                             return False, "No older unanswered Inbox batch is available for re-review."
                         legacy_batch = {q["id"]: q["details"]["issues"] for q in open_questions}
@@ -730,7 +730,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 def ask_operator(issues, blocked_features):
                     nonlocal legacy_committed
                     details = {"issues": issues, "blocked_features": blocked_features,
-                               "prior_note": reconciliation_note, "triage_version": 2}
+                               "prior_note": reconciliation_note, "triage_version": DECISION_TRIAGE_VERSION}
                     key = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).hexdigest() if issues else None
                     with io.lock:
                         io.check_stop()
@@ -2257,7 +2257,7 @@ def decisions():
             details = {k: q["details"][k] for k in ("issues", "blocked_features")}
             visible.append({**{k: q[k] for k in ("id", "run_id", "project")},
                             "details": details, "answered": q["answer"] is not None,
-                            "can_return": (q["answer"] is None and not q["details"].get("triage_version")
+                            "can_return": (q["answer"] is None and q["details"].get("triage_version", 0) < DECISION_TRIAGE_VERSION
                                            and q["status"] in {"waiting", "running"})})
     return jsonify(questions=visible), 200, {"Cache-Control": "no-store"}
 

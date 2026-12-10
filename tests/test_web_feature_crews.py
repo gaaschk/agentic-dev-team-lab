@@ -481,6 +481,9 @@ class WebResumeTests(TestCase):
     def test_product_review_returns_coordination_questions_to_crews(self):
         self._inbox_workflow(False, routine=True, review_routine=True)
 
+    def test_fixed_sample_never_parks_for_a_model_proposed_coordination_question(self):
+        self._inbox_workflow(False, routine=True, review_routine=True, fixed_scope=True)
+
     def test_return_to_crews_reuses_work_and_keeps_genuine_product_question(self):
         self._inbox_workflow(False, legacy=True)
 
@@ -492,7 +495,8 @@ class WebResumeTests(TestCase):
 
     def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False,
                         recovery=False, resume_repair=False, review_routine=False,
-                        legacy=False, legacy_resolves=False, legacy_review_fails=False):
+                        legacy=False, legacy_resolves=False, legacy_review_fails=False,
+                        fixed_scope=False):
         web = _import_webapp()
         ids = ("independent", "blocked", "dependent")
         builds = Counter()
@@ -551,8 +555,9 @@ class WebResumeTests(TestCase):
                     questions.append({"feature": "blocked", "category": "authority",
                                       "question": "Can we use live credentials?", "why_owner": "Permission."})
                 data = ({"decisions": [note], "questions": []} if routine and not review_routine else
-                        {"decisions": [], "questions": questions})
+                        {"decisions": [note] if fixed_scope else [], "questions": questions})
             elif stage == "Review proposed product questions":
+                self.assertFalse(fixed_scope, "A fixed sample must not send questions to owner review.")
                 self.assertIn(technical, request)
                 self.assertIn(brief, request)
                 if review_routine:
@@ -591,7 +596,16 @@ class WebResumeTests(TestCase):
                 raise AssertionError(stage)
             return json.dumps(data)
 
+        class FixedSuite:
+            fixed_product_scope = True
+            scope = "Fictional fixed acceptance fixture."
+            owners = set()
+
+            def run(self, files, **_):
+                return {"verdict": "PASS", "candidate_digest": web.candidate_digest(files), "checks": []}
+
         with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "select_suite", return_value=FixedSuite() if fixed_scope else None),
               patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
               patch.object(web, "run_state", {"io": None}),
               patch.object(web, "operations_preflight", return_value=None),
@@ -654,7 +668,7 @@ class WebResumeTests(TestCase):
                     self.assertFalse(q["can_return"])
                     self.assertEqual(client.post(url, json={"run_id": run_id}).status_code, 409)
                     saved_details = {"issues": {"blocked": [legacy_gap, product]},
-                                     "blocked_features": ["blocked", "dependent"]}
+                                     "blocked_features": ["blocked", "dependent"], "triage_version": 2}
                     # Recreate the exact old row shape with no triage version.
                     with sqlite3.connect(history.path) as db:
                         db.execute("UPDATE decision_questions SET details = ? WHERE id = ?",

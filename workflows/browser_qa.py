@@ -77,6 +77,7 @@ class LoanBrowserSuite:
                 "routes, using the peer operations for changes to persisted loan state."),
     )
     required_artifacts = {"web": ("app.py",)}
+    fixed_product_scope = True
     scope = SCOPE
 
     def _images(self, check_stop):
