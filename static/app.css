@@ -1250,6 +1250,7 @@ main {
 .decision-question li {
   overflow-wrap: anywhere;
 }
+.agent-row.status-superseded .dot,
 .agent-row.status-waiting .dot,
 .agent-row.status-deferred .dot { color: var(--muted); }
 .decision-question button + button { margin-inline-start: .5rem; }
