@@ -47,8 +47,11 @@ def verdict(workspace, interruption, state, candidate):
     return {"passed": passed, "run_id": run_id, "resumed_without_replaying_intake": reused,
             "source_commit": (workspace / "source.commit").read_text(encoding="ascii").strip(),
             "saved_before_restart": interruption["saved"], "intake_attempts": len(target_attempts),
-            "model_calls": total, "browser_verdict": state["verification"],
-            "candidate_digest": evidence.get("candidate_digest"), "checks": evidence.get("checks", [])}
+            "model_calls": total, "browser_verdict": state["verification"], "run_outcome": state["outcome"],
+            "failed_stages": [stage["name"] for stage in state.get("stages", [])
+                              if stage["status"] == "failed"][:16],
+            "candidate_digest": evidence.get("candidate_digest"), "checks": evidence.get("checks", []),
+            "repair_blocker": evidence.get("repair_blocker")}
 
 
 def child(workspace, mode, max_calls):
