@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import threading
 
 DEFAULT_CONFIG = Path.home() / "Library/Application Support/AgenticDevTeam/service.json"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -72,6 +73,63 @@ def bind_address(environment):
     except (TypeError, ValueError):
         raise ConfigurationError("LAB_BIND_HOST must be a loopback IP and LAB_PORT must be 1–65535.") from None
     return host, port
+
+
+_HOOK_PATHS = {"/connectors/github/webhook", "/connectors/slack/answer"}
+
+
+def ingress_port(environment, ui_port, *, isolated):
+    raw = environment.get("LAB_CONNECTOR_INGRESS_PORT")
+    if raw is None:
+        return None
+    if isolated:
+        raise ConfigurationError("Private staging instances must leave the connector listener off.")
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535 or int(raw) == ui_port:
+        raise ConfigurationError("LAB_CONNECTOR_INGRESS_PORT must be a separate port between 1 and 65535.")
+    return int(raw)
+
+
+def webhook_only(app):
+    """Keep the operator API off the external webhook-facing listener."""
+    def handle(environ, start_response):
+        if (environ.get("REQUEST_METHOD") == "POST" and environ.get("PATH_INFO") in _HOOK_PATHS
+                and not environ.get("QUERY_STRING") and not environ.get("SCRIPT_NAME")):
+            return app(environ, start_response)
+        body = b"Not found."
+        start_response("404 Not Found", [("Content-Type", "text/plain; charset=utf-8"),
+                                         ("Content-Length", str(len(body))), ("Cache-Control", "no-store")])
+        return [body]
+    return handle
+
+
+@contextmanager
+def connector_listener(host, port, app, make_server):
+    if port is None:
+        yield
+        return
+    from werkzeug.serving import WSGIRequestHandler
+
+    class HookRequestHandler(WSGIRequestHandler):
+        timeout = 10
+
+        def log_request(self, code="-", size="-"):
+            self.log("info", "Connector ingress status %s", code)
+
+        def log_error(self, message, *args):
+            self.log("warning", "Connector ingress rejected a malformed request.")
+
+    listener = make_server(host, port, webhook_only(app), request_handler=HookRequestHandler,
+                           threaded=False, processes=1)
+    thread = threading.Thread(target=listener.serve_forever, name="connector-ingress", daemon=True)
+    try:
+        thread.start()
+        try:
+            yield
+        finally:
+            listener.shutdown()
+            thread.join(timeout=2)
+    finally:
+        listener.server_close()
 
 
 def instance_directory(environment):
@@ -142,6 +200,7 @@ def main(argv=None):
         environment = {**os.environ, **settings}
         host, port = bind_address(environment)
         instance = instance_directory(environment)
+        hooks = ingress_port(environment, port, isolated=instance is not None)
         os.environ.update(settings)
         # Running a script normally puts scripts/, not the checkout root, on sys.path.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -155,11 +214,14 @@ def main(argv=None):
             webapp.app.config.update(DEBUG=False, TESTING=False)
             if instance:
                 webapp.configure_private_instance(instance)
+            if hooks is not None and not (webapp.webhook_config(environment) or webapp.slack_config(environment)):
+                raise ConfigurationError("The connector listener requires an explicitly configured supported connector.")
             if args.check:
                 return 0
             server = make_server(host, port, webapp.app, threaded=True, processes=1)
             try:
-                server.serve_forever()
+                with connector_listener(host, hooks, webapp.app, make_server):
+                    server.serve_forever()
             except KeyboardInterrupt:
                 pass
             finally:

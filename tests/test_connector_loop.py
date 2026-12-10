@@ -1,5 +1,6 @@
 """Signed connector rehearsal against real local run storage and a disposable Git repo."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -38,6 +39,49 @@ class ConnectorLoopTests(unittest.TestCase):
                 self.assertNotIn(value, html)
             slack_bridge.assert_not_called()
             github_queue.assert_not_called()
+
+    def test_actual_loopback_webhook_listener_keeps_operator_routes_private(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        from werkzeug.serving import make_server
+        from scripts.serve import connector_listener
+
+        web = _import_webapp()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {**github.CONFIG, **slack.ENV}, clear=True):
+            root = Path(tmp)
+            history = ProjectHistory(root / "history.sqlite3")
+            servers = []
+
+            def ephemeral(host, _port, app, **opts):
+                server = make_server(host, 0, app, **opts)
+                servers.append(server)
+                return server
+
+            def request(address, route, *, data=None, headers=None):
+                request = Request(address + route, data=data, headers=headers or {})
+                try:
+                    with urlopen(request, timeout=2) as response:
+                        return response.status, response.read()
+                except HTTPError as exc:
+                    with exc:
+                        return exc.code, exc.read()
+
+            with (patch.object(web, "project_history", history),
+                  connector_listener("127.0.0.1", 5001, web.app, ephemeral)):
+                address = f"http://127.0.0.1:{servers[0].server_port}"
+                for path in ("/", "/state", "/history", "/decisions", github.TASKS):
+                    self.assertEqual(request(address, path)[0], 404)
+                    self.assertEqual(request(address, path, data=b"{}")[0], 404)
+                self.assertEqual(request(address, github.WEBHOOK)[0], 404)
+                self.assertEqual(request(address, github.WEBHOOK + "?x=1", data=b"{}")[0], 404)
+                self.assertEqual(request(address, github.WEBHOOK, data=b"{}")[0], 401)
+                self.assertEqual(request(address, slack.CALLBACK, data=b"bad")[0], 401)
+                for expected in (True, False):
+                    body, headers = github.signed(github.event())
+                    status, response = request(address, github.WEBHOOK, data=body, headers=headers)
+                    self.assertEqual(status, 202)
+                    self.assertEqual(json.loads(response), {"queued": expected})
+                self.assertEqual(len(web.app.test_client().get(github.TASKS).get_json()["tasks"]), 1)
 
     def test_issue_question_reply_and_isolated_branch_share_one_run(self):
         web = _import_webapp()
