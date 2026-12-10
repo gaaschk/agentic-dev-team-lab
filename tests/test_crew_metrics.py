@@ -99,6 +99,40 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT elapsed, queue_wait FROM model_calls ORDER BY id").fetchall(),
                              [(195, None), (195, .625), (195, None)])
 
+    def test_timing_report_separates_censored_cost_and_dispatch_from_success(self):
+        self.record(elapsed=12, queue_wait=.5, cost_usd=.02)
+        self.record(elapsed=20, queue_wait=None, cost_usd=None)
+        self.record(elapsed=40, queue_wait=1, outcome="router returned HTTP 504", cost_usd=None)
+        self.record(elapsed=240, outcome="request timed out", provider=None, model=None, cost_usd=None)
+        self.record(elapsed=5, outcome="arbitrary private error message", requested="unsafe route with whitespace",
+                    provider=None, model=None, cost_usd=.9)
+        as_recorded = self.db.read_bytes()
+        result = self.metrics.timing_report(days=7, groups=10)
+        self.assertEqual(result["attempts"], 5)
+        self.assertIsNone(result["provider_inference_seconds"])
+        verified = result["groups"][0]
+        self.assertEqual(verified["timeouts"], 1)
+        self.assertEqual(verified["successful_router_round_trip_s"], {"samples": 2, "p50": 12, "p95": 20})
+        self.assertEqual(verified["local_dispatch_wait_s"], {"samples": 2, "p50": .5, "p95": 1})
+        self.assertEqual((verified["known_cost_usd"], verified["cost_samples"]), (.02, 1))
+        self.assertNotIn("arbitrary private error", str(result))
+        self.assertNotIn("unsafe route", str(result))
+        self.assertEqual(as_recorded, self.db.read_bytes())
+        self.now += RETENTION_SECONDS
+        self.assertEqual(self.metrics.timing_report()["attempts"], 0)
+
+    def test_legacy_timing_report_does_not_guess_or_migrate(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(SCHEMA.replace(", queue_wait REAL", ""))
+            db.execute("""INSERT INTO model_calls
+                (observed_at, stage, requested, outcome, elapsed, timeout)
+                VALUES (?, 'build', 'smart-auto', 'response received', 18, 240)""", (self.now,))
+        before = self.db.read_bytes()
+        data = self.metrics.timing_report()["groups"][0]
+        self.assertEqual(data["local_dispatch_wait_s"], {"samples": 0, "p50": None, "p95": None})
+        self.assertIsNone(data["known_cost_usd"])
+        self.assertEqual(self.db.read_bytes(), before)
+
     def test_transport_observes_final_route_and_usage_without_content(self):
         def upstream(request, **_):
             response = io.StringIO(json.dumps({
