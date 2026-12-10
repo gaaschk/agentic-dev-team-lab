@@ -575,7 +575,11 @@ LAB_REVIEW_MODEL=smart-sonnet .venv/bin/python -B -m examples.reading_list.revie
 Add `--loan-regression` to either command to test the draft that was incorrectly
 treated as an already-submitted application.
 
-## Experimental feature crews (CLI preview)
+## Feature crews
+
+New browser projects use Feature Crews automatically. Choose a sample or
+write your own brief in the project composer. Existing run history and
+sequential CLI workflows are unchanged.
 
 ```sh
 python3 -B plan_release.py --feature-crews "Create a fictional loan application with draft, submission, and status lookup."
@@ -618,11 +622,12 @@ preview: no shell, execution, output files, or Git operations. The sequential wo
 
 ### Optional offline integration QA
 
-Add `--integration-checks <path.json>` to the feature-crew command or select
-**Feature crews → Advanced settings → Independent integration checks** when
+Add `--integration-checks <path.json>` to the feature-crew command or open
+**Advanced settings → Independent integration checks** when
 starting a custom brief in the web UI. Supply a trusted, host-authored JSON
 array of checks (web upload: up to 256 KiB). The web app saves the same suite
-with the run for Resume and Run again. Bundled examples use their own suites.
+with the run for Resume and Run again. Samples with bundled checks use them
+automatically. The form includes a downloadable example for the fictional loan CLI.
 Without a suite, the web result is explicitly a draft, never a verified download. Each check has a unique `name`,
 one or more feature IDs in `owners`, and an ordered array of `invocations`.
 An invocation has `entrypoint` (a relative candidate Python file), `args`,
