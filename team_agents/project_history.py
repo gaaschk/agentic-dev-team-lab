@@ -3,6 +3,7 @@ git-ignored .agents/ folder, outside every agent workspace, and is never sent
 to an agent or over the network. A retry is a new run with a new ID that links
 back to its parent; older rows and their output are never reopened or changed."""
 
+import json
 import sqlite3
 import uuid
 from contextlib import closing
@@ -11,7 +12,7 @@ from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / ".agents" / "project_history.sqlite3"
 # "rejected" is a person's deliberate "no" at an approval gate: not a failure.
-STATUSES = ("started", "running", "completed", "stopped", "failed", "rejected")
+STATUSES = ("started", "running", "completed", "stopped", "failed", "rejected", "waiting")
 FIELDS = ("id", "parent_id", "brief", "output_root", "autonomous", "auto_retry",
           "status", "run_path", "created_at", "updated_at", "workflow", "example")
 
@@ -100,3 +101,45 @@ class ProjectHistory:
             rows = db.execute(f"SELECT {', '.join(FIELDS)} FROM runs"
                               " ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
         return [self._row(values) for values in rows]
+
+    def _questions(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS decision_questions (
+            id TEXT NOT NULL, run_id TEXT NOT NULL, details TEXT NOT NULL,
+            answer TEXT, created_at TEXT NOT NULL, PRIMARY KEY (run_id, id))""")
+
+    def ask_decision(self, run_id, question_id, details):
+        with closing(self._connect()) as db, db:
+            self._questions(db)
+            db.execute("INSERT OR IGNORE INTO decision_questions VALUES (?, ?, ?, NULL, ?)",
+                       (question_id, run_id, json.dumps(details), _now()))
+
+    def decisions(self, run_id=None):
+        with closing(self._connect()) as db:
+            self._questions(db)
+            sql = """SELECT q.id, q.run_id, q.details, q.answer, r.status,
+                            substr(r.brief, 1, 200)
+                       FROM decision_questions q JOIN runs r ON q.run_id = r.id"""
+            if run_id is None:
+                rows = db.execute(sql + " WHERE r.status IN ('running', 'waiting', 'started') "
+                                  "ORDER BY q.created_at, q.rowid").fetchall()
+            else:
+                rows = db.execute(sql + " WHERE q.run_id = ? ORDER BY q.created_at, q.rowid",
+                                  (run_id,)).fetchall()
+        return [{"id": qid, "run_id": rid, "details": json.loads(details),
+                 "answer": answer, "status": status, "project": brief.splitlines()[0] if brief else ""}
+                for qid, rid, details, answer, status, brief in rows]
+
+    def answer_decision(self, run_id, question_id, answer):
+        with closing(self._connect()) as db, db:
+            self._questions(db)
+            return bool(db.execute("""
+                UPDATE decision_questions SET answer = ?
+                 WHERE run_id = ? AND id = ? AND answer IS NULL AND EXISTS (
+                    SELECT 1 FROM runs WHERE id = ? AND status IN ('running', 'waiting', 'started')
+                 )""", (answer, run_id, question_id, run_id)).rowcount)
+
+    def stop_waiting(self, run_id):
+        with closing(self._connect()) as db, db:
+            return bool(db.execute("UPDATE runs SET status = 'stopped', updated_at = ? "
+                                   "WHERE id = ? AND status = 'waiting'",
+                                   (_now(), run_id)).rowcount)

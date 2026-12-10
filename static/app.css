@@ -1245,3 +1245,19 @@ main {
   white-space:pre-wrap;
   overflow-wrap:anywhere;
 }
+
+.decision-question {
+  padding-block: 1rem;
+  border-top: 1px solid currentColor;
+}
+.decision-question textarea {
+  display: block;
+  width: 100%;
+  min-height: 5rem;
+  margin-block: .35rem .8rem;
+}
+.decision-question li {
+  overflow-wrap: anywhere;
+}
+.agent-row.status-waiting .dot { color: var(--muted); }
+.decision-question button + button { margin-inline-start: .5rem; }
