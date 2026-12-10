@@ -6,7 +6,7 @@ import unittest
 from uuid import uuid4
 
 from team_agents.run_checkpoint import RunCheckpoint
-from team_agents.verify_loan_pilot import TARGET, options, verdict, worker_environment
+from team_agents.verify_loan_pilot import TARGET, early_verdict, options, verdict, worker_environment
 
 
 class PilotProofTests(unittest.TestCase):
@@ -26,6 +26,26 @@ class PilotProofTests(unittest.TestCase):
         }, "marker")
         self.assertEqual(set(env), {"SMART_ROUTER_URL", "LAB_SERVICING_MODEL",
                                     "LAB_PRIVATE_PROOF_WORKER", "PYTHONDONTWRITEBYTECODE"})
+    def test_early_failure_keeps_stage_and_count_without_model_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            (workspace / "source.commit").write_text("1" * 40 + "\n")
+            run_id = str(uuid4())
+            cp = RunCheckpoint(workspace / "run_checkpoints.sqlite3", run_id)
+            cp.complete(cp.reserve("Verified phase", "1" * 64), {"answer": "private fixture"})
+            cp.reserve("Intake adoption", "2" * 64)
+            result = early_verdict(workspace, {
+                "run_id": run_id, "outcome": "failed", "verification": "NOT_RUN",
+                "stages": [{"name": "Intake adoption", "status": "failed"}],
+                "log": ["private fixture"],
+            })
+            self.assertFalse(result["passed"])
+            self.assertFalse(result["restart_reached"])
+            self.assertEqual(result["model_calls"], 2)
+            self.assertEqual(result["failed_stages"], ["Intake adoption"])
+            self.assertEqual(result["unfinished_attempts"], [{"stage": "Intake adoption", "status": "reserved"}])
+            self.assertNotIn("private fixture", str(result))
+
     def test_browser_pass_alone_does_not_prove_restart_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp).resolve()
