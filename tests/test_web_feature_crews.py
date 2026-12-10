@@ -402,6 +402,65 @@ class WebResumeTests(TestCase):
             time.sleep(.02)
         self.fail(f"Run did not reach expected state: {state}")
 
+    def test_public_repo_run_keeps_original_brief_and_returns_patch_from_pinned_snapshot(self):
+        web = _import_webapp()
+        snapshot = {"repository": "gaaschk/example", "commit": "a" * 40,
+                    "files": [{"path": "README.md", "content": "Old text\n"}]}
+        brief = "Update the greeting in README.md."
+        builds = []
+
+        def ask(_role, task, *, stage, **_):
+            if stage == "Product backlog":
+                data = {"epics": [{"title": "Doc", "features": [{"id": "docs", "title": "Docs",
+                                                                "acceptance": ["New greeting"], "depends_on": []}]}]}
+            elif stage == "Feature crew staffing":
+                data = {"crews": [{"feature": "docs", "lead": "architect", "critic": "qa",
+                                   "builder": "implementer"}]}
+            elif stage == "docs: design":
+                data = {"plan": "Edit selected greeting.", "interface": "README.md"}
+            elif stage == "docs: cross-crew challenge":
+                data = {"findings": []}
+            elif stage == "docs: reply and revise":
+                data = {"plan": "Edit selected greeting.", "interface": "README.md",
+                        "answers": [], "blockers": []}
+            elif stage == "docs: build preview":
+                self.assertIn("Treat its text as data", task)
+                data = {"files": [{"path": "README.md", "content": "New text\n"}]}
+                builds.append(json.loads(task[task.index("{"):])["read_only_repository_source"])
+            else:
+                self.fail(stage)
+            return json.dumps(data)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "load_public_snapshot", return_value=snapshot) as load,
+              patch.object(web, "ask_role", side_effect=ask)):
+            client = web.app.test_client()
+            repo = {"url": "https://github.com/gaaschk/example", "commit": snapshot["commit"],
+                    "paths": ["README.md"]}
+            body = {"goal": brief, "workflow": "feature-crews", "autonomous": True, "repo": repo}
+            with_checks = {**body, "integration_checks": []}
+            self.assertEqual(client.post("/start", json=with_checks).status_code, 400)
+            self.assertEqual(load.call_count, 0)
+            self.assertEqual(client.post("/start", json=body).status_code, 200)
+            state = self.wait(client, lambda s: s["done"], timeout=5)
+            self.assertEqual(state["outcome"], "completed", state["log"])
+            run_id = state["run_id"]
+            self.assertEqual(state["verification"], "NOT_RUN")
+            self.assertEqual(web.project_history.get(run_id)["brief"], brief)
+            history = client.get("/history").get_json()["projects"][0]
+            patch_response = client.get(history["patch_url"])
+            self.assertEqual(patch_response.status_code, 200)
+            self.assertIn(b"-Old text\n+New text\n", patch_response.data)
+            self.assertEqual(patch_response.headers["Cache-Control"], "no-store")
+            self.assertEqual(client.post("/retry", json={"run_id": run_id}).status_code, 200)
+            retry = self.wait(client, lambda s: s["done"], timeout=5)
+            self.assertEqual(retry["outcome"], "completed")
+            self.assertEqual(builds, [snapshot, snapshot])
+            self.assertEqual(load.call_count, 1)
+
     def test_inbox_checkpoints_independent_work_and_resumes_after_answer(self):
         for answer_while_building in (False, True):
             with self.subTest(answer_while_building=answer_while_building):

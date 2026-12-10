@@ -60,7 +60,7 @@ class ProjectHistory:
         return row
 
     def start(self, brief, output_root, autonomous=False, auto_retry=False, parent_id=None,
-              *, workflow="release", example=None, integration_checks=None):
+              *, workflow="release", example=None, integration_checks=None, repo_snapshot=None):
         """Record a fresh run and return its new ID. Pass parent_id for a retry."""
         if parent_id is not None and self.get(parent_id) is None:
             raise KeyError(parent_id)
@@ -72,7 +72,20 @@ class ProjectHistory:
                 (run_id, parent_id, brief, str(output_root), bool(autonomous),
                  bool(auto_retry), now, now, workflow, example,
                  json.dumps(integration_checks) if integration_checks is not None else None))
+            if repo_snapshot is not None:
+                self._repo_inputs(db)
+                db.execute("INSERT INTO run_repo_inputs VALUES (?, ?)", (run_id, json.dumps(repo_snapshot)))
         return run_id
+
+    def _repo_inputs(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS run_repo_inputs (
+            run_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL)""")
+
+    def repo_input(self, run_id):
+        with closing(self._connect()) as db:
+            self._repo_inputs(db)
+            row = db.execute("SELECT snapshot FROM run_repo_inputs WHERE run_id = ?", (run_id,)).fetchone()
+        return json.loads(row[0]) if row is not None else None
 
     def retry(self, run_id):
         """Start a new run with the same inputs as run_id, linked back to it."""
@@ -81,7 +94,7 @@ class ProjectHistory:
             raise KeyError(run_id)
         return self.start(old["brief"], old["output_root"], old["autonomous"],
                           old["auto_retry"], parent_id=run_id, workflow=old["workflow"], example=old["example"],
-                          integration_checks=old["integration_checks"])
+                          integration_checks=old["integration_checks"], repo_snapshot=self.repo_input(run_id))
 
     def update(self, run_id, status, run_path=None):
         """Set a run's status, and its output folder once known."""
