@@ -402,12 +402,12 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         raise
                     check_stop()
                     if isinstance(exc, LocalInferenceTimeout):
-                        emit(f"{exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
+                        emit(f"{label}: {exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
                         transport["timeout"] = TIMEOUT_RETRY_SECONDS
                     else:
                         # A gateway/connection deadline is not controlled by a
                         # longer local HTTP read timeout.
-                        emit(f"{exc} Retrying this agent once after a router or connection timeout.")
+                        emit(f"{label}: {exc} Retrying this agent once after a router or connection timeout.")
                         transport["timeout"] = MODEL_TIMEOUT_SECONDS
                 except InvalidArtifact as exc:
                     if corrected:

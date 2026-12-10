@@ -1,5 +1,6 @@
 import json
 import os
+from threading import Event
 import tempfile
 from uuid import uuid4
 from pathlib import Path
@@ -95,6 +96,25 @@ class BrowserGateTests(TestCase):
         with self.assertRaisesRegex(ValueError, "two distinct releases"):
             suite.rehearse_rollback(FILES, FILES)
 
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_recovery_drill_preserves_independent_work_and_finishes_browser_qa(self):
+        from contextlib import closing
+        import sqlite3
+        from team_agents.run_checkpoint import RunCheckpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "checkpoint.sqlite3"
+            checkpoint = RunCheckpoint(db, str(uuid4()))
+            self.simulate(True, use_browser=True, checkpoint=checkpoint, restaff=True, inject_timeout=True)
+            with closing(sqlite3.connect(db)) as connection:
+                rows = connection.execute("SELECT COUNT(*) FROM crew_calls WHERE stage = ?", ("intake: design",))
+                self.assertEqual(rows.fetchone(), (2,))
+                rows = connection.execute("SELECT COUNT(*) FROM crew_calls WHERE stage = ?", ("funding: design",))
+                self.assertEqual(rows.fetchone(), (1,))
+            self.assertEqual([e["status"] for e in checkpoint.handoff_events()
+                              if e["id"].startswith("handoff:")],
+                             ["open", "revised", "reopened", "revised", "verified"])
+
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
 
@@ -157,14 +177,26 @@ class BrowserGateTests(TestCase):
 
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
                  broken_web=False, missing_app=False, restaff=False,
-                 repair_ranks=None, expected_qa="PASS"):
+                 repair_ranks=None, expected_qa="PASS", inject_timeout=False):
         suite = LoanBrowserSuite()
         events, board, assignments = [], [], {}
+        emitted, intake_deadlines = [], []
+        funding_finished = Event()
+
+        def progress(stage, status, _):
+            if stage == "funding: design" and status == "done":
+                funding_finished.set()
         def assign(label, role, _profile):
             assignments[label] = role
 
         def decide(_, task, *, stage, **kwargs):
             events.append(stage)
+            if inject_timeout and stage == "intake: design":
+                from plan_release import LocalInferenceTimeout
+                intake_deadlines.append(kwargs["timeout"])
+                if len(intake_deadlines) == 1:
+                    self.assertTrue(funding_finished.wait(5), "Independent Funding design did not finish.")
+                    raise LocalInferenceTimeout("Injected local read timeout.")
             if (replay and " handoff" in stage
                     and not (replay == "interrupted" and stage.endswith(" after repair"))):
                 self.fail(f"Checkpoint should reuse the completed handoff call: {stage}")
@@ -237,6 +269,8 @@ class BrowserGateTests(TestCase):
 
         def post(item):
             board.append(item)
+            if inject_timeout and item["id"].startswith("handoff:"):
+                checkpoint.record_handoff(item)
             if record:
                 record(item)
 
@@ -258,8 +292,8 @@ class BrowserGateTests(TestCase):
                 self.assertIn("funding: build preview", events)
             elif accept:
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                             emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
-                             adaptive_staffing=restaff, assignment=assign)
+                             emit=emitted.append, board=post, ask_operator=ask, checkpoint=checkpoint,
+                             adaptive_staffing=restaff, assignment=assign, progress=progress)
                 self.assertEqual(result["verification"], expected_qa, result["integration_evidence"])
                 if repair_ranks:
                     self.assertEqual(runner.call_count, 3 if expected_qa == "PASS" else 2)
@@ -281,6 +315,12 @@ class BrowserGateTests(TestCase):
         self.assertEqual([item["status"] for item in board if item["id"].startswith("handoff:")],
                          (["open", "revised", "reopened", "revised", "verified"] if restaff
                           else ["open", "revised", "verified" if accept else "reopened"]))
+        if inject_timeout:
+            from workflows.feature_crews import MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS
+            self.assertEqual(intake_deadlines, [MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS])
+            self.assertEqual(events.count("funding: design"), 1)
+            self.assertTrue(any("intake: design: Injected local read timeout." in line
+                                and "Retrying this agent once" in line for line in emitted), emitted)
         if broken_web:
             self.assertEqual([item["status"] for item in board if item["id"] == "acceptance:web"],
                              ["open", "revised", "verified"])
