@@ -54,9 +54,11 @@ class CrewMetrics:
         self.path = Path(path)
         self.clock = clock
 
-    def _connect(self):
+    def _connect(self, *, read_only=False):
         if self.path.is_symlink() or self.path.parent.is_symlink():
             raise ValueError("Metrics must stay in the host workspace.")
+        if read_only:
+            return sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)
         db = sqlite3.connect(self.path, timeout=2)
         try:
             db.execute(SCHEMA)
@@ -90,7 +92,7 @@ class CrewMetrics:
     def recommend(self, stage, requested, default, *, ceiling=360):
         if not self.path.exists():
             return None
-        with closing(self._connect()) as db:
+        with closing(self._connect(read_only=True)) as db:
             rows = db.execute("""SELECT provider, model, outcome, elapsed FROM model_calls
                 WHERE stage = ? AND requested = ? AND observed_at >= ?
                 ORDER BY id DESC LIMIT ?""",

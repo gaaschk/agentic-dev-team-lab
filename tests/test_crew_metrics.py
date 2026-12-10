@@ -60,7 +60,8 @@ class MetricsTests(unittest.TestCase):
     def test_ops_proposal_targets_only_validated_policy_and_never_applies_it(self):
         from team_agents.ops_proposal import propose
         from team_agents.recovery_policy import cap_from_text, POLICY_PATH
-        baseline = POLICY_PATH.read_text(encoding="utf-8")
+        installed_policy = POLICY_PATH.read_text(encoding="utf-8")
+        baseline = '{\n  "version": 1,\n  "adaptive_timeout_cap_seconds": 360\n}\n'
         self.assertIsNone(propose(self.metrics, "web: build preview", "smart-auto", baseline))
         for _ in range(20):
             self.record(elapsed=350)
@@ -68,7 +69,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(report["evidence"]["timeout"], 448)
         self.assertIn("+++ b/config/crew_recovery.json", report["patch"])
         self.assertIn('+  "adaptive_timeout_cap_seconds": 448', report["patch"])
-        self.assertEqual(POLICY_PATH.read_text(encoding="utf-8"), baseline)
+        self.assertEqual(POLICY_PATH.read_text(encoding="utf-8"), installed_policy)
         with self.assertRaises(ValueError):
             cap_from_text('{"version": 1, "adaptive_timeout_cap_seconds": 601}')
 
@@ -89,6 +90,9 @@ class MetricsTests(unittest.TestCase):
             db.execute("""INSERT INTO model_calls
                 (observed_at, stage, requested, outcome, elapsed, timeout)
                 VALUES (?, 'build', 'smart-auto', 'response received', 195, 240)""", (self.now,))
+        self.assertIsNone(self.metrics.recommend("web: build preview", "smart-auto", 240))
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            self.assertNotIn("queue_wait", [row[1] for row in db.execute("PRAGMA table_info(model_calls)")])
         self.record(queue_wait=.625)
         self.record()
         with contextlib.closing(sqlite3.connect(self.db)) as db:
