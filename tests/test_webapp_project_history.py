@@ -84,6 +84,34 @@ class ProjectHistoryWebTests(TestCase):
                                      ["open", "revised", "verified", "open"])
                     self.assertNotIn("input_digest", board[0])
 
+    def test_saved_templates_are_reusable_without_leaking_authority_or_starting_runs(self):
+        web = _import_webapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            history = ProjectHistory(Path(tmp) / "history.db")
+            run_id = history.start("Keep my original brief.", "", autonomous=True, workflow="feature-crews",
+                                   repo_snapshot={"private_test_data": "do not copy"})
+            history.update(run_id, "completed")
+            with (patch.object(web, "project_history", history),
+                  patch.object(web, "run_state", {"io": None}),
+                  patch.object(web, "start_run") as launch):
+                client = web.app.test_client()
+                self.assertEqual(client.get("/templates").get_json()["templates"], [])
+                saved = client.post("/templates", json={"run_id": run_id, "name": "Reference workflow"})
+                self.assertEqual(saved.status_code, 201)
+                key = saved.get_json()["id"]
+                self.assertEqual(client.get("/templates").get_json()["templates"],
+                                 [{"id": key, "name": "Reference workflow"}])
+                template = client.get("/templates/" + key)
+                self.assertEqual(template.headers["Cache-Control"], "no-store")
+                self.assertEqual(template.get_json(),
+                                 {"name": "Reference workflow", "brief": "Keep my original brief.",
+                                  "example": None, "integration_checks": None})
+                self.assertEqual(client.post("/templates", json={"run_id": run_id,
+                                                                 "name": "reference workflow"}).status_code, 400)
+                self.assertEqual(client.get(f"/templates/{uuid4()}").status_code, 404)
+                self.assertEqual(history.get(run_id)["status"], "completed")
+                launch.assert_not_called()
+
     def test_start_revises_then_retry_creates_a_separate_run(self):
         web = _import_webapp()
         brief = "Keep this original request."

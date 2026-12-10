@@ -950,6 +950,11 @@ PAGE = """
               </optgroup></select>
             </label>
           </div>
+          <div class="brief-source">
+            <label for="saved-template">Saved template</label>
+            <select id="saved-template"><option value="">Choose a saved template</option></select>
+            <p class="hint" id="template-note" role="status" hidden></p>
+          </div>
           <p class="brief-note hint" id="brief-note" role="status" hidden></p>
           <label class="sr-only" for="goal">Project brief</label>
           <textarea id="goal" placeholder="What should your software do, and who is it for?&#10;&#10;Describe the problem, the outcome you want, and anything the team should keep in mind."></textarea>
@@ -1090,8 +1095,62 @@ function updateBriefForm() {
     ? 'Read-only sample. Its integration checks run automatically.'
     : 'Read-only sample. No bundled checks; the result will be a draft.');
 }
-briefSelect.addEventListener('change', updateBriefForm);
+const templateSelect = document.getElementById('saved-template');
+const templateNote = document.getElementById('template-note');
+let templateChecks;
+
+async function refreshTemplates() {
+  try {
+    const response = await fetch('/templates', {cache: 'no-store'});
+    if (!response.ok) return;
+    const {templates} = await response.json();
+    const previous = templateSelect.value;
+    templateSelect.replaceChildren(new Option('Choose a saved template', ''),
+      ...templates.map(template => new Option(template.name, template.id)));
+    templateSelect.value = previous;
+  } catch { /* Saving or loading a template does not block custom projects. */ }
+}
+
+templateSelect.addEventListener('change', async () => {
+  const id = templateSelect.value;
+  templateChecks = undefined;
+  templateNote.hidden = true;
+  if (!id) return;
+  try {
+    const response = await fetch('/templates/' + encodeURIComponent(id), {cache: 'no-store'});
+    if (!response.ok) throw new Error();
+    const template = await response.json();
+    if (templateSelect.value !== id) return;
+    briefSelect.value = template.example || '';
+    updateBriefForm();
+    if (!template.example) {
+      briefInput.value = template.brief;
+      customBrief = template.brief;
+      templateChecks = template.integration_checks;
+    }
+    document.getElementById('autonomous').checked = false;
+    document.getElementById('integration-checks').value = '';
+    for (const field of ['repo-url', 'repo-commit', 'repo-files']) {
+      document.getElementById(field).value = '';
+    }
+    templateNote.textContent = templateChecks
+      ? 'Loaded template and saved offline checks. Review the brief before starting.'
+      : 'Loaded template. Review the brief before starting.';
+    templateNote.hidden = false;
+  } catch {
+    if (templateSelect.value !== id) return;
+    templateNote.textContent = 'Could not load this template.';
+    templateNote.hidden = false;
+  }
+});
+briefSelect.addEventListener('change', () => {
+  templateSelect.value = '';
+  templateChecks = undefined;
+  templateNote.hidden = true;
+  updateBriefForm();
+});
 updateBriefForm();
+refreshTemplates();
 const workspaceViews = [...document.querySelectorAll('[data-workspace-view]')];
 let workspaceView;
 const viewScroll = new Map();
@@ -1178,7 +1237,7 @@ async function startRun() {
     return;
   }
   startButton().dataset.warned = '';
-  let integration_checks;
+  let integration_checks = !example && templateSelect.value ? templateChecks : undefined;
   const url = document.getElementById('repo-url').value.trim();
   const repo = url ? {url, commit: document.getElementById('repo-commit').value.trim(),
     paths: document.getElementById('repo-files').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean)}
@@ -1704,6 +1763,26 @@ async function loadHistory() {
       viewBrief.textContent = 'View brief (new tab)';
       actions.append(viewBrief);
       if (project.workflow === 'feature-crews') {
+        const saveTemplate = document.createElement('button');
+        saveTemplate.type = 'button';
+        saveTemplate.textContent = 'Save as template';
+        saveTemplate.onclick = async () => {
+          const name = window.prompt('Template name');
+          if (!name?.trim()) return;
+          const feedback = document.getElementById('history-feedback');
+          try {
+            const response = await fetch('/templates', {method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({run_id: project.id, name: name.trim()})});
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'Could not save the template.');
+            feedback.textContent = 'Template saved. Choose it in New project.';
+            refreshTemplates();
+          } catch (error) {
+            feedback.textContent = error.message;
+          }
+        };
+        actions.append(saveTemplate);
         const viewHandoffs = document.createElement('a');
         viewHandoffs.href = '/runs/' + encodeURIComponent(project.id) + '/handoffs';
         viewHandoffs.target = '_blank';
@@ -2048,6 +2127,41 @@ def start():
                                record=True, workflow=workflow, example=example,
                                integration_checks=integration_checks, repo_snapshot=snapshot)
     return jsonify(ok=started, error=error), (200 if started else 409)
+
+
+@app.route("/templates", methods=["GET", "POST"])
+def templates():
+    if request.method == "GET":
+        try:
+            return jsonify(templates=project_history.templates()), 200, {"Cache-Control": "no-store"}
+        except (OSError, sqlite3.Error):
+            return jsonify(error="Could not load project templates."), 503
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error="Choose a saved project and a template name."), 400
+    name, run_id = body.get("name"), body.get("run_id")
+    if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 80
+            or any(ord(c) < 32 for c in name)):
+        return jsonify(error="Enter a template name of 1 to 80 characters."), 400
+    try:
+        run_key(run_id)
+        template_id = project_history.save_template(run_id, name.strip())
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except (OSError, sqlite3.Error):
+        return jsonify(error="Could not save the template."), 503
+    return jsonify(id=template_id), 201
+
+
+@app.get("/templates/<uuid:template_id>")
+def get_template(template_id):
+    try:
+        template = project_history.template(template_id)
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(error="Could not load this template."), 503
+    if template is None:
+        return jsonify(error="Template not found."), 404
+    return jsonify(template), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/history")

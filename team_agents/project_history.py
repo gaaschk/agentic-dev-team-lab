@@ -196,6 +196,44 @@ class ProjectHistory:
                       (status IN ('running', 'started') AND json_extract(details, '$.triage_version') >= ?))
                  )""", (answer, run_id, question_id, run_id, DECISION_TRIAGE_VERSION)).rowcount)
 
+    def _templates(self, db):
+        db.execute("""CREATE TABLE IF NOT EXISTS project_templates (
+            id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE NOT NULL,
+            body TEXT NOT NULL, created_at TEXT NOT NULL)""")
+
+    def save_template(self, run_id, name):
+        project = self.get(run_id)
+        if not project or project["workflow"] != "feature-crews":
+            raise ValueError("Only a saved Feature Crews project can become a template.")
+        snapshot = {key: project[key] for key in ("brief", "example", "integration_checks")}
+        encoded = json.dumps(snapshot, ensure_ascii=False)
+        if len(encoded.encode()) > 320 * 1024:
+            raise ValueError("The template is too large.")
+        template_id = str(uuid.uuid4())
+        with closing(self._connect()) as db, db:
+            self._templates(db)
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT COUNT(*) FROM project_templates").fetchone()[0] >= 40:
+                raise ValueError("The template library is full.")
+            try:
+                db.execute("INSERT INTO project_templates VALUES (?, ?, ?, ?)",
+                           (template_id, name, encoded, _now()))
+            except sqlite3.IntegrityError:
+                raise ValueError("A template with this name already exists.") from None
+        return template_id
+
+    def templates(self):
+        with closing(self._connect()) as db:
+            self._templates(db)
+            return [{"id": template_id, "name": name} for template_id, name in
+                    db.execute("SELECT id, name FROM project_templates ORDER BY name COLLATE NOCASE")]
+
+    def template(self, template_id):
+        with closing(self._connect()) as db:
+            self._templates(db)
+            row = db.execute("SELECT name, body FROM project_templates WHERE id = ?", (str(template_id),)).fetchone()
+        return {"name": row[0], **json.loads(row[1])} if row else None
+
     def stop_waiting(self, run_id):
         with closing(self._connect()) as db, db:
             return bool(db.execute("UPDATE runs SET status = 'stopped', updated_at = ? "

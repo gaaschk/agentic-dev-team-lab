@@ -771,6 +771,15 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Reuse a project template
+
+In **History**, choose **Save as template** on a Feature Crews run and give it a
+name. In **New project**, choose the saved template to load the brief and any
+trusted bundled or previously supplied offline checks. Review the brief and
+start the run explicitly. The PM still staffs from the shared roster each time.
+Templates do not copy repository snapshots, output folders, credentials,
+saved approvals or autonomous mode.
+
 ### Draft a change to an existing public GitHub project
 
 In **New project**, write a brief and open **Work on an existing public GitHub
