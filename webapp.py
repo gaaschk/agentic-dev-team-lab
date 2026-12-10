@@ -39,6 +39,8 @@ from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
 from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.repo_input import RepoInputError, draft_patch, load_public_snapshot
+from team_agents.github_tasks import (MAX_BODY as MAX_WEBHOOK_BODY, DeliveryRejected, GithubTaskQueue,
+                                      validate_delivery, webhook_config)
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
@@ -968,6 +970,11 @@ PAGE = """
             <label for="repo-files">Selected file paths, one per line</label>
             <textarea id="repo-files" rows="3" spellcheck="false"></textarea>
           </details>
+          <details class="advanced-settings" id="github-task-list" hidden>
+            <summary>Queued GitHub tasks</summary>
+            <p class="hint">Signed labeled issues only. Nothing starts automatically.</p>
+            <ul id="github-tasks"></ul>
+          </details>
           <div class="composer-bottom">
             <label class="autonomy-option" for="autonomous"><input type="checkbox" id="autonomous"><span><strong>Run autonomously</strong><span>Skip project approval prompts. Configured checks still run.</span></span></label>
             <p id="start-error" role="alert" hidden></p>
@@ -1151,6 +1158,34 @@ briefSelect.addEventListener('change', () => {
 });
 updateBriefForm();
 refreshTemplates();
+
+async function refreshGithubTasks() {
+  try {
+    const response = await fetch('/connectors/github/tasks', {cache: 'no-store'});
+    if (!response.ok) return;
+    const {enabled, tasks} = await response.json();
+    document.getElementById('github-task-list').hidden = !enabled;
+    const list = document.getElementById('github-tasks');
+    list.replaceChildren();
+    if (enabled && !tasks.length) {
+      const row = document.createElement('li');
+      row.textContent = 'No labeled issues queued yet.';
+      list.append(row);
+    }
+    for (const task of tasks) {
+      const row = document.createElement('li');
+      const link = document.createElement('a');
+      link.textContent = '#' + task.number + ' ' + task.title;
+      link.href = task.url;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      row.append(link);
+      list.append(row);
+    }
+  } catch { /* No task queue is required to start a project. */ }
+}
+
+refreshGithubTasks();
 const workspaceViews = [...document.querySelectorAll('[data-workspace-view]')];
 let workspaceView;
 const viewScroll = new Map();
@@ -2127,6 +2162,43 @@ def start():
                                record=True, workflow=workflow, example=example,
                                integration_checks=integration_checks, repo_snapshot=snapshot)
     return jsonify(ok=started, error=error), (200 if started else 409)
+
+
+def github_task_queue():
+    return GithubTaskQueue(project_history.path.parent / "github_tasks.sqlite3")
+
+
+@app.post("/connectors/github/webhook")
+def github_webhook():
+    config = webhook_config(os.environ)
+    if config is None:
+        return jsonify(error="Not found."), 404
+    if request.content_length is None or request.content_length > MAX_WEBHOOK_BODY:
+        return jsonify(error="Invalid webhook length."), 413
+    body = request.stream.read(MAX_WEBHOOK_BODY + 1)
+    if len(body) > MAX_WEBHOOK_BODY:
+        return jsonify(error="Webhook body too large."), 413
+    try:
+        task = validate_delivery(body, request.headers, config)
+    except DeliveryRejected:
+        return jsonify(error="GitHub delivery rejected."), 401
+    if task is None:
+        return jsonify(queued=False), 202
+    try:
+        inserted = github_task_queue().enqueue(task)
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(error="Could not retain the GitHub task."), 503
+    return jsonify(queued=inserted), 202
+
+
+@app.get("/connectors/github/tasks")
+def github_tasks():
+    config = webhook_config(os.environ)
+    try:
+        items = github_task_queue().recent(config[0]) if config is not None else []
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(error="Could not load GitHub tasks."), 503
+    return jsonify(enabled=config is not None, tasks=items), 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/templates", methods=["GET", "POST"])
