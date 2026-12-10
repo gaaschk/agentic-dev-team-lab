@@ -887,6 +887,12 @@ inference time. Model selection, the persisted call budget, and the existing
 bounded retry and Stop controls are unchanged. At most 5,000 samples from the
 last 30 days are retained.
 
+A trusted operator can set `LAB_CREW_WORKERS` to 1–6 in a private service
+config to measure a different local dispatch limit. The default is 3. This
+controls independent tasks within **one** project, not simultaneous projects
+in the same instance. It does not increase the run's model-call budget or
+allow a dependent task to begin before its handoff passes.
+
 ### Inspect measured model-call timing
 
 ```sh

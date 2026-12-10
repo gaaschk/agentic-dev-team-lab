@@ -204,6 +204,12 @@ def main(argv=None):
         os.environ.update(settings)
         # Running a script normally puts scripts/, not the checkout root, on sys.path.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from team_agents.crew_limits import worker_limit
+
+        try:
+            worker_limit(environment)
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from None
         separate = bool(instance and not args.check)
         with (private_permissions() if separate else nullcontext(),
               exclusive_instance(instance) if separate else nullcontext()):

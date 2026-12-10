@@ -1,6 +1,7 @@
 """Opt-in feature crews. Exchange evidence in bounded rounds before previewing code."""
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import partial
 import hashlib
 from itertools import count
 import json
@@ -10,6 +11,7 @@ from time import monotonic
 import unicodedata
 
 from team_agents.run_checkpoint import digest as checkpoint_digest
+from team_agents.crew_limits import DEFAULT_WORKERS, worker_limit
 from team_agents.crew_metrics import CREW_QUEUE_WAIT
 from team_agents.crew_workspace import CrewWorkspaces
 from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
@@ -160,12 +162,12 @@ def _submit_crew(pool, action, *args):
     return pool.submit(run_action)
 
 
-def _pipeline(owners, answer, waits, recheck, on_answer):
+def _pipeline(owners, answer, waits, recheck, on_answer, *, workers=DEFAULT_WORKERS):
     """Owners answer in parallel. Each requester rechecks as soon as the owners it
     asked have answered, so a slow, unrelated owner never holds it up. A recheck's
     input is fixed by its own owners' answers, never by timing."""
     replies, rechecks = {}, {}
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {_submit_crew(pool, answer, f): ("answer", f) for f in owners}
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -275,8 +277,8 @@ def _check_staffing(staffing, ids, roster):
             raise InvalidArtifact(f"{feature}: choose a critic distinct from its design lead and builder.")
 
 
-def _parallel(items, action):
-    with ThreadPoolExecutor(max_workers=3) as pool:
+def _parallel(items, action, *, workers=DEFAULT_WORKERS):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [(item, _submit_crew(pool, action, item)) for item in items]
         return {item: job.result() for item, job in jobs}
 
@@ -310,6 +312,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     assignment receives a task label, roster ID, and the assigned profile.
     orchestrator_task marks work performed without an agent."""
     roster = load_profiles() if roster is None else roster
+    workers = worker_limit()
+    parallel = partial(_parallel, workers=workers)
+    pipeline = partial(_pipeline, workers=workers)
 
     def post(item_id, kind, requester, owner, text, status, revision, **identity):
         board({"id": item_id, "kind": kind, "requester": requester, "owner": owner,
@@ -527,19 +532,19 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
          **{seat: crews[f["id"]][seat] for seat in ("lead", "critic", "builder")}}
         for f in wave]} for number, wave in enumerate(waves, 1)]
     orchestrator_task("Feature dependencies and build waves")
-    report("Feature dependencies and build waves", {"waves": timeline, "max_parallel_builds": 3})
+    report("Feature dependencies and build waves", {"waves": timeline, "max_parallel_builds": workers})
     for f in ids:
         builder = crews[f]["builder"]
         assignment(f"{f}: build preview", builder, roster[builder])
         progress(f"{f}: build preview", "pending", None)
-    initial = _parallel(ids, lambda f: call(
+    initial = parallel(ids, lambda f: call(
         crews[f]["lead"], f"{f}: design", "Propose a plan and public interface. "
         "Identify integration assumptions and reserve distinct files.", {
             "feature": by_id[f], "backlog": backlog, **brief_context}, PROPOSAL))
 
     # Each critic sees peer proposals, and findings go directly to the owning crew.
     critique_schema = obj(findings=array(obj(target={**STR, "enum": ids}, concern=STR)))
-    critiques = _parallel(ids, lambda f: call(
+    critiques = parallel(ids, lambda f: call(
         crews[f]["critic"], f"{f}: cross-crew challenge",
         "Challenge your feature and peer designs for concrete interface, ownership or acceptance "
         "conflicts within the brief's scope. For target, use the exact feature ID of the crew that "
@@ -733,7 +738,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             design_request(item, requester, status, number, agreed)
         return progress_made
 
-    first_replies = _parallel(ids, resolve)
+    first_replies = parallel(ids, resolve)
     for f in ids:
         revise(f, initial[f], first_replies[f])
     agreed, shared, exchanges = first_replies.copy(), {}, []
@@ -785,7 +790,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 obj(verified=array({**STR, "enum": [item["finding_id"] for item in mine[f]]}),
                     requests=peer_requests(f)))
 
-        owner_replies, rechecks = _pipeline(
+        owner_replies, rechecks = pipeline(
             owners, lambda f: resolve(f, phase=f"answer crew requests {number}",
                                       messages=incoming[f], peer_designs=before),
             {f: {item["target"] for item in mine[f]} for f in mine}, recheck, answered)
@@ -815,7 +820,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     if pinned_contract:
         emit("Adopting the host-pinned example interface contract; no cross-crew approval is needed.")
         shared = {"shared_contract": list(pinned_contract)}
-        agreed.update(_parallel(ids, lambda f: resolve(
+        agreed.update(parallel(ids, lambda f: resolve(
             f, phase="adopt pinned sample contract", contract=shared["shared_contract"],
             peer_designs=agreed, collect_blockers=True)))
     elif reconciliation_note or any(blocked(d) for d in agreed.values()):
@@ -878,7 +883,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         before_adoption = agreed
         allow_amendment = explicit or bool(reconciliation_note) or bool(ask_operator)
         if not waiting:
-            agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
+            agreed = parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
                 contract=decisions, peer_designs=before_adoption, collect_blockers=allow_amendment))
         def blocker_keys(by_feature):
             return {(feature, " ".join(issue.casefold().split()).rstrip("."))
@@ -928,7 +933,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             # own design for blockers; these are drafts, not wider authority.
             adoption_drafts = {f: agreed[f] if f not in adoption_blockers else adoption_drafts[f]
                                for f in ids}
-            agreed = _parallel(ids, lambda f: resolve(f, phase=f"adopt amended contract{suffix}",
+            agreed = parallel(ids, lambda f: resolve(f, phase=f"adopt amended contract{suffix}",
                 contract=decisions, peer_designs=adoption_drafts, collect_blockers=True))
             next_blockers = blocker_keys({f: blocked(r) for f, r in agreed.items() if blocked(r)})
             resolved = current_blockers - next_blockers
@@ -1059,7 +1064,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             recheck = [f for f in ids if f not in unavailable and
                        (revised_contract != old_contract or f in original_gaps or blocked(agreed[f]))]
             drafts = {f: agreed[f] if not blocked(agreed[f]) else adoption_drafts[f] for f in ids}
-            agreed.update(_parallel(recheck, lambda f: resolve(
+            agreed.update(parallel(recheck, lambda f: resolve(
                 f, phase="adopt corrected contract", contract=revised_contract,
                 peer_designs=drafts, collect_blockers=True)))
             still_blocked = [f for f in ids if f not in unavailable and blocked(agreed[f])]
@@ -1096,7 +1101,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     repaired_contract = [*revised_contract, *additions]
                     shared = {"shared_contract": repaired_contract}
                     repair_drafts = {f: agreed[f] if not blocked(agreed[f]) else drafts[f] for f in ids}
-                    agreed.update(_parallel([f for f in ids if f not in unavailable], lambda f: resolve(
+                    agreed.update(parallel([f for f in ids if f not in unavailable], lambda f: resolve(
                         f, phase="adopt repaired contract", contract=repaired_contract,
                         peer_designs=repair_drafts, collect_blockers=True)))
                     still_blocked = [f for f in ids if f not in unavailable and blocked(agreed[f])]
@@ -1376,7 +1381,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             artifact_failures[f["id"]] = "A required dependency did not deliver its files."
             label = f"{f['id']}: build preview"
             progress(label, "deferred", "Build deferred: " + artifact_failures[f["id"]])
-        for f, result in _parallel([f["id"] for f in wave if f["id"] in ready_designs
+        for f, result in parallel([f["id"] for f in wave if f["id"] in ready_designs
                                     and f["id"] not in artifact_failures], build_preview).items():
             if "delivery_error" in result:
                 artifact_failures[f] = result["delivery_error"]
@@ -1453,7 +1458,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                      any(f in check["owners"] and p in check["owners"] for check in observed))}},
                 obj(files=FILES, requests=peer_requests(f))))
 
-        repairs = _parallel(owners, repair)
+        repairs = parallel(owners, repair)
         for f in owners:
             proposals[f] = publish(f, repairs[f])
             for check in failed:
@@ -1512,7 +1517,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     obj(verified=array({**STR, "enum": [i["finding_id"] for i in mine[s]]}),
                         requests=peer_requests(s)))
 
-            replies, rechecks = _pipeline([t for t in ids if incoming[t]], answer,
+            replies, rechecks = pipeline([t for t in ids if incoming[t]], answer,
                                           {s: {i["target"] for i in mine[s]} for s in mine},
                                           recheck, answered)
             for t, reply in replies.items():
