@@ -64,4 +64,16 @@ class GithubTaskTests(unittest.TestCase):
                              {"enabled": True, "tasks": [{"number": 42, "title": "Refine the greeting",
                                                           "url": "https://github.com/gaaschk/project/issues/42"}]})
             start.assert_not_called()
+            repo = {"url": "https://github.com/gaaschk/project", "commit": "a" * 40,
+                    "paths": ["README.md"], "issue_number": 42}
+            snapshot = {"repository": "gaaschk/project", "commit": "a" * 40, "files": []}
+            with patch.object(web, "load_public_snapshot", return_value=snapshot) as reader:
+                start.return_value = (True, None)
+                good = {"goal": "Review the greeting independently.", "workflow": "feature-crews", "repo": repo}
+                bad = {**good, "repo": {**repo, "issue_number": 19}}
+                self.assertEqual(client.post("/start", json=bad).status_code, 400)
+                reader.assert_not_called()
+                self.assertEqual(client.post("/start", json=good).status_code, 200)
+                self.assertEqual(start.call_args.kwargs["repo_snapshot"]["issue_number"], 42)
+                self.assertEqual(start.call_args.args[0], "Review the greeting independently.")
 
