@@ -335,14 +335,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return result, reservation
 
     def call(role, label, instructions, payload, schema=None, *, validate=None,
-             validation_version="peer-answer-coverage-v1"):
+             validation_version="peer-answer-coverage-v1", reuse_completed=True):
         check_stop()
         assignment(label, role, roster[role])
         request = model_request(role, label, instructions, payload, schema)
         # Revalidate old schema-only checkpoints before reuse.
         key = _digest(request if validate is None else (validation_version, request))
-        saved = checkpoint.completed(label, key) if checkpoint else None
-        if checkpoint and saved is None:
+        saved = checkpoint.completed(label, key) if checkpoint and reuse_completed else None
+        if checkpoint and reuse_completed and saved is None:
             # The old prompt limits are part of the saved request digest.
             # Reconstruct each prior contract and validate the saved artifact again.
             legacy_keys = [_digest(request)] if validate is not None else []
@@ -958,6 +958,43 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 f, phase="adopt corrected contract", contract=revised_contract,
                 peer_designs=drafts, collect_blockers=True)))
             still_blocked = [f for f in ids if f not in unavailable and blocked(agreed[f])]
+            if still_blocked:
+                # The PM's triage can miss a material interface even when it
+                # correctly decides not to ask the owner. Feed back the concrete
+                # post-adoption blockers instead of retrying the same contract.
+                gaps = {f: blocked(agreed[f]) for f in still_blocked}
+                repair = call(default_agent("team_plan", roster), "Repair corrected shared contract",
+                    "Address the exact post-adoption blockers with the smallest additive decisions. "
+                    "For each missing cross-crew interface name the producer and consumer, the "
+                    "authoritative stored value or operation, how it is written and read, and "
+                    "what its values mean. Use the crew drafts as evidence, not requirements. "
+                    "Do not defer the choice or ask a crew to invent another owner's interface. "
+                    "Return only new decisions that are compatible with the original brief, "
+                    "prior owner decisions, and the entire existing contract. Do not change "
+                    "scope, authority, ownership, or acceptance checks. Report blockers if no "
+                    "compatible addition is possible.",
+                    {"original_brief": goal, **operator_context, "backlog": backlog,
+                     "shared_contract": revised_contract, "adoption_blockers": gaps,
+                     "crew_designs": design_context({
+                         f: agreed[f] if not blocked(agreed[f]) else drafts[f]
+                         for f in ids if f not in unavailable})}, SHARED_CONTRACT,
+                    # An unadopted repair is provisional, even across Resume.
+                    reuse_completed=False)
+                existing = blocker_keys({"contract": revised_contract})
+                additions = []
+                for decision in repair["decisions"]:
+                    key, = blocker_keys({"contract": [decision]})
+                    if key not in existing:
+                        additions.append(decision)
+                        existing.add(key)
+                if additions and not repair["blockers"]:
+                    repaired_contract = [*revised_contract, *additions]
+                    shared = {"shared_contract": repaired_contract}
+                    repair_drafts = {f: agreed[f] if not blocked(agreed[f]) else drafts[f] for f in ids}
+                    agreed.update(_parallel([f for f in ids if f not in unavailable], lambda f: resolve(
+                        f, phase="adopt repaired contract", contract=repaired_contract,
+                        peer_designs=repair_drafts, collect_blockers=True)))
+                    still_blocked = [f for f in ids if f not in unavailable and blocked(agreed[f])]
             if still_blocked:
                 reconciliation_error = ("Crews could not adopt the corrected contract for "
                                         + ", ".join(still_blocked)
