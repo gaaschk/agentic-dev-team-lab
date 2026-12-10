@@ -81,17 +81,54 @@ def verify(report):
                 "scope": "Isolated policy validator and crew metrics regression. Not applied or published."}
 
 
+def pr_draft(report):
+    """Render a fixed, copyable PR handoff after isolated verification succeeds."""
+    result = verify(report)
+    patch = report["patch"]
+    evidence = report["evidence"]
+    base = result["base_commit"]
+    patch_digest = hashlib.sha256(patch.encode()).hexdigest()
+    # Only bounded aggregates go in publishable prose. Route/model names and
+    # raw metrics stay in the operator's local report.
+    return {
+        "title": report["summary"].removesuffix("."),
+        "body": (
+            f"## Proposed change\n{report['summary']} Only `{POLICY_RELATIVE}` changes.\n\n"
+            f"## Evidence\n{evidence['stage_family'].capitalize()} stage: "
+            f"{evidence['samples']} verified successful calls; measured p95 {evidence['p95']}s. "
+            "This adjusts the adaptive ceiling, not the default timeout.\n\n"
+            f"## Verification\nIsolated policy validator and crew metrics regression passed against "
+            f"`{base}`.\n\n"
+            "## Review and rollback\nApply on a separate branch from the tested base. If the base "
+            "changes, regenerate and verify the draft. To roll back after merging, revert the policy "
+            "commit. This command does not apply, publish, or deploy the proposal."
+        ),
+        "patch": patch,
+        "base_commit": base,
+        "patch_sha256": patch_digest,
+        "base_policy_sha256": report["base_policy_sha256"],
+        "proposed_policy_sha256": result["policy_sha256"],
+        "verification_command": report["verification_command"],
+    }
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metrics", type=Path, required=True, help="Local, host-owned crew metrics database")
     parser.add_argument("--stage", required=True, help="Run stage to inspect")
     parser.add_argument("--route", required=True, help="Requested Smart Router route")
-    parser.add_argument("--verify", action="store_true", help="Test the exact patch in a disposable HEAD snapshot")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="Test the exact patch in a disposable HEAD snapshot")
+    mode.add_argument("--pr-draft", action="store_true",
+                      help="Verify the patch and emit separate PR prose and patch fields; do not publish")
     args = parser.parse_args()
     try:
         baseline = POLICY_PATH.read_text(encoding="utf-8")
         report = propose(CrewMetrics(args.metrics), args.stage, args.route, baseline)
-        if args.verify and report:
+        if report and args.pr_draft:
+            report = pr_draft(report)
+        elif report and args.verify:
             report["verification"] = verify(report)
     except (OSError, ValueError, sqlite3.Error, tarfile.TarError) as exc:
         parser.exit(2, f"Could not prepare review bundle: {exc}\n")
