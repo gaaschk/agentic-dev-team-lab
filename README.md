@@ -694,9 +694,11 @@ is reused. No partial candidate is published, and approval gates and validation
 still apply. Use **Stop project** in the inbox to end a parked run.
 
 Use **Ask adviser** on an open question for a draft based on the saved brief,
-prior decisions, and the reported blockers. It makes one optional model call.
+prior decisions, and the reported blockers. A malformed draft gets at most one
+automatic correction attempt.
 The adviser distinguishes routine choices, owner preferences, and requests to
-expand authority. **Use draft** copies the recommendation into an editable
+expand authority. The reason and any decision that genuinely needs you stay
+separate. **Use draft** copies only the paste-ready instructions into an editable
 reply. Only **Send decision** answers the question and can continue the run.
 The role is configured in `team_agents/roles/decision_adviser.md`; set
 `LAB_DECISION_ADVISER_MODEL` to override its model.
