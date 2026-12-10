@@ -80,11 +80,20 @@ BROWSER_DIAGNOSTICS = {
     "diagnostic:application-labels": ("The correct application values are present, but the field text includes labels. "
                                         "Render only the value inside #status, #balance-cents, and #payment-count. "
                                         "Move labels outside those elements without changing Intake or the ledger."),
+    "diagnostic:action-button": ("The required enabled button with its exact accessible name was not found. "
+                                 "Use Submit application, Approve application, Release funds, or Record payment "
+                                 "for the applicable step and render it for the authorized role only."),
+    "diagnostic:action-post": "The click did not complete an HTTP POST to the exact form route in the brief.",
+    "diagnostic:action-response": "The form POST did not return a 302 or 303 on the expected path.",
+    "diagnostic:action-redirect": "The form POST redirected but did not land on lowercase /applications/1.",
 }
 BROWSER_DIAGNOSTIC_OWNERS = {
     "diagnostic:login-page": ("web", "servicing"),
     "diagnostic:application-fields": ("web",),
     "diagnostic:application-labels": ("web",),
+    "diagnostic:action-button": ("web",),
+    "diagnostic:action-post": ("web",),
+    "diagnostic:action-redirect": ("web",),
 }
 
 

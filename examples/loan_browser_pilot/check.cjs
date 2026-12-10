@@ -46,11 +46,22 @@ async function login(browser, role, visible = true) {
 }
 
 async function action(page, label, suffix) {
-    const posted = page.waitForResponse(res => res.url() === origin + appPath + "/" + suffix &&
-        res.request().method() === "POST");
-    await page.getByRole("button", {name: label, exact: true}).click();
-    assert.ok([302, 303].includes((await posted).status()));
-    assert.equal(new URL(page.url()).pathname, appPath);
+    const button = page.getByRole("button", {name: label, exact: true});
+    if (await button.count() !== 1 || !await button.isVisible() || !await button.isEnabled()) {
+        throw new BrowserObservation("action-button");
+    }
+    const target = origin + appPath + "/" + suffix;
+    let response;
+    try {
+        [response] = await Promise.all([
+            page.waitForResponse(res => res.url() === target && res.request().method() === "POST"),
+            button.click(),
+        ]);
+    } catch {
+        throw new BrowserObservation("action-post");
+    }
+    if (![302, 303].includes(response.status())) throw new BrowserObservation("action-response");
+    if (new URL(page.url()).pathname !== appPath) throw new BrowserObservation("action-redirect");
 }
 
 // Detect correct values decorated by a label without exposing page text in evidence.

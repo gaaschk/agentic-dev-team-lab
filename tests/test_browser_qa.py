@@ -90,6 +90,17 @@ class BrowserGateTests(TestCase):
         self.assertIn("borrower draft view", observation["reason"])
 
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_wrong_submit_label_is_web_only_without_reopening_intake(self):
+        files = [{**f, "content": f["content"].replace('"Submit application"', '"Submit"')}
+                 if f["path"] == "app.py" else f for f in FILES]
+        report = LoanBrowserSuite().run(files)
+        observation = report["checks"][0]
+        self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(observation["owners"], ["web"])
+        self.assertIn("exact accessible name", observation["reason"])
+        self.assertIn("borrower submits draft", observation["reason"])
+
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_payment_redirect_without_commit_reports_persistence_not_submission(self):
         files = [{**f, "content": f["content"].replace(
             'servicing.pay(db, fields["payment_id"][0], int(fields["amount_cents"][0]))',
@@ -154,7 +165,7 @@ class BrowserGateTests(TestCase):
             ("staff sign-in after restart", "persisted balance after restart"),
             ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
         ]
-        for markers, rank in zip(observations, (202, 231, 251)):
+        for markers, rank in zip(observations, (202, 235, 255)):
             def docker(*args, **kwargs):
                 if args[0] == "image":
                     return 0, "sha256:" + "1" * 64
