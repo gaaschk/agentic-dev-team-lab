@@ -999,3 +999,22 @@ The fixture produces a draft patch and a real local Git branch based on the
 pinned revision. This uses test credentials, a fake Slack transport and a local
 Git fetch; it sends no messages, writes no remote branch and does not connect a
 live workspace.
+
+### Repeatable real-model restart proof
+
+From a checkout that has this runner committed, set the same private router
+environment your local Dev Team uses. Then run:
+
+```sh
+python -m team_agents.verify_loan_pilot --execute --max-calls 90
+```
+
+This spends real model calls, up to one shared budget across both processes.
+It archives committed HEAD, uses a new private scratch directory, and stops
+only its own first process after Intake's reply has been committed. It starts
+a new process at that checkpoint and reports success only if the same run
+reuses Intake and the exact saved candidate passes Chromium. It does not use
+the live Dev Team's data or enable connectors. The printed scratch directory
+contains `proof.json` and a private log; discard it once you no longer need
+the evidence. A successful proof is for a fictional local app, not a
+production certification.
