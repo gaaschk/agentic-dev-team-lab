@@ -954,3 +954,17 @@ Run the live browser regression (no model calls) after preparing the images:
 ```sh
 LAB_TEST_BROWSER_QA=1 PYTHONPATH=tests python -B -m unittest test_browser_qa
 ```
+
+### Isolated release rollback rehearsal
+
+For two completed fictional browser runs with verified, distinct candidates:
+
+```sh
+python -m team_agents.rehearse_rollback BASE_RUN_ID REPLACEMENT_RUN_ID
+```
+
+Chromium records a payment on the base release, starts the replacement and
+records another payment, then starts the base again against the same disposable
+SQLite database. Both payments must survive and replay without duplication.
+The JSON report records the exact artifact digests in launch order. This does
+not deploy anything or read or restore a live database.

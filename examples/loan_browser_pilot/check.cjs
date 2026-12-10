@@ -60,11 +60,11 @@ async function state(page, status, balance, count) {
     }
 }
 
-async function pay(page) {
-    await page.locator('input[name="payment_id"]').fill("fictional-payment-1");
+async function pay(page, second = false, balance = 7500, count = 1) {
+    await page.locator('input[name="payment_id"]').fill(second ? "fictional-payment-2" : "fictional-payment-1");
     await page.locator('input[name="amount_cents"]').fill("2500");
     await action(page, "Record payment", "payments");
-    await state(page, "Funded", 7500, 1);
+    await state(page, "Funded", balance, count);
 }
 
 async function main() {
@@ -104,11 +104,24 @@ async function main() {
             await state(borrower.page, "Funded", 7500, 1);
             assert.equal(await borrower.page.getByRole("button", {name: "Record payment", exact: true}).count(), 0);
         } else {
-            assert.equal(phase, "after");
-            console.log("balance and replay survive restart");
+            assert.ok(["after", "replacement", "rollback"].includes(phase));
+            console.log("staff sign-in after restart");
             const staff = await login(browser, "staff");
-            await state(staff.page, "Funded", 7500, 1);
-            await pay(staff.page);
+            console.log("persisted balance after restart");
+            const rolledBack = phase === "rollback";
+            const balance = rolledBack ? 5000 : 7500;
+            const count = rolledBack ? 2 : 1;
+            await state(staff.page, "Funded", balance, count);
+            console.log("payment replay after restart");
+            await pay(staff.page, false, balance, count);
+            if (phase === "replacement") {
+                console.log("replacement records second payment");
+                await pay(staff.page, true, 5000, 2);
+            }
+            if (rolledBack) {
+                console.log("rollback replays replacement payment");
+                await pay(staff.page, true, 5000, 2);
+            }
         }
     } finally {
         await browser.close();

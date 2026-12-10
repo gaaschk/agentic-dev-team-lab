@@ -21,10 +21,13 @@ LIMITS = ("--pull=never", "--read-only", "--cap-drop=all", "--security-opt=no-ne
           "--pids-limit=192", "--cpus=1", "--log-driver=none",
           "--tmpfs=/tmp:rw,nosuid,nodev,size=128m")
 SCOPE = "Host-owned Chromium lifecycle check of the fictional loan app; no deployment checks."
+RESTART_STEPS = ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart")
 STEPS = {
     "before": ("borrower isolation", "borrower submission", "staff approval and funding",
                "staff payment and replay", "borrower cannot post payment"),
-    "after": ("balance and replay survive restart",),
+    "after": RESTART_STEPS,
+    "replacement": (*RESTART_STEPS, "replacement records second payment"),
+    "rollback": (*RESTART_STEPS, "rollback replays replacement payment"),
 }
 STEP_OWNERS = {
     "application did not start": ("web",),
@@ -33,7 +36,11 @@ STEP_OWNERS = {
     "staff approval and funding": ("funding", "web"),
     "staff payment and replay": ("servicing", "web"),
     "borrower cannot post payment": ("web",),
-    "balance and replay survive restart": ("funding", "servicing", "web"),
+    "staff sign-in after restart": ("web",),
+    "persisted balance after restart": ("funding", "servicing", "web"),
+    "payment replay after restart": ("servicing", "web"),
+    "replacement records second payment": ("servicing", "web"),
+    "rollback replays replacement payment": ("servicing", "web"),
 }
 
 
@@ -46,6 +53,15 @@ LOGIN_DIAGNOSTICS = {
     "diagnostic:login-session": "The login redirect did not leave a browser session cookie.",
     "diagnostic:login-status": "The signed-in application page returned the wrong visibility status for this role.",
 }
+
+
+def _container_source_mode(member):
+    # The container app runs unprivileged; a private host umask must not hide
+    # generated sources from it. The source mount itself remains read-only.
+    member.mode = 0o755 if member.isdir() else 0o644
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    return member
 
 
 class BrowserUnavailable(Exception):
@@ -111,6 +127,17 @@ class LoanBrowserSuite:
         return None
 
     def run(self, files, *, check_stop=lambda: None):
+        return self._run(files, check_stop=check_stop)
+
+    def rehearse_rollback(self, base, replacement, *, check_stop=lambda: None):
+        """Install B and restore A in a disposable environment, with one test DB."""
+        if candidate_digest(base) == candidate_digest(replacement):
+            raise ValueError("A rollback rehearsal needs two distinct releases.")
+        report = self._run(base, replacement=replacement, check_stop=check_stop)
+        report["rollback_verified"] = report["verdict"] == "PASS"
+        return report
+
+    def _run(self, files, *, replacement=None, check_stop):
         identifiers = {
             "candidate_digest": candidate_digest(files),
             "suite_digest": hashlib.sha256(b"loan-browser-v1\0" + CHECKER.read_bytes()).hexdigest(),
@@ -122,7 +149,13 @@ class LoanBrowserSuite:
                          {"name": "Fictional loan browser lifecycle", "owners": sorted(self.owners if owners is None else owners),
                           "status": status, "reason": reason}]}
 
-        if not any(f["path"] == "app.py" for f in files):
+        releases = {"base": files}
+        phases = [("before", "base"), ("after", "base")]
+        if replacement is not None:
+            releases["replacement"] = replacement
+            phases = [("before", "base"), ("replacement", "replacement"), ("rollback", "base")]
+            identifiers["release_order"] = [candidate_digest(releases[release]) for _, release in phases]
+        if any(not any(f["path"] == "app.py" for f in release) for release in releases.values()):
             return evidence("FAIL", "Missing app.py, the web crew's entry point.", ("web",))
         prefix = "lab-loan-" + uuid4().hex
         anchor, app, browser, data, source = (
@@ -142,12 +175,12 @@ class LoanBrowserSuite:
             images = self._images(check_stop)
             identifiers.update(python_image=images[0], browser_image=images[1])
             with TemporaryDirectory(prefix="lab-browser-") as temp:
-                candidate = Path(temp) / "candidate"
-                _materialize({"files": files}, candidate)
                 archive = BytesIO()
                 with tarfile.open(fileobj=archive, mode="w") as tar:
-                    for path in sorted(candidate.iterdir()):
-                        tar.add(path, arcname=path.name)
+                    for release, candidate in releases.items():
+                        source_dir = Path(temp) / release
+                        _materialize({"files": candidate}, source_dir)
+                        tar.add(source_dir, arcname=release, filter=_container_source_mode)
                 # No host paths are mounted. The anchor keeps capped storage
                 # and an isolated loopback alive across the app restart.
                 for volume, opts in ((data, "size=32m,uid=1000,gid=1000,mode=0700"),
@@ -159,13 +192,14 @@ class LoanBrowserSuite:
                 require("run", "-d", "--name", anchor, *LIMITS, "--network=none",
                         "--memory=96m", "--mount", f"type=volume,src={data},dst=/data,volume-nocopy",
                         "--mount", f"type=volume,src={source},dst=/candidate,volume-nocopy",
-                        "--entrypoint", "python3", images[0], "-c", "import time; time.sleep(240)")
+                        "--entrypoint", "python3", images[0], "-c", "import time; time.sleep(360)")
                 require("exec", "-i", anchor, "tar", "-x", "-C", "/candidate", "-f", "-",
                         "--no-same-owner", stdin=archive.getvalue())
-                for phase in ("before", "after"):
+                completed_releases = []
+                for phase, release in phases:
                     cleanup.append(("rm", "-f", app))
                     require("run", "-d", "--name", app, *LIMITS, "--network", f"container:{anchor}",
-                            "--memory=160m", "--user=1000:1000", "--workdir=/candidate",
+                            "--memory=160m", "--user=1000:1000", f"--workdir=/candidate/{release}",
                             "--env", "LAB_DEMO_DB=/data/loan.sqlite3", "--env", "PYTHONDONTWRITEBYTECODE=1",
                             "--mount", f"type=volume,src={data},dst=/data,volume-nocopy",
                             "--mount", f"type=volume,src={source},dst=/candidate,readonly,volume-nocopy",
@@ -186,16 +220,25 @@ class LoanBrowserSuite:
                     diagnostic = LOGIN_DIAGNOSTICS.get(diagnostic_code, "")
                     steps = tuple(steps[1:-1] if diagnostic else steps[1:])
                     if code or steps != expected:
-                        step = expected[min(len(steps), len(expected)) - 1] if steps else "application did not start"
+                        if steps != expected[:len(steps)]:
+                            raise BrowserUnavailable("The trusted browser checker returned an invalid stage trace.")
+                        step = steps[-1] if steps else "application did not start"
                         reason = f"Browser check failed: {step}."
+                        if replacement is not None:
+                            identifiers["completed_releases"] = completed_releases
+                            reason += f" Rehearsal stopped on the {release} release."
                         # Progress is only derived from trusted, fixed browser stage symbols.
-                        offset = len(STEPS["before"]) if phase == "after" else 0
+                        offset = len(STEPS["before"]) if phase != "before" else 0
                         observed = expected.index(step) + 1 if step in expected else 0
                         login_rank = list(LOGIN_DIAGNOSTICS).index(diagnostic_code) + 1 if diagnostic else 6
                         rank = (offset + observed) * 10 + (login_rank if observed else 0)
                         return evidence("FAIL", f"{reason} {diagnostic}" if diagnostic else reason,
                                         ("web",) if diagnostic else STEP_OWNERS[step], progress=rank)
+                    completed_releases.append(candidate_digest(releases[release]))
                     require("rm", "-f", app)
+                if replacement is not None:
+                    identifiers["completed_releases"] = completed_releases
+                    return evidence("PASS", "The isolated replacement and rollback preserved both payments, including the write made on the replacement.")
                 return evidence("PASS", "Submission, approval, funding, payment, and replay passed after restart.")
         except (BrowserUnavailable, OSError) as exc:
             return evidence("NOT_RUN", str(exc))
