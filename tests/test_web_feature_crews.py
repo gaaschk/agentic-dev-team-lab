@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 from zipfile import ZipFile
 
+from examples.loan_crew_pilot import BRIEF as LOAN_BRIEF, CHECKS as LOAN_CHECKS
 from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
 from team_agents.project_history import ProjectHistory
 from team_agents.profiles import load_profiles, read_profile
@@ -270,6 +271,33 @@ class WebFeatureCrewTests(TestCase):
             self.assertEqual(client.post("/start", json={
                 "workflow": "feature-crews", **request}).status_code, 400)
 
+    def test_custom_integration_checks_must_be_valid_and_cannot_override_an_example(self):
+        web = _import_webapp()
+        with patch.object(web, "start_run") as start:
+            client = web.app.test_client()
+            for body in (
+                {"workflow": "feature-crews", "goal": "Anything", "integration_checks": []},
+                {"workflow": "feature-crews", "goal": "Anything", "integration_checks": [{}]},
+                {"workflow": "feature-crews", "goal": "Anything", "integration_checks": [
+                    {"name": "Check", "owners": ["cli"], "invocations": [{}]}]},
+                {"workflow": "feature-crews", "example": "loan-crew-pilot", "integration_checks": LOAN_CHECKS},
+                {"workflow": "release", "goal": "Anything", "integration_checks": LOAN_CHECKS},
+            ):
+                self.assertEqual(client.post("/start", json=body).status_code, 400, body)
+            start.assert_not_called()
+
+    def test_retry_uses_the_saved_suite(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "start_run", return_value=(True, None)) as start):
+            run_id = web.project_history.start(LOAN_BRIEF, "", workflow="feature-crews",
+                                               integration_checks=LOAN_CHECKS)
+            client = web.app.test_client()
+            self.assertNotIn("integration_checks", client.get("/history").get_json()["projects"][0])
+            self.assertEqual(client.post("/retry", json={"run_id": run_id}).status_code, 200)
+            self.assertEqual(start.call_args.kwargs["integration_checks"], LOAN_CHECKS)
+
     def test_reads_history_created_before_mode_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "db"
@@ -281,7 +309,8 @@ class WebFeatureCrewTests(TestCase):
                            "'completed', NULL, 'now', 'now')")
             history = ProjectHistory(path)
             row = history.get("old")
-            self.assertEqual((row["workflow"], row["example"]), ("release", None))
+            self.assertEqual((row["workflow"], row["example"], row["integration_checks"]),
+                             ("release", None, None))
             self.assertEqual(history.get(history.retry("old"))["workflow"], "release")
 
 
@@ -647,7 +676,7 @@ class WebResumeTests(TestCase):
             self.assertTrue(listed[busy]["resumable"])
 
     @skipIf(runtime_problem(), "offline QA sandbox unavailable")
-    def test_loan_pilot_resumes_mid_repair_under_same_run_id(self):
+    def test_custom_suite_resumes_mid_repair_under_same_run_id(self):
         web = _import_webapp()
         reached, release = Event(), Event()
 
@@ -664,10 +693,13 @@ class WebResumeTests(TestCase):
               patch.object(web, "operations_preflight", return_value=None),
               patch.object(web, "ask_role", side_effect=before)):
             client = web.app.test_client()
-            self.assertEqual(client.post("/start", json=LOAN).status_code, 200)
+            self.assertEqual(client.post("/start", json={
+                "workflow": "feature-crews", "goal": LOAN_BRIEF, "autonomous": True,
+                "integration_checks": LOAN_CHECKS}).status_code, 200)
             self.assertTrue(reached.wait(60), "the repair request was never sent to its owner")
             first_io = web.run_state["io"]
             run_id = first_io.run_id
+            self.assertEqual(web.project_history.get(run_id)["integration_checks"], LOAN_CHECKS)
             # Another server on the same data cannot resume while this process holds the run.
             with patch.object(web, "run_state", {"io": None}):
                 self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 409)
@@ -704,6 +736,9 @@ class WebResumeTests(TestCase):
                     download = client.get(projects[0]["download_url"])
                     self.assertIn("-verified.zip", download.headers["Content-Disposition"])
                     self.assertEqual(download_summary(download.data), ("PASS", "PASS", True))
+                    with ZipFile(BytesIO(download.data)) as archive:
+                        evidence = json.loads(archive.read("verification.json"))
+                        self.assertEqual(evidence["suite_digest"], web.IntegrationSuite(LOAN_CHECKS).digest)
                     self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 409)
             release.set()  # end the first worker inside its own data folder
             deadline = time.monotonic() + 30
