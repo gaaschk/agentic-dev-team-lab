@@ -1,7 +1,7 @@
 import funding
 
 
-def schema(db):
+def init_schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS payment (id TEXT PRIMARY KEY, cents INTEGER)")
 
 

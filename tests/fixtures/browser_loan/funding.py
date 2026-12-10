@@ -1,4 +1,4 @@
-def schema(db):
+def init_schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS release (loan INTEGER PRIMARY KEY, principal INTEGER)")
 
 
