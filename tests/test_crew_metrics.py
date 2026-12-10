@@ -57,6 +57,21 @@ class MetricsTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 1)
 
+    def test_ops_proposal_targets_only_validated_policy_and_never_applies_it(self):
+        from team_agents.ops_proposal import propose
+        from team_agents.recovery_policy import cap_from_text, POLICY_PATH
+        baseline = POLICY_PATH.read_text(encoding="utf-8")
+        self.assertIsNone(propose(self.metrics, "web: build preview", "smart-auto", baseline))
+        for _ in range(20):
+            self.record(elapsed=350)
+        report = propose(self.metrics, "web: build preview", "smart-auto", baseline)
+        self.assertEqual(report["evidence"]["timeout"], 448)
+        self.assertIn("+++ b/config/crew_recovery.json", report["patch"])
+        self.assertIn('+  "adaptive_timeout_cap_seconds": 448', report["patch"])
+        self.assertEqual(POLICY_PATH.read_text(encoding="utf-8"), baseline)
+        with self.assertRaises(ValueError):
+            cap_from_text('{"version": 1, "adaptive_timeout_cap_seconds": 601}')
+
     def test_transport_observes_final_route_and_usage_without_content(self):
         def upstream(request, **_):
             response = io.StringIO(json.dumps({
