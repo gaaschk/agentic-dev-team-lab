@@ -805,6 +805,17 @@ duplicate callbacks never start a second run. If Slack cannot confirm delivery,
 the original Inbox item still works and the bridge does not blindly resend.
 Slack credentials are never sent to agents.
 
+### Keep webhook ingress separate from the operator UI
+
+The optional `LAB_CONNECTOR_INGRESS_PORT` opens a second **loopback** listener
+on a different port when a supported connector is configured. A separately
+approved HTTPS proxy can forward only to this port. It accepts only POSTs to
+the exact GitHub webhook and Slack answer paths. Signature validation and
+replay protections still run in the normal handlers. The Dev Team UI, run
+state, history, Inbox, task listings, and artifact routes are not served on
+this port. Leave it unset until a private connector trial is approved.
+Never forward the normal operator port to the public internet.
+
 ### Reuse a project template
 
 In **History**, choose **Save as template** on a Feature Crews run and give it a

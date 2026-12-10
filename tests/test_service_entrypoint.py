@@ -81,6 +81,15 @@ class ServiceEntrypointTests(TestCase):
             with self.subTest(port=port), self.assertRaises(serve.ConfigurationError):
                 serve.bind_address({"LAB_PORT": port})
 
+    def test_connector_port_is_opt_in_distinct_and_off_for_private_instances(self):
+        self.assertIsNone(serve.ingress_port({}, 5050, isolated=False))
+        self.assertEqual(serve.ingress_port({"LAB_CONNECTOR_INGRESS_PORT": "5051"}, 5050, isolated=False), 5051)
+        for value in ("5050", "0", "99999", "all"):
+            with self.subTest(value=value), self.assertRaises(serve.ConfigurationError):
+                serve.ingress_port({"LAB_CONNECTOR_INGRESS_PORT": value}, 5050, isolated=False)
+        with self.assertRaisesRegex(serve.ConfigurationError, "Private staging"):
+            serve.ingress_port({"LAB_CONNECTOR_INGRESS_PORT": "5051"}, 5050, isolated=True)
+
     def test_applies_config_before_import_and_runs_one_threaded_server_without_debug(self):
         app = SimpleNamespace(debug=True, config={"DEBUG": True, "TESTING": True})
         server = Mock()
