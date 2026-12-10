@@ -73,6 +73,26 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cap_from_text('{"version": 1, "adaptive_timeout_cap_seconds": 601}')
 
+    def test_bounded_worker_setting_can_run_four_independent_crews(self):
+        from threading import Barrier
+        from team_agents.crew_limits import worker_limit
+        from workflows.feature_crews import _parallel
+
+        self.assertEqual(worker_limit({}), 3)
+        self.assertEqual(worker_limit({"LAB_CREW_WORKERS": "1"}), 1)
+        for value in ("0", "7", " 4", "", "all"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "between 1 and 6"):
+                worker_limit({"LAB_CREW_WORKERS": value})
+        workers = worker_limit({"LAB_CREW_WORKERS": "4"})
+        rendezvous = Barrier(4, timeout=4)
+
+        def action(name):
+            rendezvous.wait()
+            return name.upper()
+
+        self.assertEqual(_parallel(["a", "b", "c", "d"], action, workers=workers),
+                         {"a": "A", "b": "B", "c": "C", "d": "D"})
+
     def test_dispatch_wait_is_measured_at_worker_start_and_scoped(self):
         from workflows.feature_crews import _submit_crew
 

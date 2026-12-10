@@ -108,7 +108,8 @@ def child(workspace, mode, max_calls):
 
 def worker_environment(parent, marker):
     permitted = {"HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "DEFAULT_MODEL",
-                 "SMART_ROUTER_URL", "SMART_ROUTER_API_KEY", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"}
+                 "SMART_ROUTER_URL", "SMART_ROUTER_API_KEY", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
+                 "LAB_CREW_WORKERS"}
     env = {k: v for k, v in parent.items() if k in permitted or (
         k.startswith("LAB_") and k.endswith("_MODEL") and not k.startswith(("LAB_SLACK_", "LAB_GITHUB_")))}
     return {**env, "LAB_PRIVATE_PROOF_WORKER": marker, "PYTHONDONTWRITEBYTECODE": "1"}
