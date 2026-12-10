@@ -19,7 +19,7 @@ from runtimes import select_reviewer
 from runtimes.workflow import WORKFLOW_RUNTIMES
 from workflows.release import release_workflow
 from workflows.feature_crews import run as run_feature_crews
-from workflows.integration_qa import IntegrationSuite
+from workflows.integration_qa import select_suite
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -165,8 +165,10 @@ def main():
         parser.error("prompt cannot be blank")
 
     bundled_checks = load_integration_checks(args.example) if args.example else None
-    if bundled_checks is not None and not args.feature_crews:
+    if (bundled_checks is not None or args.example == "loan-browser-pilot") and not args.feature_crews:
         parser.error(f"--example {args.example} requires --feature-crews")
+    if args.integration_checks and args.example == "loan-browser-pilot":
+        parser.error("The browser sample uses its bundled browser check.")
     if args.integration_checks and not args.feature_crews:
         parser.error("--integration-checks requires --feature-crews")
     try:
@@ -175,7 +177,9 @@ def main():
                 parser.error("--feature-crews uses the native runtime")
             checks = (json.loads(args.integration_checks.read_text(encoding="utf-8"))
                       if args.integration_checks else bundled_checks)
-            suite = IntegrationSuite(checks) if checks is not None else None
+            suite = select_suite(args.example, checks)
+            if suite and hasattr(suite, "runtime_problem") and (blocked := suite.runtime_problem()):
+                parser.error(f"Browser QA cannot run: {blocked}")
             preview = run_feature_crews(goal, decide=ask_role, integration=suite,
                                         approve=approve_on_stdin)
             if preview is not None:

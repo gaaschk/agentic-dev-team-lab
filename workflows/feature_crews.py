@@ -95,6 +95,9 @@ def _validate(value, schema, path="artifact"):
         if "enum" in schema and value not in schema["enum"]:
             raise InvalidArtifact(f"{path} has invalid target {value[:100]!r}; "
                                   f"use one of: {', '.join(schema['enum'])}.")
+    elif kind == "boolean":
+        if not isinstance(value, bool):
+            raise InvalidArtifact(f"{path} must be a boolean.")
     elif kind == "array":
         if not isinstance(value, list) or len(value) > MAX_ITEMS:
             raise InvalidArtifact(f"{path} must be a list with at most {MAX_ITEMS} items.")
@@ -1045,6 +1048,53 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         unreconciled or {f: blocked(agreed[f]) for f in ids if reconciliation_error and blocked(agreed[f])},
         agreed)
     unavailable = human_blocked | execution_blocked
+    handoff_failures = {}
+    # Declarations come from host-owned suite classes, never candidate content.
+    for producer, consumer, requirement in getattr(type(integration), "handoffs", ()):
+        if producer in unavailable or consumer in unavailable:
+            continue
+        item_id = f"handoff:{producer}:{consumer}"
+        producer_design = agreed[producer]
+        consumer_design = agreed[consumer]
+        contract = shared.get("shared_contract", [])
+
+        def verify_handoff(design, phase):
+            return call(
+                crews[consumer]["lead"], f"{consumer}: verify {producer} handoff{phase}",
+                "Check the producer's published interface and your plan against the host's required "
+                "handoff. Set usable only when the exact operation, authoritative data, and missing "
+                "value are compatible with actual consumption in your plan. If the owner hasn't "
+                "committed to the operation, say what is missing in reason. Do not invent an interface "
+                "or delegate the decision to the operator.",
+                {"required_handoff": requirement, "producer_design": design,
+                 "consumer_design": consumer_design, "shared_contract": contract, **brief_context},
+                obj(usable={"type": "boolean"}, reason=STR))
+
+        review = verify_handoff(producer_design, "")
+        if review["usable"]:
+            post(item_id, "request", consumer, producer, requirement, "verified", revision_of(producer))
+            continue
+        post(item_id, "request", consumer, producer, review["reason"], "open", revision_of(producer))
+        repair = call(
+            crews[producer]["lead"], f"{producer}: repair handoff for {consumer}",
+            "Revise only your own interface and plan to satisfy the required handoff and the reported "
+            "missing item. Preserve the brief, existing contracts, file ownership and permissions. "
+            "Publish the exact operation and what it reads. Do not alter the other crew's plan.",
+            {"required_handoff": requirement, "missing": review["reason"], "design": producer_design,
+             "consumer_design": consumer_design, "shared_contract": contract, **brief_context}, PROPOSAL)
+        if revise(producer, producer_design, repair):
+            agreed[producer] = {**producer_design, **repair}
+            post(item_id, "request", consumer, producer, requirement, "revised", revision_of(producer))
+            review = verify_handoff(agreed[producer], " after repair")
+            if review["usable"]:
+                post(item_id, "request", consumer, producer, requirement, "verified", revision_of(producer))
+                continue
+        post(item_id, "request", consumer, producer, review["reason"], "reopened", revision_of(producer))
+        handoff_failures[consumer] = [review["reason"]]
+        unavailable |= parked_features({consumer: handoff_failures[consumer]}, agreed)
+    if handoff_failures:
+        reconciliation_error = "Required crew handoff remains unresolved: " + ", ".join(sorted(handoff_failures))
+        emit(reconciliation_error)
     if waiting:
         ask_operator(waiting, [f for f in ids if f in human_blocked])
     for f in ids:

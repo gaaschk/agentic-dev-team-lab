@@ -770,3 +770,36 @@ is no automatic expiry in this slice. For rollback, return to the previous code
 revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
+
+### Fictional lending browser pilot
+
+Select **Fictional lending web app (browser checks)** when starting a new
+project, or use `--feature-crews --example loan-browser-pilot`. This sample has
+four feature owners and one required handoff: Funding publishes how to read the
+opening principal; Servicing verifies it before building. If the interface is
+missing, Funding gets one targeted repair and Servicing rechecks it. A
+still-broken handoff defers its dependents without asking the operator. This is
+a sample contract, not a fixed crew roster or a new requirement for custom briefs.
+
+Prepare a trusted local Docker runtime once:
+
+```sh
+docker pull python:3.12-slim-bookworm
+docker build -t lab-loan-browser:1.58.2 examples/loan_browser_pilot
+```
+
+The browser gate tests the exact assembled files in Chromium using fictional
+data. It follows borrower submission, staff approval and funding, and payment
+replay, then starts a fresh application container against the same disposable
+SQLite database and rechecks the result. The app and browser share only an
+isolated loopback, have no host mounts or secrets, and cannot reach the
+internet. No image pull runs when the gate runs. A missing runtime prevents a
+new run; an unavailable gate never yields a verified download. An actual
+browser failure is returned to the existing integration repair workflow.
+This pilot is not a production lending, security, or deployment certification.
+
+Run the live browser regression (no model calls) after preparing the images:
+
+```sh
+LAB_TEST_BROWSER_QA=1 PYTHONPATH=tests python -B -m unittest test_browser_qa
+```

@@ -10,7 +10,16 @@ from team_agents.agent_retry import RetryableAgentError
 from team_agents.candidate_store import candidate_digest
 
 
+def select_suite(example, checks):
+    if example == "loan-browser-pilot":
+        from .browser_qa import LoanBrowserSuite
+        return LoanBrowserSuite()
+    return IntegrationSuite(checks) if checks is not None else None
+
+
 class IntegrationSuite:
+    scope = "Host-supplied offline Python CLI integration checks; no deployment checks."
+
     def __init__(self, checks):
         if not isinstance(checks, list) or not 1 <= len(checks) <= 12:
             raise ValueError("Integration suite needs 1–12 checks.")

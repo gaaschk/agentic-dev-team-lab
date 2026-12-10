@@ -41,7 +41,7 @@ from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
 from workflows.feature_crews import WaitingForDecision, run as run_feature_crews
-from workflows.integration_qa import IntegrationSuite
+from workflows.integration_qa import IntegrationSuite, select_suite
 from workflows.managed import ManagedRelease
 from workflows.release import default_team
 from workflows.revisions import run_delivery
@@ -559,13 +559,15 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
 
         checks = load_integration_checks(example) if example else integration_checks
         try:
-            suite = IntegrationSuite(checks) if checks is not None else None
+            suite = select_suite(example, checks)
         except ValueError as exc:
             return False, f"Invalid integration checks: {exc}"
-        error = (operations_preflight(verify=suite is not None)
+        error = (operations_preflight(verify=isinstance(suite, IntegrationSuite))
                  if workflow == "feature-crews" else operations_preflight())
         if error:
             return False, error
+        if suite and hasattr(suite, "runtime_problem") and (blocked := suite.runtime_problem()):
+            return False, f"[operations] Browser QA cannot run: {blocked} No run was started."
 
         io = WebIO()
         io.workflow = workflow
@@ -706,8 +708,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     "verdict": "NOT_RUN", "candidate_digest": candidate_digest(files), "checks": [],
                     "reason": "No host integration suite was supplied."}])[-1]
                 evidence = {**evidence, "workflow": workflow,
-                            "scope": ("Host-supplied offline Python CLI integration checks; no deployment checks."
-                                      if suite else "Draft only: no independent integration checks were supplied.")}
+                            "scope": (suite.scope if suite else "Draft only: no independent integration checks were supplied.")}
                 retain_candidate(io, files, evidence, record=record)
                 with io.lock:
                     rejected = io.rejected
@@ -1854,11 +1855,12 @@ setInterval(updateInbox, 4000);
 
 @app.route("/")
 def index():
-    titles = {"loan-crew-pilot": "Fictional loan CLI (with checks)",
+    titles = {"loan-browser-pilot": "Fictional lending web app (browser checks)",
+              "loan-crew-pilot": "Fictional loan CLI (with checks)",
               "loan-submission": "Loan submission", "reading-list": "Reading list"}
     examples = {name: {"title": titles.get(name, name.replace("-", " ").title()),
                        "brief": load_brief(name),
-                       "has_checks": load_integration_checks(name) is not None}
+                       "has_checks": name == "loan-browser-pilot" or load_integration_checks(name) is not None}
                 for name in EXAMPLES}
     return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=examples)
 
