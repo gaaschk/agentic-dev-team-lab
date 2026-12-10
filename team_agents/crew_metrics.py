@@ -7,7 +7,7 @@ import math
 import re
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
@@ -88,6 +88,67 @@ class CrewMetrics:
                  sample["output_tokens"], sample["cost_usd"], sample.get("queue_wait")))
             db.execute("DELETE FROM model_calls WHERE observed_at < ? OR id <= "
                        "(SELECT MAX(id) FROM model_calls) - ?", (now - RETENTION_SECONDS, MAX_ROWS))
+
+    def timing_report(self, *, days=7, groups=25):
+        """Summarize bounded, host-owned observations without rewriting SQLite."""
+        if type(days) is not int or not 1 <= days <= 30 or type(groups) is not int or not 1 <= groups <= 100:
+            raise ValueError("Choose a lookback of 1–30 days and 1–100 groups.")
+        summary = {"days": days, "attempts": 0, "groups": [],
+                   "provider_inference_seconds": None,
+                   "notes": ("Dispatch wait is local worker queue time; router round trip includes routing, "
+                             "network, and upstream work. Upstream inference alone is not available. "
+                             "Dispatch wait is repeated for retries within a task; spend is reported only "
+                             "for attempts with recorded cost.")}
+        if not self.path.exists():
+            return summary
+        with closing(self._connect(read_only=True)) as db:
+            columns = {c[1] for c in db.execute("PRAGMA table_info(model_calls)")}
+            queue = "queue_wait" if "queue_wait" in columns else "NULL"
+            rows = db.execute(f"""SELECT stage, requested, provider, model, outcome, elapsed, cost_usd, {queue}
+                FROM model_calls WHERE observed_at >= ? ORDER BY id DESC LIMIT ?""",
+                (self.clock() - days * 24 * 60 * 60, MAX_ROWS)).fetchall()
+
+        def route(value):
+            return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}", value) else None
+
+        def duration(value):
+            return type(value) in (float, int) and 0 <= value <= RETENTION_SECONDS
+
+        def percentile(values):
+            values = sorted(values)
+            return {"samples": len(values),
+                    "p50": round(values[math.ceil(.5 * len(values)) - 1], 3) if values else None,
+                    "p95": round(values[math.ceil(.95 * len(values)) - 1], 3) if values else None}
+
+        by_group = defaultdict(list)
+        stages = {"build", "repair", "review", "design", "planning", "other"}
+        for stage, requested, provider, model, outcome, elapsed, cost, wait in rows:
+            provider, model = route(provider), route(model)
+            if not provider or not model:
+                provider = model = None
+            key = (stage if stage in stages else "other", route(requested) or "unavailable", provider, model)
+            by_group[key].append((outcome, elapsed, verified_cost(cost) if provider else None, wait))
+        summary["attempts"] = len(rows)
+        summary["group_count"] = len(by_group)
+        for (stage, requested, provider, model), attempts in sorted(by_group.items(), key=lambda item: (
+                -len(item[1]), *(field or "" for field in item[0])))[:groups]:
+            complete = [elapsed for outcome, elapsed, _, _ in attempts
+                        if outcome == "response received" and duration(elapsed)]
+            timed_out = sum(outcome in {"request timed out", "connection timed out", "router returned HTTP 504",
+                                        "router returned HTTP 522", "router returned HTTP 524"}
+                            for outcome, *_ in attempts)
+            completed = sum(outcome == "response received" for outcome, *_ in attempts)
+            costs = [cost for _, _, cost, _ in attempts if cost is not None]
+            summary["groups"].append({
+                "stage_family": stage, "requested_route": requested, "provider": provider, "model": model,
+                "attempts": len(attempts), "responses_received": completed, "timeouts": timed_out,
+                "other_failures": len(attempts) - completed - timed_out,
+                "successful_router_round_trip_s": percentile(complete),
+                "local_dispatch_wait_s": percentile([wait for *_, wait in attempts if duration(wait)]),
+                "known_cost_usd": round(math.fsum(costs), 8) if costs else None,
+                "cost_samples": len(costs),
+            })
+        return summary
 
     def recommend(self, stage, requested, default, *, ceiling=360):
         if not self.path.exists():

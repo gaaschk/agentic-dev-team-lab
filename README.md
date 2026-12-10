@@ -876,6 +876,19 @@ inference time. Model selection, the persisted call budget, and the existing
 bounded retry and Stop controls are unchanged. At most 5,000 samples from the
 last 30 days are retained.
 
+### Inspect measured model-call timing
+
+```sh
+python -m team_agents.crew_timing_report --metrics .agents/crew_metrics.sqlite3 --days 7
+```
+
+The local read-only report groups attempts by stage family, requested route,
+and verified model/provider. It separates successful router round-trip p50/p95
+from observed local dispatch wait. It counts timeouts separately and reports
+only known cost with its sample count. Unknown routes or missing timings stay
+unknown, and provider-only inference is not estimated. Use the instance's
+private metrics path if it does not use the default store.
+
 ### Prepare an Operations policy PR
 
 On the operator's computer, `python -m team_agents.ops_proposal --metrics
