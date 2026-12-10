@@ -1298,6 +1298,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return {"files": files}
 
     required_artifacts = getattr(type(integration), "required_artifacts", {})
+    delivery_contract = getattr(type(integration), "delivery_contract_revision", None)
     reserved_paths = {path: feature for feature, paths in required_artifacts.items() for path in paths}
     artifact_failures = {}
 
@@ -1325,38 +1326,41 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                "copy credentials, or claim test execution." if repo_snapshot else ""), payload, None)
 
         def discrepancies(candidate):
-            paths = {file["path"] for file in candidate["files"]}
-            return sorted(required - paths), sorted(paths & reserved_for_others)
+            files = candidate["files"]
+            paths = {file["path"] for file in files}
+            missing = sorted(required - paths)
+            misowned = sorted(paths & reserved_for_others)
+            problems = (["Missing required: " + ", ".join(missing)] if missing else [])
+            problems += (["Owned by another crew: " + ", ".join(misowned)] if misowned else [])
+            if delivery_contract and not problems:
+                problems += integration.delivery_issues(f, files)
+            return "; ".join(problems)
 
-        missing, misowned = discrepancies(preview)
-        if not missing and not misowned:
+        text = discrepancies(preview)
+        if not text:
             return preview
         requirement = {"required": sorted(required), "reserved_for_others": sorted(reserved_for_others)}
+        if delivery_contract:
+            requirement["delivery_contract"] = delivery_contract
 
         def post_delivery(status, candidate, text):
             post(f"delivery:{f}", "check", "Orchestrator", f, text, status, _files_revision(candidate["files"]),
                  requirement_id=checkpoint_digest(requirement),
                  input_digest=checkpoint_digest([candidate["files"], payload]))
 
-        def message(missing, misowned):
-            return "; ".join((["Missing required: " + ", ".join(missing)] if missing else [])
-                             + (["Owned by another crew: " + ", ".join(misowned)] if misowned else []))
-
-        text = message(missing, misowned)
         post_delivery("open", preview, text)
         corrected = call(
             crews[f]["builder"], f"{f}: deliver required artifacts",
-            "Correct the exact file delivery problem. Publish the full implementation of your "
+            "Correct the exact file delivery or interface problem. Publish the full implementation of your "
             "approved feature, including required paths, not a README or a blocker report in "
             "place of code. Preserve owned files and remove paths reserved for other crews. "
             "Use the brief and approved interfaces. Do not alter checks or expand permissions.",
             {**payload, "defect": text, "previous_files": preview["files"]}, None)
-        missing, misowned = discrepancies(corrected)
-        if missing or misowned:
-            text = message(missing, misowned)
+        text = discrepancies(corrected)
+        if text:
             post_delivery("reopened", corrected, text)
             return {"delivery_error": text}
-        post_delivery("verified", corrected, "Required artifacts delivered by their owning crew.")
+        post_delivery("verified", corrected, "Required artifacts and handoff interfaces verified.")
         return corrected
 
     for wave in waves:

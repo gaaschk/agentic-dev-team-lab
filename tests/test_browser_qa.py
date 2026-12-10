@@ -38,6 +38,17 @@ class BrowserGateTests(TestCase):
         self.assertEqual(result["checks"][0]["owners"], ["servicing"])
         self.assertIn("servicing.py must define top-level init_schema(db)", result["checks"][0]["reason"])
 
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_payment_redirect_without_commit_reports_persistence_not_submission(self):
+        files = [{**f, "content": f["content"].replace(
+            'servicing.pay(db, fields["payment_id"][0], int(fields["amount_cents"][0]))',
+            'servicing.pay(db, fields["payment_id"][0], int(fields["amount_cents"][0]))\n                db.rollback()')}
+            if f["path"] == "app.py" else f for f in FILES]
+        result = LoanBrowserSuite().run(files)
+        self.assertEqual(result["verdict"], "CHANGES_REQUIRED", result)
+        self.assertIn("staff payment persistence", result["checks"][0]["reason"])
+        self.assertIn("Commit the caller's successful SQLite transaction", result["checks"][0]["reason"])
+
     @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_web_composer_selects_browser_gate_and_reports_missing_runtime(self):
         import webapp
@@ -75,7 +86,7 @@ class BrowserGateTests(TestCase):
             ("staff sign-in after restart", "persisted balance after restart"),
             ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
         ]
-        for markers, rank in zip(observations, (62, 77, 87)):
+        for markers, rank in zip(observations, (82, 97, 107)):
             def docker(*args, **kwargs):
                 if args[0] == "image":
                     return 0, "sha256:" + "1" * 64
@@ -128,6 +139,12 @@ class BrowserGateTests(TestCase):
 
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
+
+    def test_servicing_repairs_missing_schema_before_web_consumes_its_files(self):
+        self.simulate(True, servicing_schema="repair")
+
+    def test_missing_schema_defers_only_dependent_build_and_never_starts_qa(self):
+        self.simulate(True, servicing_schema="broken")
 
     def test_missing_required_entry_point_stays_owned_by_web_and_blocks_qa(self):
         self.simulate(True, broken_web=True, missing_app=True)
@@ -188,7 +205,7 @@ class BrowserGateTests(TestCase):
 
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
                  broken_web=False, missing_app=False, restaff=False,
-                 repair_ranks=None, expected_qa="PASS", inject_timeout=False):
+                 repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None):
         suite = LoanBrowserSuite()
         events, board, assignments = [], [], {}
         emitted, intake_deadlines = [], []
@@ -265,17 +282,31 @@ class BrowserGateTests(TestCase):
                         self.assertIn('"required_paths": ["app.py"]', task)
                         result = {"files": [{"path": "web/IMPLEMENTATION_BLOCKERS.md", "content": "No entry point."}]}
                     else:
-                        result = {"files": [{"path": PATHS[feature], "content": (FIXTURE / PATHS[feature]).read_text()}]}
+                        content = (FIXTURE / PATHS[feature]).read_text()
+                        if feature == "servicing" and servicing_schema:
+                            content = content.replace("def init_schema(", "def other_schema(")
+                        if feature == "web" and servicing_schema:
+                            self.assertIn("servicing: deliver required artifacts", events)
+                            self.assertIn("def init_schema(", json.loads(task[task.index("{"):])[
+                                "dependency_files"]["servicing"][0]["content"])
+                        result = {"files": [{"path": PATHS[feature], "content": content}]}
                 elif phase.startswith("integration repair"):
                     self.assertEqual(feature, "web")
                     result = {"files": [{"path": "app.py",
                                "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
                               "requests": []}
                 elif phase == "deliver required artifacts":
-                    self.assertEqual(feature, "web")
-                    self.assertIn("Missing required: app.py", task)
-                    result = {"files": [{"path": "README.md" if missing_app else "app.py",
-                                         "content": (FIXTURE / "app.py").read_text()}]}
+                    if feature == "servicing" and servicing_schema:
+                        self.assertIn("servicing.py must define top-level init_schema(db)", task)
+                        content = (FIXTURE / "servicing.py").read_text()
+                        if servicing_schema == "broken":
+                            content = content.replace("def init_schema(", "def other_schema(")
+                        result = {"files": [{"path": "servicing.py", "content": content}]}
+                    else:
+                        self.assertEqual(feature, "web")
+                        self.assertIn("Missing required: app.py", task)
+                        result = {"files": [{"path": "README.md" if missing_app else "app.py",
+                                             "content": (FIXTURE / "app.py").read_text()}]}
                 else:
                     self.fail(stage)
             return json.dumps(result)
@@ -296,11 +327,15 @@ class BrowserGateTests(TestCase):
         outcomes.append({"verdict": "PASS", "checks": []})
         with (nullcontext() if use_browser else
               patch.object(suite, "run", side_effect=outcomes)) as runner:
-            if missing_app:
-                with self.assertRaisesRegex(ValueError, "Missing required: app.py"):
+            if missing_app or servicing_schema == "broken":
+                error = "Missing required: app.py" if missing_app else "servicing.py must define"
+                with self.assertRaisesRegex(ValueError, error):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                        emit=lambda *_: None, board=post, ask_operator=ask)
+                        emit=lambda *_: None, board=post, ask_operator=ask, progress=progress)
                 runner.assert_not_called()
+                if servicing_schema == "broken":
+                    self.assertIn(("web: build preview", "deferred"), timeline)
+                    self.assertNotIn("web: build preview", events)
                 self.assertIn("intake: build preview", events)
                 self.assertIn("funding: build preview", events)
             elif accept:
@@ -332,6 +367,9 @@ class BrowserGateTests(TestCase):
         self.assertEqual([item["status"] for item in board if item["id"].startswith("handoff:")],
                          (["open", "revised", "reopened", "revised", "verified"] if restaff
                           else ["open", "revised", "verified" if accept else "reopened"]))
+        if servicing_schema:
+            self.assertEqual([item["status"] for item in board if item["id"] == "delivery:servicing"],
+                             ["open", "verified" if servicing_schema == "repair" else "reopened"])
         if inject_timeout:
             from workflows.feature_crews import MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS
             self.assertEqual(intake_deadlines, [MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS])
