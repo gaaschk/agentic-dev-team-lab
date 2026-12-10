@@ -47,6 +47,12 @@ class BrowserGateTests(TestCase):
     def test_unresolved_handoff_does_not_ask_owner_or_build_dependents(self):
         self.simulate(False)
 
+    def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
+        self.simulate(True, broken_web=True)
+
+    def test_missing_required_entry_point_stays_owned_by_web_and_blocks_qa(self):
+        self.simulate(True, broken_web=True, missing_app=True)
+
     @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_verified_handoff_replays_without_spending_another_model_call(self):
         from team_agents.run_checkpoint import RunCheckpoint
@@ -67,8 +73,8 @@ class BrowserGateTests(TestCase):
             self.simulate(True, checkpoint=reopened, record=resumed.post_board, replay=True)
             self.assertEqual(reopened.saved(), saved)
             self.assertEqual(resumed.workboard, first.workboard)
-            self.assertEqual([e["status"] for e in reopened.handoff_events()],
-                             ["open", "revised", "verified"])
+            self.assertEqual([e["status"] for e in reopened.handoff_events()
+                              if e["id"].startswith("handoff:")], ["open", "revised", "verified"])
 
     @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_resume_after_interruption_between_repair_and_verification(self):
@@ -98,10 +104,11 @@ class BrowserGateTests(TestCase):
             resumed.restore_handoffs(reopened)
             self.assertEqual([e["status"] for e in reopened.handoff_events()], ["open", "revised"])
             self.simulate(True, checkpoint=reopened, record=resumed.post_board, replay="interrupted")
-            self.assertEqual([e["status"] for e in reopened.handoff_events()],
-                             ["open", "revised", "verified"])
+            self.assertEqual([e["status"] for e in reopened.handoff_events()
+                              if e["id"].startswith("handoff:")], ["open", "revised", "verified"])
 
-    def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False):
+    def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
+                 broken_web=False, missing_app=False):
         suite = LoanBrowserSuite()
         events, board = [], []
         def decide(_, task, *, stage, **kwargs):
@@ -130,8 +137,24 @@ class BrowserGateTests(TestCase):
                 elif phase == "verify funding handoff after repair":
                     self.assertIn("Read opening principal from release ledger", task)
                     result = {"usable": accept, "reason": "Rechecked the producer design."}
+                elif phase == "verify acceptance contract":
+                    usable = not broken_web or "Borrower submits her own draft." in task
+                    result = {"usable": usable, "reason": "The web draft requires staff for borrower submission."}
+                elif phase == "repair acceptance contract":
+                    self.assertIn("requires staff for borrower submission", task)
+                    result = {"interface": "Borrower submits her own draft.", "plan": "Implement app.py"}
                 elif phase == "build preview":
-                    result = {"files": [{"path": PATHS[feature], "content": (FIXTURE / PATHS[feature]).read_text()}]}
+                    if feature == "web" and broken_web:
+                        self.assertIn("Borrower submits her own draft.", task)
+                        self.assertIn('"required_paths": ["app.py"]', task)
+                        result = {"files": [{"path": "web/IMPLEMENTATION_BLOCKERS.md", "content": "No entry point."}]}
+                    else:
+                        result = {"files": [{"path": PATHS[feature], "content": (FIXTURE / PATHS[feature]).read_text()}]}
+                elif phase == "deliver required artifacts":
+                    self.assertEqual(feature, "web")
+                    self.assertIn("Missing required: app.py", task)
+                    result = {"files": [{"path": "README.md" if missing_app else "app.py",
+                                         "content": (FIXTURE / "app.py").read_text()}]}
                 else:
                     self.fail(stage)
             return json.dumps(result)
@@ -145,8 +168,15 @@ class BrowserGateTests(TestCase):
             self.fail("A technical handoff must not reach the operator")
 
         with (nullcontext() if use_browser else
-              patch.object(suite, "run", return_value={"verdict": "PASS", "checks": []})):
-            if accept:
+              patch.object(suite, "run", return_value={"verdict": "PASS", "checks": []})) as runner:
+            if missing_app:
+                with self.assertRaisesRegex(ValueError, "Missing required: app.py"):
+                    run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
+                        emit=lambda *_: None, board=post, ask_operator=ask)
+                runner.assert_not_called()
+                self.assertIn("intake: build preview", events)
+                self.assertIn("funding: build preview", events)
+            elif accept:
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
                              emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint)
                 self.assertEqual(result["verification"], "PASS", result["integration_evidence"])
@@ -162,8 +192,17 @@ class BrowserGateTests(TestCase):
                 self.assertNotIn("servicing: build preview", events)
                 self.assertNotIn("web: build preview", events)
                 self.assertIn("intake: build preview", events)
-        self.assertEqual([item["status"] for item in board],
+        self.assertEqual([item["status"] for item in board if item["id"].startswith("handoff:")],
                          ["open", "revised", "verified" if accept else "reopened"])
+        if broken_web:
+            self.assertEqual([item["status"] for item in board if item["id"] == "acceptance:web"],
+                             ["open", "revised", "verified"])
+            self.assertEqual([item["status"] for item in board if item["id"] == "delivery:web"],
+                             ["open", "reopened" if missing_app else "verified"])
+            if not missing_app:
+                self.assertTrue(any(f["path"] == "app.py"
+                                    for f in result["implementation_preview"]["files"]))
+                self.assertIn("app.py", {f["path"] for f in runner.call_args.args[0]})
 
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_real_chromium_exact_candidate_restart(self):

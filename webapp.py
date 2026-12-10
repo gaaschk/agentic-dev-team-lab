@@ -1562,6 +1562,11 @@ function renderWorkboard(items) {
     lifecycle.textContent = 'Lifecycle: ' + item.lifecycle
       .map(step => step.status + ' (' + step.revision + ')').join(' \\u2192 ');
     row.append(title, parties, lifecycle);
+    if (item.owner_task && item.verify_task) {
+      const tasks = document.createElement('div');
+      tasks.textContent = 'Work: ' + item.owner_task + ' · Verification: ' + item.verify_task;
+      row.append(tasks);
+    }
     list.appendChild(row);
   }
 }
@@ -2071,6 +2076,9 @@ HANDOFF_HISTORY_PAGE = """
   <section>
     <h2>{{ item.requester }} → {{ item.owner }}</h2>
     <p>{{ item.text }}</p>
+    {% if item.owner_task and item.verify_task %}
+    <p>Work: {{ item.owner_task }} · Verification: {{ item.verify_task }}</p>
+    {% endif %}
     <p>{{ item.lifecycle | map(attribute='status') | join(' → ') }}</p>
     <ol>
     {% for step in item.lifecycle %}<li>{{ step.status }} ({{ step.revision }})</li>{% endfor %}

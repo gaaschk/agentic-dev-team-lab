@@ -679,7 +679,18 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         revisions[f] += 1
         return True
 
-    def verdicts(requester, items, verified, changed):
+    def tracked_request(item, requester, status, revision, exact_artifact, owner_task, verify_task):
+        owner = item["target"]
+        post(item["finding_id"], "request", requester, owner, item["concern"], status, revision,
+             requirement_id=checkpoint_digest([requester, owner, item["concern"]]),
+             input_digest=checkpoint_digest(exact_artifact), owner_task=owner_task, verify_task=verify_task)
+
+    def design_request(item, requester, status, number, designs):
+        owner = item["target"]
+        tracked_request(item, requester, status, revision_of(owner), [designs[owner], designs[requester]],
+                        f"{owner}: answer crew requests {number}", f"{requester}: recheck crew requests {number}")
+
+    def verdicts(requester, items, verified, changed, number):
         """Record the requester's check. Only a request met by a real owner revision is progress."""
         progress_made = False
         for item in items:
@@ -690,8 +701,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 status, progress_made = "verified", True
             else:
                 status = "accepted without revision"
-            post(item["finding_id"], "request", requester, owner, item["concern"], status,
-                 revision_of(owner))
+            design_request(item, requester, status, number, agreed)
         return progress_made
 
     first_replies = _parallel(ids, resolve)
@@ -721,8 +731,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             f"{sender} → {r['target']}" for sender, requests in outbound.items() for r in requests))
         for sender, items in mine.items():
             for item in items:
-                post(item["finding_id"], "request", sender, item["target"], item["concern"], "open",
-                     revision_of(item["target"]))
+                design_request(item, sender, "open", number, agreed)
         before = agreed.copy()
         changed = set()
 
@@ -730,8 +739,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             if revise(f, before[f], reply):
                 changed.add(f)
             for item in incoming[f]:
-                post(item["finding_id"], "request", item["from_feature"], f, item["concern"],
-                     "revised" if f in changed else "answered without revision", revision_of(f))
+                design_request(item, item["from_feature"],
+                               "revised" if f in changed else "answered without revision",
+                               number, {**before, f: reply})
 
         def recheck(f, replies):
             return call(
@@ -755,7 +765,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         verified_progress = False
         for f in mine:
             result = rechecks[f]
-            verified_progress |= verdicts(f, mine[f], set(result["verified"]), changed)
+            verified_progress |= verdicts(f, mine[f], set(result["verified"]), changed, number)
             new_requests = [r for r in snapshot[f].get("requests", []) if r not in outbound[f]]
             requests = result["requests"]
             agreed[f] = {**snapshot[f], "requests": requests + [r for r in new_requests if r not in requests]}
@@ -1108,8 +1118,50 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         post_handoff("reopened", review["reason"])
         handoff_failures[consumer] = [review["reason"]]
         unavailable |= parked_features({consumer: handoff_failures[consumer]}, agreed)
+    # Trusted acceptance suites can also check a receiving crew's own plan.
+    # This catches a consumer that misapplies a valid producer contract.
+    for owner, requirement in getattr(type(integration), "design_contracts", ()):
+        if owner in unavailable:
+            continue
+        label = f"{owner}: verify acceptance contract"
+
+        def verify_design():
+            return call(
+                crews[owner]["critic"], label,
+                "Check the exact feature design against the host's acceptance requirement. "
+                "Mark usable only if the design explicitly agrees; identify a concrete "
+                "contradiction or missing behavior in reason. The original brief controls scope.",
+                {"requirement": requirement, "feature": by_id[owner], "design": agreed[owner],
+                 "original_brief": goal}, obj(usable={"type": "boolean"}, reason=STR))
+
+        def post_design(status, text):
+            post(f"acceptance:{owner}", "check", "Orchestrator", owner, text, status, revision_of(owner),
+                 requirement_id=checkpoint_digest(requirement),
+                 input_digest=checkpoint_digest([agreed[owner], goal]))
+
+        review = verify_design()
+        if not review["usable"]:
+            post_design("open", review["reason"])
+            previous = agreed[owner]
+            repair = call(
+                crews[owner]["lead"], f"{owner}: repair acceptance contract",
+                "Correct your feature's interface and plan to satisfy the exact requirement. "
+                "Preserve other constraints, permissions, integration boundaries and crew ownership.",
+                {"requirement": requirement, "missing": review["reason"], "design": previous,
+                 "original_brief": goal}, PROPOSAL)
+            if revise(owner, previous, repair):
+                agreed[owner] = {**previous, **repair}
+                post_design("revised", requirement)
+                review = verify_design()
+        if review["usable"]:
+            post_design("verified", requirement)
+        else:
+            post_design("reopened", review["reason"])
+            handoff_failures[owner] = [review["reason"]]
+            unavailable |= parked_features({owner: handoff_failures[owner]}, agreed)
+
     if handoff_failures:
-        reconciliation_error = "Required crew handoff remains unresolved: " + ", ".join(sorted(handoff_failures))
+        reconciliation_error = "Required crew handoff or acceptance contract remains unresolved: " + ", ".join(sorted(handoff_failures))
         emit(reconciliation_error)
     if waiting:
         ask_operator(waiting, [f for f in ids if f in human_blocked])
@@ -1148,20 +1200,83 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return {f: ready_designs[f] for f in ids if f in needed}
 
     proposals = {}
-    for wave in waves:
-        check_stop()
-        proposals.update(_parallel([f["id"] for f in wave if f["id"] in ready_designs], lambda f: call(
+    required_artifacts = getattr(type(integration), "required_artifacts", {})
+    reserved_paths = {path: feature for feature, paths in required_artifacts.items() for path in paths}
+    artifact_failures = {}
+
+    def build_preview(f):
+        required = set(required_artifacts.get(f, ()))
+        reserved_for_others = {path for path, owner in reserved_paths.items() if owner != f}
+        payload = {"feature": by_id[f], "designs": build_designs(f), **shared, **brief_context,
+                   "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}}
+        if required or reserved_for_others:
+            payload["required_paths"] = sorted(required)
+            payload["paths_reserved_for_others"] = sorted(reserved_for_others)
+        preview = call(
             crews[f]["builder"], f"{f}: build preview",
             "Propose only files owned by this feature. Use the revised peer interfaces and "
             "dependency files as given. A shared contract, if present, governs all crews. "
-            "No edits to another crew's files. Produce a preview, not test claims.",
-            {"feature": by_id[f], "designs": build_designs(f), **shared, **brief_context,
-             "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}},
-            None)))
+            "No edits to another crew's files. Produce a preview, not test claims."
+            + (" Deliver every required_paths file; do not claim any paths_reserved_for_others."
+               if required or reserved_for_others else ""), payload, None)
+
+        def discrepancies(candidate):
+            paths = {file["path"] for file in candidate["files"]}
+            return sorted(required - paths), sorted(paths & reserved_for_others)
+
+        missing, misowned = discrepancies(preview)
+        if not missing and not misowned:
+            return preview
+        requirement = {"required": sorted(required), "reserved_for_others": sorted(reserved_for_others)}
+
+        def post_delivery(status, candidate, text):
+            post(f"delivery:{f}", "check", "Orchestrator", f, text, status, _files_revision(candidate["files"]),
+                 requirement_id=checkpoint_digest(requirement),
+                 input_digest=checkpoint_digest([candidate["files"], payload]))
+
+        def message(missing, misowned):
+            return "; ".join((["Missing required: " + ", ".join(missing)] if missing else [])
+                             + (["Owned by another crew: " + ", ".join(misowned)] if misowned else []))
+
+        text = message(missing, misowned)
+        post_delivery("open", preview, text)
+        corrected = call(
+            crews[f]["builder"], f"{f}: deliver required artifacts",
+            "Correct the exact file delivery problem. Publish the full implementation of your "
+            "approved feature, including required paths, not a README or a blocker report in "
+            "place of code. Preserve owned files and remove paths reserved for other crews. "
+            "Use the brief and approved interfaces. Do not alter checks or expand permissions.",
+            {**payload, "defect": text, "previous_files": preview["files"]}, None)
+        missing, misowned = discrepancies(corrected)
+        if missing or misowned:
+            text = message(missing, misowned)
+            post_delivery("reopened", corrected, text)
+            return {"delivery_error": text}
+        post_delivery("verified", corrected, "Required artifacts delivered by their owning crew.")
+        return corrected
+
+    for wave in waves:
+        check_stop()
+        blocked_by_delivery = [f for f in wave if f["id"] in ready_designs and
+                               any(dep in artifact_failures for dep in f["depends_on"])]
+        for f in blocked_by_delivery:
+            artifact_failures[f["id"]] = "A required dependency did not deliver its files."
+            label = f"{f['id']}: build preview"
+            progress(label, "running", None)
+            progress(label, "failed", "Build deferred: " + artifact_failures[f["id"]])
+        for f, result in _parallel([f["id"] for f in wave if f["id"] in ready_designs
+                                    and f["id"] not in artifact_failures], build_preview).items():
+            if "delivery_error" in result:
+                artifact_failures[f] = result["delivery_error"]
+            else:
+                proposals[f] = result
     if waiting:
         raise WaitingForDecision()
     if reconciliation_error:
         raise ValueError(reconciliation_error)
+    if artifact_failures:
+        raise ValueError("Required crew artifacts not delivered: " + "; ".join(
+            f"{f}: {error}" for f, error in artifact_failures.items()))
     files = _combine(proposals)
     result = {"backlog": backlog, "collaboration": collaboration,
               "implementation_preview": {"files": files}, "verification": "NOT_RUN"}
@@ -1218,14 +1333,19 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     post(f"qa:{check['name']}", "check", "Integration QA",
                          ", ".join(o for o in ids if o in check["owners"]), check["name"], "revised",
                          f"{f} {_files_revision(proposals[f]['files'])}")
+        def repair_request(item, sender, status, owner_files):
+            owner = item["target"]
+            tracked_request(item, sender, status, _files_revision(owner_files),
+                            [owner_files, proposals[sender]["files"], observed],
+                            f"{owner}: answer repair requests", f"{sender}: recheck repair requests")
+
         incoming, mine = {f: [] for f in ids}, {}
         for sender in owners:
             for index, need in enumerate(repairs[sender]["requests"], 1):
                 item = {"finding_id": f"repair:{sender}:{index}", "from_feature": sender, **need}
                 incoming[need["target"]].append(item)
                 mine.setdefault(sender, []).append(item)
-                post(item["finding_id"], "request", sender, need["target"], need["concern"], "open",
-                     _files_revision(proposals[need["target"]]["files"]))
+                repair_request(item, sender, "open", proposals[need["target"]]["files"])
         if any(len(items) > MAX_ITEMS for items in incoming.values()):
             raise ValueError("Too many repair requests for one crew. Narrow the brief.")
         before = {f: proposals[f]["files"] for f in ids}
@@ -1250,8 +1370,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             def answered(t, reply):
                 status = "revised" if reply["files"] != before[t] else "answered without revision"
                 for item in incoming[t]:
-                    post(item["finding_id"], "request", item["from_feature"], t, item["concern"], status,
-                         _files_revision(reply["files"]))
+                    repair_request(item, item["from_feature"], status, reply["files"])
 
             def recheck(s, replies):
                 return call(
@@ -1275,8 +1394,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     status = ("reopened" if item["finding_id"] not in rechecks[s]["verified"]
                               else "verified" if replies[t]["files"] != before[t]
                               else "accepted without revision")
-                    post(item["finding_id"], "request", s, t, item["concern"], status,
-                         _files_revision(proposals[t]["files"]))
+                    repair_request(item, s, status, proposals[t]["files"])
             repair_requests = {"repair_requests": {"requests": mine, "owner_answers": replies,
                                                    "requester_rechecks": rechecks}}
         files = _combine(proposals)

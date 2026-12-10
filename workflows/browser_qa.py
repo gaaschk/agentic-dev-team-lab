@@ -70,6 +70,13 @@ class LoanBrowserSuite:
     handoffs = (("funding", "servicing",
                  "funding.opening_principal(db, application_id) returns integer cents from the "
                  "authoritative release record, or None before release; servicing must use that read."),)
+    design_contracts = (
+        ("web", "Avery can submit only her own draft using a server-side borrower session. "
+                "Approval, release, and payment are staff-only. Do not let a staff-only mutation "
+                "rule disable borrower submission. The web crew owns the app.py bootstrap and "
+                "routes, using the peer operations for changes to persisted loan state."),
+    )
+    required_artifacts = {"web": ("app.py",)}
     scope = SCOPE
 
     def _images(self, check_stop):

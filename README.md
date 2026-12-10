@@ -792,7 +792,15 @@ missing, Funding gets one targeted repair and Servicing rechecks it. A
 still-broken handoff defers its dependents without asking the operator. This is
 a sample contract, not a fixed crew roster or a new requirement for custom briefs.
 
-Host-declared handoff transitions are saved with the run checkpoint. **History →
+The host also checks the web crew's design for the distinction between borrower
+submission and staff-only actions. If the design conflicts, its owner repairs
+it before building. The web crew must deliver the reserved root `app.py` before
+browser QA. Missing or misowned required files generate a targeted repair; only
+dependent builds are deferred if that repair fails.
+
+Host-declared handoffs and cross-crew follow-up and integration-repair requests
+are saved with the run checkpoint. Each cross-crew request names the owner's
+work item and the requesting crew's verification step. **History →
 View crew handoffs** opens a read-only record even after restart; resuming the same
 run restores them in Workboard without duplicating replayed transitions. Runs
 made before this change cannot recover previously unsaved events. Other Workboard
