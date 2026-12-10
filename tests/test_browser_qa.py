@@ -327,6 +327,8 @@ class BrowserGateTests(TestCase):
                 elif phase == "adopt pinned sample contract":
                     self.assertIn("shared_contract", task)
                     self.assertIn("writable isolated volume", task)
+                    self.assertNotIn("previous_own_design", task)
+                    self.assertNotIn("draft interface", task)
                     result = {"interface": "Use the pinned interface.", "plan": "Build", "blockers": []}
                 elif phase == "verify funding handoff":
                     result = {"usable": False, "reason": "Funding did not publish opening principal."}
