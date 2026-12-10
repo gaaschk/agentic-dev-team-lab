@@ -1,5 +1,7 @@
 import json
 import os
+import tempfile
+from uuid import uuid4
 from pathlib import Path
 from contextlib import nullcontext
 from unittest import TestCase, skipUnless
@@ -45,11 +47,68 @@ class BrowserGateTests(TestCase):
     def test_unresolved_handoff_does_not_ask_owner_or_build_dependents(self):
         self.simulate(False)
 
-    def simulate(self, accept, *, use_browser=False):
+    @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
+    def test_verified_handoff_replays_without_spending_another_model_call(self):
+        from team_agents.run_checkpoint import RunCheckpoint
+        from test_webapp import _import_webapp
+        web = _import_webapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "checkpoint.db"
+            run_id = str(uuid4())
+            checkpoint = RunCheckpoint(db, run_id)
+            first = web.WebIO()
+            first.restore_handoffs(checkpoint)
+            self.simulate(True, checkpoint=checkpoint, record=first.post_board)
+            saved = checkpoint.saved()
+            self.assertGreater(saved, 0)
+            reopened = RunCheckpoint(db, run_id)
+            resumed = web.WebIO()
+            resumed.restore_handoffs(reopened)
+            self.simulate(True, checkpoint=reopened, record=resumed.post_board, replay=True)
+            self.assertEqual(reopened.saved(), saved)
+            self.assertEqual(resumed.workboard, first.workboard)
+            self.assertEqual([e["status"] for e in reopened.handoff_events()],
+                             ["open", "revised", "verified"])
+
+    @skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
+    def test_resume_after_interruption_between_repair_and_verification(self):
+        from team_agents.run_checkpoint import RunCheckpoint
+        from test_webapp import _import_webapp
+        web = _import_webapp()
+
+        class Interrupted(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "checkpoint.db"
+            run_id = str(uuid4())
+            checkpoint = RunCheckpoint(db, run_id)
+            original = web.WebIO()
+            original.restore_handoffs(checkpoint)
+
+            def interrupt_after_repair(item):
+                original.post_board(item)
+                if item["status"] == "revised":
+                    raise Interrupted()
+
+            with self.assertRaises(Interrupted):
+                self.simulate(True, checkpoint=checkpoint, record=interrupt_after_repair)
+            reopened = RunCheckpoint(db, run_id)
+            resumed = web.WebIO()
+            resumed.restore_handoffs(reopened)
+            self.assertEqual([e["status"] for e in reopened.handoff_events()], ["open", "revised"])
+            self.simulate(True, checkpoint=reopened, record=resumed.post_board, replay="interrupted")
+            self.assertEqual([e["status"] for e in reopened.handoff_events()],
+                             ["open", "revised", "verified"])
+
+    def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False):
         suite = LoanBrowserSuite()
         events, board = [], []
         def decide(_, task, *, stage, **kwargs):
             events.append(stage)
+            if (replay and " handoff" in stage
+                    and not (replay == "interrupted" and stage.endswith(" after repair"))):
+                self.fail(f"Checkpoint should reuse the completed handoff call: {stage}")
             if stage == "Feature crew staffing":
                 result = {"crews": [{"feature": f, "lead": "architect", "critic": "qa",
                                      "builder": "implementer"} for f in PATHS]}
@@ -77,6 +136,11 @@ class BrowserGateTests(TestCase):
                     self.fail(stage)
             return json.dumps(result)
 
+        def post(item):
+            board.append(item)
+            if record:
+                record(item)
+
         def ask(*_):
             self.fail("A technical handoff must not reach the operator")
 
@@ -84,16 +148,17 @@ class BrowserGateTests(TestCase):
               patch.object(suite, "run", return_value={"verdict": "PASS", "checks": []})):
             if accept:
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                             emit=lambda *_: None, board=board.append, ask_operator=ask)
+                             emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint)
                 self.assertEqual(result["verification"], "PASS", result["integration_evidence"])
                 if use_browser:
                     self.assertEqual(result["integration_evidence"][-1]["checks"][0]["status"], "PASS")
-                self.assertLess(events.index("servicing: verify funding handoff after repair"),
-                                events.index("servicing: build preview"))
+                if not replay:
+                    self.assertLess(events.index("servicing: verify funding handoff after repair"),
+                                    events.index("servicing: build preview"))
             else:
                 with self.assertRaisesRegex(ValueError, "Required crew handoff"):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                        emit=lambda *_: None, board=board.append, ask_operator=ask)
+                        emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint)
                 self.assertNotIn("servicing: build preview", events)
                 self.assertNotIn("web: build preview", events)
                 self.assertIn("intake: build preview", events)

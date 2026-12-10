@@ -781,6 +781,12 @@ missing, Funding gets one targeted repair and Servicing rechecks it. A
 still-broken handoff defers its dependents without asking the operator. This is
 a sample contract, not a fixed crew roster or a new requirement for custom briefs.
 
+Host-declared handoff transitions are saved with the run checkpoint. **History →
+View crew handoffs** opens a read-only record even after restart; resuming the same
+run restores them in Workboard without duplicating replayed transitions. Runs
+made before this change cannot recover previously unsaved events. Other Workboard
+items still describe the live run only.
+
 Prepare a trusted local Docker runtime once:
 
 ```sh

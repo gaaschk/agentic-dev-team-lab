@@ -36,6 +36,12 @@ SCHEMA = (
 )
 
 
+# Optional additive table: existing v1 stores (and older app versions) remain usable.
+HANDOFF_SCHEMA = """CREATE TABLE IF NOT EXISTS crew_handoff_events (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, event_digest TEXT NOT NULL,
+    event TEXT NOT NULL, UNIQUE (run_id, event_digest))"""
+
+
 class CheckpointError(ValueError):
     """The checkpoint is missing, from another version, or failed its integrity check."""
 
@@ -152,6 +158,26 @@ class RunCheckpoint:
         with self._transaction() as db:
             db.execute("INSERT OR IGNORE INTO crew_approvals VALUES (?, ?, ?, ?)",
                        (self.run_id, gate, artifact_digest, _now()))
+
+    def record_handoff(self, event):
+        """Append a transition once, including the exact handoff inputs in its identity."""
+        value = canonical(event)
+        with self._transaction() as db:
+            db.execute(HANDOFF_SCHEMA)
+            return db.execute("INSERT OR IGNORE INTO crew_handoff_events (run_id, event_digest, event)"
+                              " VALUES (?, ?, ?)", (self.run_id, digest(event), value)).rowcount == 1
+
+    def handoff_events(self):
+        """Replay in commit order; older checkpoints have no handoff history."""
+        if not self.path.exists():
+            return []
+        with self._transaction() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                              " AND name = 'crew_handoff_events'").fetchone():
+                return []
+            rows = db.execute("SELECT event, event_digest FROM crew_handoff_events"
+                              " WHERE run_id = ? ORDER BY id", (self.run_id,)).fetchall()
+        return [self._load(*row) for row in rows]
 
     def saved(self):
         """How many validated replies this run kept, without reading them (for listings)."""

@@ -66,6 +66,25 @@ class RunCheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(CheckpointError, "version"):
             checkpoint.saved()
 
+    def test_optional_handoff_table_checks_integrity_without_changing_legacy_replies(self):
+        checkpoint = RunCheckpoint(self.path, self.run_id)
+        key = "a" * 64
+        checkpoint.complete(checkpoint.reserve("design", key), {"plan": "keep"})
+        self.assertEqual(checkpoint.handoff_events(), [])
+        with sqlite3.connect(self.path) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master"
+                                         " WHERE name = 'crew_handoff_events'").fetchone())
+        event = {"status": "open"}
+        self.assertTrue(checkpoint.record_handoff(event))
+        self.assertFalse(checkpoint.record_handoff(event))
+        self.assertEqual(checkpoint.handoff_events(), [event])
+        self.assertEqual(checkpoint.completed("design", key), {"plan": "keep"})
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (VERSION,))
+            db.execute("UPDATE crew_handoff_events SET event = ?", ('{"status":"verified"}',))
+        with self.assertRaisesRegex(CheckpointError, "integrity"):
+            checkpoint.handoff_events()
+
     def test_non_database_file_is_refused_not_overwritten(self):
         self.path.write_bytes(b"not a database" * 100)
         with self.assertRaises(CheckpointError):

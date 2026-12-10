@@ -40,6 +40,50 @@ class ProjectHistoryWebTests(TestCase):
                 self.assertEqual(client.post(f"/runs/{past}/brief").status_code, 405)
                 self.assertEqual(history.get(past)["status"], "completed")
 
+    def test_handoffs_remain_visible_after_restart_and_replay_is_idempotent(self):
+        web = _import_webapp()
+        with tempfile.TemporaryDirectory() as tmp:
+            history = ProjectHistory(Path(tmp) / "history.db")
+            run_id = history.start("Loan demo", "", workflow="feature-crews")
+            other = history.start("Other demo", "", workflow="feature-crews")
+            history.update(run_id, "running")
+            first = web.WebIO()
+            with patch.object(web, "project_history", history):
+                checkpoint = web.run_checkpoint(run_id)
+                first.restore_handoffs(checkpoint)
+                item = {"id": "funding:servicing", "kind": "request", "requester": "servicing",
+                        "owner": "funding", "requirement_id": "opening-principal",
+                        "text": "<script>literal</script>", "status": "open",
+                        "revision": "design r1", "input_digest": "original-design"}
+                first.post_board(item)
+                revised = dict(item, status="revised", revision="design r2", input_digest="new-design")
+                first.post_board(revised)
+                with patch.object(web, "run_state", {"io": None}):
+                    client = web.app.test_client()
+                    url = f"/runs/{run_id}/handoffs"
+                    saved = client.get(url)
+                    self.assertEqual(saved.status_code, 200)
+                    self.assertEqual(saved.headers["Cache-Control"], "no-store")
+                    self.assertIn(b"open \xe2\x86\x92 revised", saved.data)
+                    self.assertNotIn(b"<script>", saved.data)
+                    self.assertIn(b"&lt;script&gt;literal&lt;/script&gt;", saved.data)
+                    self.assertIn(b"No durable crew handoffs", client.get(f"/runs/{other}/handoffs").data)
+                    self.assertEqual(client.get(f"/runs/{uuid4()}/handoffs").status_code, 404)
+                    self.assertEqual(client.post(url).status_code, 405)
+
+                resumed = web.WebIO()
+                resumed.restore_handoffs(web.run_checkpoint(run_id))
+                resumed.post_board(item)
+                resumed.post_board(revised)
+                self.assertEqual(resumed.workboard, first.workboard)
+                resumed.post_board(dict(revised, status="verified"))
+                resumed.post_board(dict(item, input_digest="different-design"))
+                with patch.object(web, "run_state", {"io": resumed}):
+                    board = web.app.test_client().get("/state").get_json()["workboard"]
+                    self.assertEqual([step["status"] for step in board[0]["lifecycle"]],
+                                     ["open", "revised", "verified", "open"])
+                    self.assertNotIn("input_digest", board[0])
+
     def test_start_revises_then_retry_creates_a_separate_run(self):
         web = _import_webapp()
         brief = "Keep this original request."

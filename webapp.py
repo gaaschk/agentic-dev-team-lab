@@ -134,13 +134,26 @@ class WebIO:
         self.started_at = None
         self.resumed = False
         self.lease = None  # held for a recorded feature-crew run; the OS drops it if we die
-        self.workboard = {}  # item ID -> latest item plus its lifecycle
+        self.workboard = {}  # item identity -> latest item plus its lifecycle
+        self.board_checkpoint = None
+
+    def restore_handoffs(self, checkpoint):
+        for item in checkpoint.handoff_events():
+            self._apply_board(item)
+        self.board_checkpoint = checkpoint
+
+    def _apply_board(self, item):
+        key = (item["id"], item.get("requirement_id"))
+        entry = self.workboard.setdefault(key, {"lifecycle": []})
+        entry.update({k: v for k, v in item.items() if k not in ("requirement_id", "input_digest")})
+        entry["lifecycle"].append({"status": item["status"], "revision": item["revision"]})
 
     def post_board(self, item):
         with self.lock:
-            entry = self.workboard.setdefault(item["id"], {"lifecycle": []})
-            entry.update(item)
-            entry["lifecycle"].append({"status": item["status"], "revision": item["revision"]})
+            if (self.board_checkpoint is not None and "requirement_id" in item
+                    and not self.board_checkpoint.record_handoff(item)):
+                return  # Cached stages may replay; do not move an already saved item backwards.
+            self._apply_board(item)
 
     def request_stop(self, run_id, persist=None):
         with self.lock:
@@ -614,6 +627,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     if reconciliation_note:
                         history_notes.append(reconciliation_note)
                     reconciliation_note = "\n\n".join(history_notes)
+                io.restore_handoffs(run_checkpoint(io.run_id))
                 project_history.update(io.run_id, "running")
             except (OSError, sqlite3.Error, KeyError, ValueError):
                 if io.lease:
@@ -1617,6 +1631,14 @@ async function loadHistory() {
       viewBrief.rel = 'noopener';
       viewBrief.textContent = 'View brief (new tab)';
       actions.append(viewBrief);
+      if (project.workflow === 'feature-crews') {
+        const viewHandoffs = document.createElement('a');
+        viewHandoffs.href = '/runs/' + encodeURIComponent(project.id) + '/handoffs';
+        viewHandoffs.target = '_blank';
+        viewHandoffs.rel = 'noopener';
+        viewHandoffs.textContent = 'View crew handoffs (new tab)';
+        actions.append(viewHandoffs);
+      }
       if (project.download_url) {
         const download = document.createElement('a');
         download.href = project.download_url;
@@ -1984,6 +2006,52 @@ def project_brief(run_id):
             return "Project brief not found.", 404
         brief = saved["brief"]
     return render_template_string(PROJECT_BRIEF_PAGE, brief=brief), 200, {
+        "Cache-Control": "no-store",
+    }
+
+
+HANDOFF_HISTORY_PAGE = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crew handoffs | Agentic Dev Team</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<main class="project-brief-page">
+  <h1>Crew handoffs</h1>
+  <p>Saved handoff transitions for this run. A verified handoff is not a release check.</p>
+  {% for item in items %}
+  <section>
+    <h2>{{ item.requester }} → {{ item.owner }}</h2>
+    <p>{{ item.text }}</p>
+    <p>{{ item.lifecycle | map(attribute='status') | join(' → ') }}</p>
+    <ol>
+    {% for step in item.lifecycle %}<li>{{ step.status }} ({{ step.revision }})</li>{% endfor %}
+    </ol>
+  </section>
+  {% else %}
+  <p>No durable crew handoffs were recorded for this run.</p>
+  {% endfor %}
+</main>
+</body>
+</html>
+"""
+
+
+@app.get("/runs/<uuid:run_id>/handoffs")
+def project_handoffs(run_id):
+    try:
+        saved = project_history.get(run_id)
+        if not saved or saved["workflow"] != "feature-crews":
+            return "Feature-crew run not found.", 404
+        view = WebIO()
+        view.restore_handoffs(run_checkpoint(str(run_id)))
+    except (OSError, sqlite3.Error, CheckpointError):
+        return "Could not load saved crew handoffs.", 503
+    return render_template_string(HANDOFF_HISTORY_PAGE, items=view.workboard.values()), 200, {
         "Cache-Control": "no-store",
     }
 

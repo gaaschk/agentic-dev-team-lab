@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
+from team_agents.run_checkpoint import digest as checkpoint_digest
 from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
 from team_agents.model_config import agent_model
@@ -292,9 +293,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     orchestrator_task marks work performed without an agent."""
     roster = load_profiles() if roster is None else roster
 
-    def post(item_id, kind, requester, owner, text, status, revision):
+    def post(item_id, kind, requester, owner, text, status, revision, **identity):
         board({"id": item_id, "kind": kind, "requester": requester, "owner": owner,
-               "text": text[:600], "status": status, "revision": revision})
+               "text": text[:600], "status": status, "revision": revision, **identity})
 
     def model_request(role, label, instructions, payload, schema=None, *, default_limit=None, design_limits=None):
         default_limit = MAX_TEXT if default_limit is None else default_limit
@@ -1070,11 +1071,17 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  "consumer_design": consumer_design, "shared_contract": contract, **brief_context},
                 obj(usable={"type": "boolean"}, reason=STR))
 
+        def post_handoff(status, text):
+            # "design r1" alone can refer to a different design after a resume.
+            post(item_id, "request", consumer, producer, text, status, revision_of(producer),
+                 requirement_id=checkpoint_digest(requirement),
+                 input_digest=checkpoint_digest([agreed[producer], consumer_design, contract, brief_context]))
+
         review = verify_handoff(producer_design, "")
         if review["usable"]:
-            post(item_id, "request", consumer, producer, requirement, "verified", revision_of(producer))
+            post_handoff("verified", requirement)
             continue
-        post(item_id, "request", consumer, producer, review["reason"], "open", revision_of(producer))
+        post_handoff("open", review["reason"])
         repair = call(
             crews[producer]["lead"], f"{producer}: repair handoff for {consumer}",
             "Revise only your own interface and plan to satisfy the required handoff and the reported "
@@ -1084,12 +1091,12 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
              "consumer_design": consumer_design, "shared_contract": contract, **brief_context}, PROPOSAL)
         if revise(producer, producer_design, repair):
             agreed[producer] = {**producer_design, **repair}
-            post(item_id, "request", consumer, producer, requirement, "revised", revision_of(producer))
+            post_handoff("revised", requirement)
             review = verify_handoff(agreed[producer], " after repair")
             if review["usable"]:
-                post(item_id, "request", consumer, producer, requirement, "verified", revision_of(producer))
+                post_handoff("verified", requirement)
                 continue
-        post(item_id, "request", consumer, producer, review["reason"], "reopened", revision_of(producer))
+        post_handoff("reopened", review["reason"])
         handoff_failures[consumer] = [review["reason"]]
         unavailable |= parked_features({consumer: handoff_failures[consumer]}, agreed)
     if handoff_failures:
