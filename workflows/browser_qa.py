@@ -1,0 +1,176 @@
+"""Trusted browser gate for the bundled fictional loan sample only."""
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+from time import monotonic
+from uuid import uuid4
+
+from team_agents.candidate_store import candidate_digest
+from team_agents.qa_verify import _materialize
+
+CHECKER = Path(__file__).resolve().parents[1] / "examples/loan_browser_pilot/check.cjs"
+PYTHON_IMAGE = "python:3.12-slim-bookworm"
+BROWSER_IMAGE = "lab-loan-browser:1.58.2"
+LIMITS = ("--pull=never", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
+          "--pids-limit=192", "--cpus=1", "--log-driver=none",
+          "--tmpfs=/tmp:rw,nosuid,nodev,size=128m")
+SCOPE = "Host-owned Chromium lifecycle check of the fictional loan app; no deployment checks."
+STEPS = {
+    "before": ("borrower isolation", "borrower submission", "staff approval and funding",
+               "staff payment and replay", "borrower cannot post payment"),
+    "after": ("balance and replay survive restart",),
+}
+STEP_OWNERS = {
+    "application did not start": ("web",),
+    "borrower isolation": ("web",),
+    "borrower submission": ("intake", "web"),
+    "staff approval and funding": ("funding", "web"),
+    "staff payment and replay": ("servicing", "web"),
+    "borrower cannot post payment": ("web",),
+    "balance and replay survive restart": ("funding", "servicing", "web"),
+}
+
+
+
+class BrowserUnavailable(Exception):
+    pass
+
+
+def _docker(*args, timeout=15, check_stop=lambda: None, stdin=None):
+    """Call Docker directly and poll cancellation even during the browser check."""
+    binary = shutil.which("docker")
+    if not binary:
+        raise BrowserUnavailable("Docker is not installed.")
+    deadline = monotonic() + timeout
+    with subprocess.Popen([binary, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL) as process:
+        try:
+            while True:
+                check_stop()
+                try:
+                    out, _ = process.communicate(input=stdin, timeout=min(.25, max(.01, deadline - monotonic())))
+                    return process.returncode, out.decode(errors="replace").strip()
+                except subprocess.TimeoutExpired:
+                    stdin = None  # communicate retains the pending input after a timeout.
+                    if monotonic() >= deadline:
+                        raise BrowserUnavailable("The isolated browser runtime timed out.") from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+class LoanBrowserSuite:
+    owners = {"intake", "funding", "servicing", "web"}
+    handoffs = (("funding", "servicing",
+                 "funding.opening_principal(db, application_id) returns integer cents from the "
+                 "authoritative release record, or None before release; servicing must use that read."),)
+    scope = SCOPE
+
+    def _images(self, check_stop):
+        images = []
+        for tag in (PYTHON_IMAGE, BROWSER_IMAGE):
+            code, image = _docker("image", "inspect", "--format", "{{.Id}}", tag, check_stop=check_stop)
+            if code or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+                raise BrowserUnavailable(f"Start local Docker and prepare {tag} for browser QA.")
+            images.append(image)
+        return images
+
+    def runtime_problem(self):
+        try:
+            self._images(lambda: None)
+        except (BrowserUnavailable, OSError) as exc:
+            return str(exc)
+        return None
+
+    def run(self, files, *, check_stop=lambda: None):
+        identifiers = {
+            "candidate_digest": candidate_digest(files),
+            "suite_digest": hashlib.sha256(b"loan-browser-v1\0" + CHECKER.read_bytes()).hexdigest(),
+        }
+
+        def evidence(status, reason, owners=None):
+            return {**identifiers, "verdict": {"PASS": "PASS", "FAIL": "CHANGES_REQUIRED",
+                     "NOT_RUN": "NOT_RUN"}[status], "checks": [
+                         {"name": "Fictional loan browser lifecycle", "owners": sorted(self.owners if owners is None else owners),
+                          "status": status, "reason": reason}]}
+
+        if not any(f["path"] == "app.py" for f in files):
+            return evidence("FAIL", "Missing app.py, the web crew's entry point.", ("web",))
+        prefix = "lab-loan-" + uuid4().hex
+        anchor, app, browser, data, source = (
+            f"{prefix}-{part}" for part in ("net", "app", "browser", "db", "source"))
+        cleanup = []
+
+        def docker(*args, **kwargs):
+            return _docker(*args, check_stop=check_stop, **kwargs)
+
+        def require(*args, **kwargs):
+            code, out = docker(*args, **kwargs)
+            if code:
+                raise BrowserUnavailable("The isolated browser runtime could not start.")
+            return out
+
+        try:
+            images = self._images(check_stop)
+            identifiers.update(python_image=images[0], browser_image=images[1])
+            with TemporaryDirectory(prefix="lab-browser-") as temp:
+                candidate = Path(temp) / "candidate"
+                _materialize({"files": files}, candidate)
+                archive = BytesIO()
+                with tarfile.open(fileobj=archive, mode="w") as tar:
+                    for path in sorted(candidate.iterdir()):
+                        tar.add(path, arcname=path.name)
+                # No host paths are mounted. The anchor keeps capped storage
+                # and an isolated loopback alive across the app restart.
+                for volume, opts in ((data, "size=32m,uid=1000,gid=1000,mode=0700"),
+                                     (source, "size=16m,mode=0755")):
+                    cleanup.append(("volume", "rm", volume))
+                    require("volume", "create", "--driver", "local", "--opt", "type=tmpfs",
+                            "--opt", "device=tmpfs", "--opt", f"o={opts},nosuid,nodev,noexec", volume)
+                cleanup.append(("rm", "-f", anchor))
+                require("run", "-d", "--name", anchor, *LIMITS, "--network=none",
+                        "--memory=96m", "--mount", f"type=volume,src={data},dst=/data,volume-nocopy",
+                        "--mount", f"type=volume,src={source},dst=/candidate,volume-nocopy",
+                        "--entrypoint", "python3", images[0], "-c", "import time; time.sleep(240)")
+                require("exec", "-i", anchor, "tar", "-x", "-C", "/candidate", "-f", "-",
+                        "--no-same-owner", stdin=archive.getvalue())
+                for phase in ("before", "after"):
+                    cleanup.append(("rm", "-f", app))
+                    require("run", "-d", "--name", app, *LIMITS, "--network", f"container:{anchor}",
+                            "--memory=160m", "--user=1000:1000", "--workdir=/candidate",
+                            "--env", "LAB_DEMO_DB=/data/loan.sqlite3", "--env", "PYTHONDONTWRITEBYTECODE=1",
+                            "--mount", f"type=volume,src={data},dst=/data,volume-nocopy",
+                            "--mount", f"type=volume,src={source},dst=/candidate,readonly,volume-nocopy",
+                            "--entrypoint", "python3", images[0], "-B", "app.py")
+                    cleanup.append(("rm", "-f", browser))
+                    code, out = docker("run", "-i", "--rm", "--name", browser, *LIMITS,
+                        "--network", f"container:{anchor}", "--memory=640m", "--shm-size=128m",
+                        "--user=1000:1000", "--env", "HOME=/tmp",
+                        "--entrypoint", "node", images[1], "-", phase, timeout=50,
+                        stdin=CHECKER.read_bytes())
+                    steps = out.splitlines()
+                    expected = STEPS[phase]
+                    if code >= 125 or code < 0:
+                        raise BrowserUnavailable("The isolated Chromium container could not run.")
+                    if not steps or steps[0] != "browser started":
+                        raise BrowserUnavailable("Chromium could not start.")
+                    steps = tuple(steps[1:])
+                    if code or steps != expected:
+                        step = expected[min(len(steps), len(expected)) - 1] if steps else "application did not start"
+                        return evidence("FAIL", f"Browser check failed: {step}.", STEP_OWNERS[step])
+                    require("rm", "-f", app)
+                return evidence("PASS", "Submission, approval, funding, payment, and replay passed after restart.")
+        except (BrowserUnavailable, OSError) as exc:
+            return evidence("NOT_RUN", str(exc))
+        finally:
+            for command in reversed(list(dict.fromkeys(cleanup))):
+                try:
+                    _docker(*command, timeout=8)
+                except (BrowserUnavailable, OSError):
+                    pass

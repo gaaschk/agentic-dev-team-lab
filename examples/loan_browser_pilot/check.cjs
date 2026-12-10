@@ -1,0 +1,97 @@
+/* Maintained by the host, never copied from the candidate. */
+const { chromium } = require("playwright");
+const assert = require("node:assert/strict");
+const origin = "http://127.0.0.1:8080";
+const appPath = "/applications/1";
+
+async function login(browser, role, visible = true) {
+    const context = await browser.newContext({javaScriptEnabled: false, serviceWorkers: "block"});
+    await context.route("**/*", route =>
+        new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage();
+    page.setDefaultTimeout(4000);
+    await page.goto(origin + "/login", {waitUntil: "domcontentloaded"});
+    await page.locator('select[name="role"]').selectOption(role);
+    const response = page.waitForResponse(res => res.url() === origin + appPath &&
+        res.request().method() === "GET");
+    await page.getByRole("button", {name: "Sign in", exact: true}).click();
+    assert.ok((visible ? [200] : [403, 404]).includes((await response).status()));
+    return {context, page};
+}
+
+async function action(page, label, suffix) {
+    const posted = page.waitForResponse(res => res.url() === origin + appPath + "/" + suffix &&
+        res.request().method() === "POST");
+    await page.getByRole("button", {name: label, exact: true}).click();
+    assert.ok([302, 303].includes((await posted).status()));
+    assert.equal(new URL(page.url()).pathname, appPath);
+}
+
+async function state(page, status, balance, count) {
+    const visibleText = async (id, expected) => {
+        const item = page.locator(id);
+        await item.waitFor({state: "visible"});
+        assert.equal((await item.innerText()).trim(), String(expected));
+    };
+    await visibleText("#status", status);
+    if (balance !== undefined) {
+        await visibleText("#balance-cents", balance);
+        await visibleText("#payment-count", count);
+    }
+}
+
+async function pay(page) {
+    await page.locator('input[name="payment_id"]').fill("fictional-payment-1");
+    await page.locator('input[name="amount_cents"]').fill("2500");
+    await action(page, "Record payment", "payments");
+    await state(page, "Funded", 7500, 1);
+}
+
+async function main() {
+    const browser = await chromium.launch();
+    try {
+        console.log("browser started");
+        let ready = false;
+        for (let i = 0; i < 60; i++) {
+            try {
+                const res = await fetch(origin + "/login", {redirect: "manual", signal: AbortSignal.timeout(250)});
+                if (res.ok) { ready = true; break; }
+            } catch {}
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        assert.ok(ready, "Application did not start");
+        const phase = process.argv[2];
+        // Fixed step codes are scored by the host; do not emit candidate page/source.
+        if (phase === "before") {
+            console.log("borrower isolation");
+            await (await login(browser, "other_borrower", false)).context.close();
+            console.log("borrower submission");
+            const borrower = await login(browser, "borrower");
+            await state(borrower.page, "Draft");
+            await action(borrower.page, "Submit application", "submit");
+            await state(borrower.page, "Submitted");
+            console.log("staff approval and funding");
+            const staff = await login(browser, "staff");
+            await action(staff.page, "Approve application", "approve");
+            await state(staff.page, "Approved");
+            await action(staff.page, "Release funds", "release");
+            await state(staff.page, "Funded", 10000, 0);
+            console.log("staff payment and replay");
+            await pay(staff.page);
+            await pay(staff.page);
+            console.log("borrower cannot post payment");
+            await borrower.page.reload();
+            await state(borrower.page, "Funded", 7500, 1);
+            assert.equal(await borrower.page.getByRole("button", {name: "Record payment", exact: true}).count(), 0);
+        } else {
+            assert.equal(phase, "after");
+            console.log("balance and replay survive restart");
+            const staff = await login(browser, "staff");
+            await state(staff.page, "Funded", 7500, 1);
+            await pay(staff.page);
+        }
+    } finally {
+        await browser.close();
+    }
+}
+main().catch(() => { process.exitCode = 1; });

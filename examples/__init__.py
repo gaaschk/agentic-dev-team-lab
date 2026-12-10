@@ -3,6 +3,7 @@
 from importlib import import_module
 
 EXAMPLES = {
+    "loan-browser-pilot": "examples.loan_browser_pilot",
     "loan-crew-pilot": "examples.loan_crew_pilot",
     "loan-submission": "examples.loan_submission",
     "reading-list": "examples.reading_list",
