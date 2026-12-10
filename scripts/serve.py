@@ -2,6 +2,8 @@
 """Run the lab as one loopback-only process; dependencies are installed separately."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
 import importlib
 import ipaddress
 import json
@@ -72,6 +74,62 @@ def bind_address(environment):
     return host, port
 
 
+def instance_directory(environment):
+    """Opt-in local-instance separation, never a directory supplied by a request."""
+    raw = environment.get("LAB_INSTANCE_DATA")
+    if raw is None:
+        return None
+    try:
+        path = Path(raw)
+        if not path.is_absolute() or path.is_symlink():
+            raise ValueError
+        instance = path.resolve(strict=True)
+        info = instance.stat()
+        legacy = (Path(__file__).resolve().parents[1] / ".agents").resolve()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or
+                instance == legacy or instance in legacy.parents or legacy in instance.parents):
+            raise ValueError
+        if any(child.is_symlink() for child in instance.iterdir()):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise ConfigurationError("LAB_INSTANCE_DATA must be a separate absolute private directory owned by "
+                                 "this user, mode 0700, with no linked entries.") from None
+    if environment.get("LAB_AGENT_SHELL") == "host":
+        raise ConfigurationError("Isolated instances do not support unrestricted host shell access.")
+    if any(value for key, value in environment.items() if key.startswith(("LAB_GITHUB_", "LAB_SLACK_"))):
+        raise ConfigurationError("Isolated staging instances must leave GitHub and Slack connectors off.")
+    return instance
+
+
+@contextmanager
+def private_permissions():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@contextmanager
+def exclusive_instance(root):
+    try:
+        fd = os.open(root / ".web-instance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        raise ConfigurationError("Could not reserve this private instance.") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ConfigurationError("Could not reserve this private instance.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ConfigurationError("This private instance is already in use.") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
@@ -81,27 +139,35 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         settings = load_config(args.config)
-        host, port = bind_address({**os.environ, **settings})
+        environment = {**os.environ, **settings}
+        host, port = bind_address(environment)
+        instance = instance_directory(environment)
+        os.environ.update(settings)
+        # Running a script normally puts scripts/, not the checkout root, on sys.path.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        separate = bool(instance and not args.check)
+        with (private_permissions() if separate else nullcontext(),
+              exclusive_instance(instance) if separate else nullcontext()):
+            webapp = importlib.import_module("webapp")
+            from werkzeug.serving import make_server
+
+            webapp.app.debug = False
+            webapp.app.config.update(DEBUG=False, TESTING=False)
+            if instance:
+                webapp.configure_private_instance(instance)
+            if args.check:
+                return 0
+            server = make_server(host, port, webapp.app, threaded=True, processes=1)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.server_close()
     except ConfigurationError as exc:
         parser.exit(2, f"Service configuration error: {exc}\n")
-    os.environ.update(settings)
-    # Running a script normally puts scripts/, not the checkout root, on sys.path.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    webapp = importlib.import_module("webapp")
-    from werkzeug.serving import make_server
-
-    webapp.app.debug = False
-    webapp.app.config.update(DEBUG=False, TESTING=False)
-    if args.check:
-        return 0
-    server = make_server(host, port, webapp.app, threaded=True, processes=1)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
     return 0
+
 
 
 if __name__ == "__main__":

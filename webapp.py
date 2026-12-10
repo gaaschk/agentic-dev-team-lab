@@ -302,6 +302,21 @@ adviser_lock = threading.Lock()  # one optional model call at a time, separate f
 INTERRUPTED_STATUSES = ("started", "running")
 RESUMABLE_STATUSES = (*INTERRUPTED_STATUSES, "failed", "waiting")
 project_history = ProjectHistory()
+private_instance = None
+
+
+def configure_private_instance(root):
+    """Called by the private service entrypoint, before any request is accepted."""
+    global private_instance, project_history
+    if private_instance is not None or run_state["io"] is not None:
+        raise RuntimeError("Cannot move state for a serving instance.")
+    private_instance = root
+    project_history = ProjectHistory(root / "project_history.sqlite3")
+    os.environ["LAB_AGENTS_HOME"] = str(root / "agent-memory")
+
+
+def scratch_directory(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=private_instance))
 
 
 def make_approval_prompt(io, autonomous):
@@ -582,6 +597,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
+    if private_instance is not None and (output_dir or workflow != "feature-crews"):
+        return False, "Private instances only run Feature Crews and keep output in their own storage."
     legacy_batch = {}
     with run_lock:
         current = run_state["io"]
@@ -692,7 +709,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         legacy_committed = False
         try:
             if workflow == "feature-crews":
-                scratch = Path(tempfile.mkdtemp(prefix="lab-crew-workspaces-"))
+                scratch = scratch_directory("lab-crew-workspaces-")
 
                 def progress(name, status, result):
                     if status == "pending":
@@ -808,7 +825,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             if run_dir:
                 shared = run_dir / "workspace"
             else:  # nothing is kept, but the team still needs somewhere to work
-                shared = scratch = Path(tempfile.mkdtemp(prefix="lab-run-"))
+                shared = scratch = scratch_directory("lab-run-")
             shared.mkdir(parents=True, exist_ok=True)
             ops, team, retry = build_runtime(io, autonomous, ask=ask_role, routes=list_routes(),
                                              shared=shared, sleep=io.pause,
