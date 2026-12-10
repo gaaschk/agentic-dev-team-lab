@@ -40,6 +40,8 @@ from team_agents.recovery_policy import load_cap as load_recovery_cap
 from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
 from team_agents.repo_input import RepoInputError, draft_patch, load_public_snapshot
+from team_agents.slack_decisions import (MAX_FORM as MAX_SLACK_FORM, SlackDecisions, SlackRejected,
+                                         SlackUnavailable, slack_config, validate_reply)
 from team_agents.github_tasks import (MAX_BODY as MAX_WEBHOOK_BODY, DeliveryRejected, GithubTaskQueue,
                                       validate_delivery, webhook_config)
 from team_agents.qa_verify import runtime_problem as qa_runtime_problem
@@ -743,6 +745,14 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         legacy_committed = bool(legacy_batch)
                     if issues:
                         io.emit("Decision inbox: answer when ready. Unaffected crews can keep working.")
+                        config = slack_config(os.environ)
+                        if config is not None:
+                            # Questions here come exclusively from the host's product review.
+                            # Network delivery is best-effort and must not stall independent crews.
+                            question_lines = [text for lines in issues.values() for text in lines]
+                            threading.Thread(target=notify_slack_decision,
+                                             args=(config, io.run_id, key, question_lines, io.emit),
+                                             daemon=True).start()
                     elif legacy_batch:
                         io.emit("Older Inbox questions were reviewed and returned to the crews.")
 
@@ -2430,6 +2440,47 @@ def resume_project():
                                workflow="feature-crews", example=old["example"], resume_id=run_id,
                                reconciliation_note=note.strip(), integration_checks=old["integration_checks"])
     return jsonify(ok=started, error=error), (200 if started else 409)
+
+
+def slack_decisions(config):
+    return SlackDecisions(project_history.path.parent / "slack_decisions.sqlite3", config)
+
+
+def notify_slack_decision(config, run_id, question_id, questions, emit):
+    try:
+        if slack_decisions(config).notify(run_id, question_id, questions):
+            emit("Product question sent to the configured Slack owner's DM.")
+    except (SlackUnavailable, OSError, ValueError, sqlite3.Error):
+        emit("Slack delivery was not confirmed. The question remains in the Decision Inbox.")
+
+
+@app.post("/connectors/slack/answer")
+def slack_answer():
+    config = slack_config(os.environ)
+    if config is None:
+        return jsonify(error="Not found."), 404
+    if request.content_length is None or request.content_length > MAX_SLACK_FORM:
+        return jsonify(error="Invalid callback length."), 413
+    raw = request.stream.read(MAX_SLACK_FORM + 1)
+    try:
+        ref, channel, answer = validate_reply(raw, request.headers, config)
+    except SlackRejected:
+        return jsonify(error="Slack callback rejected."), 401
+    try:
+        action = slack_decisions(config).resolve(ref, channel)
+        if not action or not project_history.answer_decision(*action, answer):
+            return jsonify(response_type="ephemeral", text="That decision is already closed or unavailable.")
+    except (SlackUnavailable, OSError, ValueError, sqlite3.Error):
+        return jsonify(response_type="ephemeral", text="Could not save the decision. Check the Decision Inbox.")
+    # Acknowledge within Slack's request window; this cannot bypass run-state checks.
+    def continue_in_background():
+        try:
+            continue_waiting(action[0])
+        except (OSError, ValueError, sqlite3.Error):
+            pass  # Answer is durable; the Decision Inbox still offers Continue.
+
+    threading.Thread(target=continue_in_background, daemon=True).start()
+    return jsonify(response_type="ephemeral", text="Decision saved. Unrelated work can continue.")
 
 
 @app.get("/decisions")
