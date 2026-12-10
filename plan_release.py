@@ -13,6 +13,7 @@ from uuid import uuid4
 from team_agents.agent_retry import (AgentRetry, LocalInferenceTimeout, RetryableAgentError,
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
+from team_agents.crew_metrics import OBSERVE_CALL, token_count, verified_cost
 from team_agents.role_agents import run as native_artifacts
 from examples import EXAMPLES, load_brief, load_integration_checks
 from runtimes import select_reviewer
@@ -31,14 +32,23 @@ _ROUTE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}\Z")
 _PROVIDERS = {"openrouter", "ollama", "bedrock"}
 
 
-def _route_diagnostic(headers, request_id, *, old_router_success=False):
+def _verified_route(headers, request_id):
     if not headers or headers.get("X-Request-ID") != request_id:
-        return "upstream route unavailable"
+        return None
     model = headers.get("X-Smart-Router-Upstream-Model", "")
     provider = headers.get("X-Smart-Router-Upstream-Provider", "")
     status = headers.get("X-Smart-Router-Upstream-Status", "")
     if (_ROUTE_ID.fullmatch(model) and provider in _PROVIDERS
             and re.fullmatch(r"[1-5][0-9]{2}", status)):
+        return provider, model, status
+    return None
+
+
+def _route_diagnostic(headers, request_id, *, old_router_success=False):
+    if not headers or headers.get("X-Request-ID") != request_id:
+        return "upstream route unavailable"
+    if verified := _verified_route(headers, request_id):
+        provider, model, status = verified
         return f"last upstream provider: {provider}; model: {model}; status: {status}"
     if old_router_success:
         routed = headers.get("X-Routed-Model", "")
@@ -60,9 +70,18 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
     selected_model = model or resolve_model()
     requested = selected_model if _ROUTE_ID.fullmatch(selected_model) else "unavailable"
 
-    def diagnostic(reason, headers=None, *, old_router_success=False):
+    def diagnostic(reason, headers=None, *, old_router_success=False, usage=None):
+        elapsed = time.monotonic() - started
+        if observer := OBSERVE_CALL.get():
+            provider, upstream, _ = _verified_route(headers, request_id) or (None, None, None)
+            usage = usage if isinstance(usage, dict) else {}
+            observer({"stage": stage, "requested": requested, "provider": provider, "model": upstream,
+                      "outcome": reason.split(" (", 1)[0], "elapsed": elapsed, "timeout": timeout,
+                      "input_tokens": token_count(usage.get("prompt_tokens")),
+                      "output_tokens": token_count(usage.get("completion_tokens")),
+                      "cost_usd": verified_cost(usage.get("cost")) if provider else None})
         route = _route_diagnostic(headers, request_id, old_router_success=old_router_success)
-        return (f"{stage}: {reason} after {time.monotonic() - started:.1f}s "
+        return (f"{stage}: {reason} after {elapsed:.1f}s "
                 f"(request ID: {request_id}; requested model: {requested}; {route}).")
     base = os.environ["SMART_ROUTER_URL"].rstrip("/")
     url = base.removesuffix("/v1") + "/v1/chat/completions"
@@ -99,7 +118,8 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             answer = data["choices"][0]["message"].get("content")
             if not isinstance(answer, str):
                 raise RetryableAgentError(diagnostic("router returned no text content", response.headers))
-            print(diagnostic("response received", response.headers, old_router_success=True), file=sys.stderr)
+            print(diagnostic("response received", response.headers, old_router_success=True,
+                             usage=data.get("usage")), file=sys.stderr)
             return answer
     except HTTPError as exc:
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.
