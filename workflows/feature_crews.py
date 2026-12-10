@@ -1332,11 +1332,10 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             misowned = sorted(paths & reserved_for_others)
             problems = (["Missing required: " + ", ".join(missing)] if missing else [])
             problems += (["Owned by another crew: " + ", ".join(misowned)] if misowned else [])
-            if delivery_contract and not problems:
-                problems += integration.delivery_issues(f, files)
-            return "; ".join(problems)
+            interfaces = integration.delivery_issues(f, files) if delivery_contract and not missing else []
+            return (len(missing) + len(misowned), len(interfaces)), "; ".join(problems + interfaces)
 
-        text = discrepancies(preview)
+        observed, text = discrepancies(preview)
         if not text:
             return preview
         requirement = {"required": sorted(required), "reserved_for_others": sorted(reserved_for_others)}
@@ -1349,19 +1348,25 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  input_digest=checkpoint_digest([candidate["files"], payload]))
 
         post_delivery("open", preview, text)
-        corrected = call(
-            crews[f]["builder"], f"{f}: deliver required artifacts",
-            "Correct the exact file delivery or interface problem. Publish the full implementation of your "
-            "approved feature, including required paths, not a README or a blocker report in "
-            "place of code. Preserve owned files and remove paths reserved for other crews. "
-            "Use the brief and approved interfaces. Do not alter checks or expand permissions.",
-            {**payload, "defect": text, "previous_files": preview["files"]}, None)
-        text = discrepancies(corrected)
-        if text:
-            post_delivery("reopened", corrected, text)
-            return {"delivery_error": text}
-        post_delivery("verified", corrected, "Required artifacts and handoff interfaces verified.")
-        return corrected
+        previous = preview
+        for attempt in range(1, 4):
+            suffix = "" if attempt == 1 else f" {attempt}"
+            corrected = call(
+                crews[f]["builder"], f"{f}: deliver required artifacts{suffix}",
+                "Correct the exact file delivery or interface problem. Publish the full implementation of your "
+                "approved feature, including required paths, not a README or a blocker report in "
+                "place of code. Preserve owned files and remove paths reserved for other crews. "
+                "Use the brief and approved interfaces. Do not alter checks or expand permissions.",
+                {**payload, "defect": text, "previous_files": previous["files"]}, None)
+            remaining, text = discrepancies(corrected)
+            if not text:
+                post_delivery("verified", corrected, "Required artifacts and handoff interfaces verified.")
+                return corrected
+            if remaining >= observed or attempt == 3:
+                post_delivery("reopened", corrected, text)
+                return {"delivery_error": text}
+            post_delivery("revised", corrected, text)
+            observed, previous = remaining, corrected
 
     for wave in waves:
         check_stop()

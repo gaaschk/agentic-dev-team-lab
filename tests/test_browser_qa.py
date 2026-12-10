@@ -143,6 +143,9 @@ class BrowserGateTests(TestCase):
     def test_servicing_repairs_missing_schema_before_web_consumes_its_files(self):
         self.simulate(True, servicing_schema="repair")
 
+    def test_delivery_repair_continues_when_an_exact_path_fix_exposes_next_schema_defect(self):
+        self.simulate(True, servicing_schema="progress")
+
     def test_missing_schema_defers_only_dependent_build_and_never_starts_qa(self):
         self.simulate(True, servicing_schema="broken")
 
@@ -289,17 +292,20 @@ class BrowserGateTests(TestCase):
                             self.assertIn("servicing: deliver required artifacts", events)
                             self.assertIn("def init_schema(", json.loads(task[task.index("{"):])[
                                 "dependency_files"]["servicing"][0]["content"])
-                        result = {"files": [{"path": PATHS[feature], "content": content}]}
+                        path = "app.py" if feature == "servicing" and servicing_schema == "progress" else PATHS[feature]
+                        result = {"files": [{"path": path, "content": content}]}
                 elif phase.startswith("integration repair"):
                     self.assertEqual(feature, "web")
                     result = {"files": [{"path": "app.py",
                                "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
                               "requests": []}
-                elif phase == "deliver required artifacts":
+                elif phase.startswith("deliver required artifacts"):
                     if feature == "servicing" and servicing_schema:
-                        self.assertIn("servicing.py must define top-level init_schema(db)", task)
+                        first_path_fix = servicing_schema == "progress" and phase == "deliver required artifacts"
+                        self.assertIn("Missing required: servicing.py" if first_path_fix else
+                                      "servicing.py must define top-level init_schema(db)", task)
                         content = (FIXTURE / "servicing.py").read_text()
-                        if servicing_schema == "broken":
+                        if servicing_schema == "broken" or first_path_fix:
                             content = content.replace("def init_schema(", "def other_schema(")
                         result = {"files": [{"path": "servicing.py", "content": content}]}
                     else:
@@ -368,8 +374,11 @@ class BrowserGateTests(TestCase):
                          (["open", "revised", "reopened", "revised", "verified"] if restaff
                           else ["open", "revised", "verified" if accept else "reopened"]))
         if servicing_schema:
+            expected = {"repair": ["open", "verified"], "broken": ["open", "reopened"],
+                        "progress": ["open", "revised", "verified"]}
             self.assertEqual([item["status"] for item in board if item["id"] == "delivery:servicing"],
-                             ["open", "verified" if servicing_schema == "repair" else "reopened"])
+                             expected[servicing_schema])
+            self.assertEqual("servicing: deliver required artifacts 2" in events, servicing_schema == "progress")
         if inject_timeout:
             from workflows.feature_crews import MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS
             self.assertEqual(intake_deadlines, [MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS])
