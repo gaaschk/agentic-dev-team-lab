@@ -2,7 +2,6 @@ import unittest
 from unittest.mock import patch
 
 from team_agents import qa_verify
-from team_agents.agent_retry import RetryableAgentError
 from team_agents.candidate_store import candidate_digest
 from workflows.integration_qa import IntegrationSuite
 
@@ -17,7 +16,7 @@ def suite(entrypoint="loan.py"):
 
 class IntegrationQATests(unittest.TestCase):
     def test_does_not_accept_outside_entrypoint(self):
-        with self.assertRaises(RetryableAgentError):
+        with self.assertRaisesRegex(ValueError, "entrypoint"):
             suite("../loan.py")
 
     @patch("team_agents.qa_verify.runtime_problem", return_value=None)

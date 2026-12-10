@@ -542,12 +542,13 @@ def continue_waiting(run_id):
     if not run_checkpoint(run_id).verify():
         return False, "This run has no reusable checkpoint."
     return start_run(old["brief"], autonomous=old["autonomous"], record=True,
-                     workflow="feature-crews", example=old["example"], resume_id=run_id)
+                     workflow="feature-crews", example=old["example"], resume_id=run_id,
+                     integration_checks=old["integration_checks"])
 
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None,
-              reconciliation_note=""):
+              reconciliation_note="", integration_checks=None):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
@@ -556,8 +557,12 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         if current is not None and not current.done:
             return False, "A run is already in progress."
 
-        checks = load_integration_checks(example) if example else None
-        error = (operations_preflight(verify=checks is not None)
+        checks = load_integration_checks(example) if example else integration_checks
+        try:
+            suite = IntegrationSuite(checks) if checks is not None else None
+        except ValueError as exc:
+            return False, f"Invalid integration checks: {exc}"
+        error = (operations_preflight(verify=suite is not None)
                  if workflow == "feature-crews" else operations_preflight())
         if error:
             return False, error
@@ -576,7 +581,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         elif record:
             try:
                 io.run_id = project_history.start(goal, output_dir or "", autonomous,
-                                                  keep_retrying, parent_id, workflow=workflow, example=example)
+                                                  keep_retrying, parent_id, workflow=workflow, example=example,
+                                                  integration_checks=integration_checks)
             except (OSError, sqlite3.Error, KeyError):
                 return False, "Could not save the project in local history."
         if record and workflow == "feature-crews":
@@ -680,7 +686,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 result = run_feature_crews(
                     goal, decide=decide, approve=lambda label: prompt(label).strip().lower() == "y",
                     emit=lambda message: io.emit(message) if not message.startswith("{") else None,
-                    integration=IntegrationSuite(checks) if checks is not None else None,
+                    integration=suite,
                     progress=progress, check_stop=io.check_stop,
                     checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board,
                     reconciliation_note=reconciliation_note, assignment=io.assign_stage,
@@ -691,22 +697,22 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
                     outcome = "rejected"
                     return
-                verification = result["verification"]
                 io.assign_orchestrator("Combined implementation preview")
                 io.start_stage("Combined implementation preview")
                 progress("Combined implementation preview", "done",
-                         {"verification": verification, **result["implementation_preview"]})
+                         {"verification": result["verification"], **result["implementation_preview"]})
                 files = result["implementation_preview"]["files"]
                 evidence = (result.get("integration_evidence") or [{
                     "verdict": "NOT_RUN", "candidate_digest": candidate_digest(files), "checks": [],
                     "reason": "No host integration suite was supplied."}])[-1]
                 evidence = {**evidence, "workflow": workflow,
-                            "scope": "Host-supplied offline Python CLI integration checks; no deployment checks."}
+                            "scope": ("Host-supplied offline Python CLI integration checks; no deployment checks."
+                                      if suite else "Draft only: no independent integration checks were supplied.")}
                 retain_candidate(io, files, evidence, record=record)
                 with io.lock:
                     rejected = io.rejected
                 outcome = "rejected" if rejected else (
-                    "completed" if verification == "PASS" or checks is None else "failed")
+                    "completed" if evidence["verdict"] == "PASS" or suite is None else "failed")
                 return
             if run_dir:
                 shared = run_dir / "workspace"
@@ -883,7 +889,11 @@ PAGE = """
               <label for="workflow">Workflow</label>
               <select id="workflow"><option value="release">Sequential release</option><option value="feature-crews">Feature crews (experimental)</option></select>
               <label id="example-row" hidden>Example<select id="example"><option value="">Custom brief</option>{% for example in examples %}<option value="{{ example }}">{{ example.replace('-', ' ') | title }}</option>{% endfor %}</select></label>
-              <p id="crew-hint" class="hint" hidden>Crews build in parallel where dependencies allow. Only examples with bundled checks run integration QA. Completed candidates and QA evidence remain available in Previous projects.</p>
+              <p id="crew-hint" class="hint" hidden>Crews build in parallel where dependencies allow. Without independent checks, the result is a draft.</p>
+              <label id="integration-checks-row" hidden>Independent integration checks (optional)
+                <input type="file" id="integration-checks" accept=".json,application/json">
+                <span class="hint">Use a trusted JSON check file. Checks run on the combined candidate in the offline Python CLI verifier. Agents cannot change them.</span>
+              </label>
               <label class="checkbox-option" id="retry-row"><input type="checkbox" id="keep_retrying" checked><span>Retry recoverable failures<span class="hint">Recover network errors and malformed answers within the run-wide limit. Stop run ends it. Off: you decide each retry, or Operations does in an autonomous run.</span></span></label>
               <label id="output-row">Intermediate output folder (optional)<input type="text" id="output_dir" placeholder="For example, ./runs"></label>
               <p class="hint" id="output-hint" hidden>Completed candidates and QA evidence are retained in Previous projects. Set a folder only if you also want intermediate stage documents saved.</p>
@@ -985,6 +995,7 @@ function updateWorkflowForm() {
   const crews = document.getElementById('workflow').value === 'feature-crews';
   document.getElementById('example-row').hidden = !crews;
   document.getElementById('crew-hint').hidden = !crews;
+  document.getElementById('integration-checks-row').hidden = !crews || Boolean(document.getElementById('example').value);
   document.getElementById('output-row').hidden = crews;
   document.getElementById('retry-row').hidden = crews;
   document.getElementById('output-hint').hidden = crews
@@ -1085,9 +1096,23 @@ async function startRun() {
     return;
   }
   startButton().dataset.warned = '';
+  let integration_checks;
+  const checkFile = featureMode && !example && document.getElementById('integration-checks').files[0];
+  if (checkFile) {
+    try {
+      if (checkFile.size > 256 * 1024) throw new Error();
+      integration_checks = JSON.parse(await checkFile.text());
+      if (!Array.isArray(integration_checks)) throw new Error();
+    } catch {
+      showStartError('Choose a valid JSON array of checks, at most 256 KiB.');
+      startButton().disabled = false;
+      return;
+    }
+  }
   try {
     const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example})});
+      body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example,
+                            integration_checks})});
     const body = await res.json();
     if (!body.ok) {
       showStartError(body.error || 'A run is already in progress.');
@@ -1139,7 +1164,7 @@ function outcomeCopy(state) {
   if (state.outcome === 'completed') {
     return state.workflow === 'feature-crews'
       ? (state.verification === 'PASS' ? 'Feature crews completed. Integration QA passed.'
-                                       : 'Feature crew preview complete. Integration QA not run.')
+                                       : 'Draft only. No independent integration checks ran.')
       : (state.verification === 'PASS' ? 'Completed. Planned acceptance checks passed.'
                                        : 'Workflow finished. Acceptance checks not run; download is a draft.');
   }
@@ -1845,6 +1870,16 @@ def start():
         goal = load_brief(example)
     if not isinstance(goal, str) or not goal.strip():
         return jsonify(ok=False, error="Enter a project brief first."), 400
+    integration_checks = body.get("integration_checks")
+    if integration_checks is not None:
+        if workflow != "feature-crews" or example:
+            return jsonify(ok=False, error="Supply integration checks only with a custom Feature Crews brief."), 400
+        try:
+            if len(json.dumps(integration_checks).encode()) > 256 * 1024:
+                raise ValueError("Integration checks exceed 256 KiB.")
+            IntegrationSuite(integration_checks)
+        except ValueError as exc:
+            return jsonify(ok=False, error=f"Invalid integration checks: {exc}"), 400
     output_dir = body.get("output_dir")
     if output_dir is not None and not isinstance(output_dir, str):
         return jsonify(ok=False, error="output_dir must be a string"), 400
@@ -1853,7 +1888,8 @@ def start():
         return jsonify(ok=False, error="Feature crews return an in-memory preview only."), 400
     started, error = start_run(goal, autonomous=bool(body.get("autonomous")), output_dir=output_dir,
                                keep_retrying=workflow == "release" and bool(body.get("keep_retrying", True)),
-                               record=True, workflow=workflow, example=example)
+                               record=True, workflow=workflow, example=example,
+                               integration_checks=integration_checks)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -1865,6 +1901,7 @@ def history():
         return jsonify(error="Could not load local project history."), 503
     current = run_state["io"]
     for project in projects:
+        project.pop("integration_checks", None)
         project["resumable"] = False
         is_current = current is not None and current.run_id == project["id"]
         if project["status"] in INTERRUPTED_STATUSES:
@@ -1944,7 +1981,8 @@ def retry_project():
     started, error = start_run(old["brief"], autonomous=old["autonomous"],
                                output_dir=old["output_root"] or None,
                                keep_retrying=old["auto_retry"], record=True, parent_id=run_id,
-                               workflow=old["workflow"], example=old["example"])
+                               workflow=old["workflow"], example=old["example"],
+                               integration_checks=old["integration_checks"])
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
@@ -1989,7 +2027,7 @@ def resume_project():
         return jsonify(ok=False, error="This run used its model-call budget. Use Run again for a fresh run."), 409
     started, error = start_run(old["brief"], autonomous=old["autonomous"], record=True,
                                workflow="feature-crews", example=old["example"], resume_id=run_id,
-                               reconciliation_note=note.strip())
+                               reconciliation_note=note.strip(), integration_checks=old["integration_checks"])
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
