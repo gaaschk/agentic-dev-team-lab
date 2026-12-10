@@ -928,8 +928,11 @@ ceiling. Its patch touches only `config/crew_recovery.json`, includes the
 measured route evidence, and passes the same schema check used by the server.
 With `--verify`, the command reads metrics without changing them and applies
 the patch only in a disposable snapshot of committed HEAD. The bundle includes
-the exact base and tested policy digest. Apply the patch on a separate branch
-and submit it for review. The running service cannot apply, push, merge or
+the exact base and tested policy digest. For a copyable PR title and body with
+the verified patch kept in a separate JSON field, use `--pr-draft` instead of
+`--verify`. The draft includes the tested base and patch digest; its prose
+omits model and route identifiers. Apply the patch on a separate branch from
+that base and submit it for review. The running service cannot apply, push, merge or
 deploy the proposal. The host enforces an absolute 600-second
 ceiling and the existing call budget still applies.
 
