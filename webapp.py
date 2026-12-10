@@ -243,6 +243,15 @@ class WebIO:
                     return
             self.stages.append(self.stage_row(name, "running"))
 
+    def defer_stage(self, name, reason):
+        """A blocked dependency can prevent a task from running at all."""
+        with self.lock:
+            stage = next((s for s in self.stages if s["name"] == name and s["status"] == "pending"), None)
+            if stage is None:
+                stage = self.stage_row(name, "deferred")
+                self.stages.append(stage)
+            stage.update(status="deferred", output=reason, html=to_html(reason))
+
     def finish_stage(self, name, output, ok=True, result=None, *, waiting=False):
         with self.lock:
             for stage in reversed(self.stages):
@@ -690,6 +699,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         io.add_stages([name])
                     elif status == "running":
                         io.start_stage(name)
+                    elif status == "deferred":
+                        io.defer_stage(name, result)
                     else:
                         if status == "done" and name == "Feature dependencies and build waves":
                             io.start_stage(name)
@@ -1560,7 +1571,7 @@ function renderGate(state) {
 }
 
 function statusGlyph(status) {
-  return {pending: '\\u25cb', running: '\\u25cf', done: '\\u2713', failed: '\\u2717'}[status] || '\\u25cb';
+  return {deferred: '\\u2013', pending: '\\u25cb', running: '\\u25cf', done: '\\u2713', failed: '\\u2717'}[status] || '\\u25cb';
 }
 
 function ensureRows(names) {
@@ -1614,6 +1625,12 @@ function showAssignee(element, stage) {
   element.hidden = !element.textContent;
 }
 
+function stageStatus(stage) {
+  if (stage.status === 'waiting') return 'Needs decision';
+  if (stage.status === 'deferred') return 'Deferred · not run';
+  return stage.status;
+}
+
 function renderList() {
   const rows = document.getElementById('agent-list').children;
   for (const [index, stage] of stages.entries()) {
@@ -1622,7 +1639,7 @@ function renderList() {
     showAssignee(row.querySelector('.task-assignee'), stage);
     row.querySelector('.name').textContent = stage.name;
     row.querySelector('.dot').textContent = statusGlyph(stage.status);
-    row.querySelector('.status').textContent = stage.status === 'waiting' ? 'Needs decision' : stage.status;
+    row.querySelector('.status').textContent = stageStatus(stage);
     row.className = 'agent-row status-' + stage.status + (stage.name === selected ? ' selected' : '');
     row.disabled = stage.status === 'pending';
     row.setAttribute('aria-current', stage.name === selected ? 'true' : 'false');
@@ -1642,7 +1659,7 @@ function selectStage(name, manual) {
 function renderDetail() {
   const stage = stages.find(s => s.name === selected);
   document.getElementById('detail-title').textContent =
-    selected ? `${selected} \\u00b7 ${stage ? stage.status : ''}` : 'Select a task';
+    selected ? `${selected} \\u00b7 ${stage ? stageStatus(stage) : ''}` : 'Select a task';
   showAssignee(document.getElementById('detail-assignee'), stage);
   const hasOutput = stage && stage.output !== null && stage.output !== undefined;
   document.getElementById('copy-btn').style.display = hasOutput ? 'inline-block' : 'none';

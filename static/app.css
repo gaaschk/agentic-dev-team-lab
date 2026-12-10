@@ -1250,7 +1250,8 @@ main {
 .decision-question li {
   overflow-wrap: anywhere;
 }
-.agent-row.status-waiting .dot { color: var(--muted); }
+.agent-row.status-waiting .dot,
+.agent-row.status-deferred .dot { color: var(--muted); }
 .decision-question button + button { margin-inline-start: .5rem; }
 
 /* Each destination shares the workspace shell but has its own reading surface. */

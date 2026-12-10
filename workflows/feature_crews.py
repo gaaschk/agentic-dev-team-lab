@@ -1258,11 +1258,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     for f in ids:
         if f in unavailable:
             label = f"{f}: build preview"
-            progress(label, "running", None)
             if f in human_blocked:
+                progress(label, "running", None)
                 progress(label, "waiting", "Waiting for a decision affecting this feature or a dependency.")
             else:
-                progress(label, "failed", "Build deferred because this design or a dependency "
+                progress(label, "deferred", "Build deferred because this design or a dependency "
                          "could not adopt the corrected contract.")
     collaboration = {"crews": crews, "initial_designs": initial, "critiques": critiques,
                      "revised_designs": agreed, "waves": [[f["id"] for f in w] for w in waves],
@@ -1366,8 +1366,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         for f in blocked_by_delivery:
             artifact_failures[f["id"]] = "A required dependency did not deliver its files."
             label = f"{f['id']}: build preview"
-            progress(label, "running", None)
-            progress(label, "failed", "Build deferred: " + artifact_failures[f["id"]])
+            progress(label, "deferred", "Build deferred: " + artifact_failures[f["id"]])
         for f, result in _parallel([f["id"] for f in wave if f["id"] in ready_designs
                                     and f["id"] not in artifact_failures], build_preview).items():
             if "delivery_error" in result:

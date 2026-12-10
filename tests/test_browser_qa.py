@@ -181,9 +181,11 @@ class BrowserGateTests(TestCase):
         suite = LoanBrowserSuite()
         events, board, assignments = [], [], {}
         emitted, intake_deadlines = [], []
+        timeline = []
         funding_finished = Event()
 
         def progress(stage, status, _):
+            timeline.append((stage, status))
             if stage == "funding: design" and status == "done":
                 funding_finished.set()
         def assign(label, role, _profile):
@@ -308,7 +310,11 @@ class BrowserGateTests(TestCase):
                 with self.assertRaisesRegex(ValueError, "Required crew handoff"):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
                         emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
-                             adaptive_staffing=restaff, assignment=assign)
+                             adaptive_staffing=restaff, assignment=assign, progress=progress)
+                self.assertIn(("servicing: build preview", "deferred"), timeline)
+                self.assertIn(("web: build preview", "deferred"), timeline)
+                self.assertNotIn(("servicing: build preview", "running"), timeline)
+                self.assertIn(("intake: build preview", "done"), timeline)
                 self.assertNotIn("servicing: build preview", events)
                 self.assertNotIn("web: build preview", events)
                 self.assertIn("intake: build preview", events)
