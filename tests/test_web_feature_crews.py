@@ -49,6 +49,8 @@ class WebFeatureCrewTests(TestCase):
                 self.views = {}
                 self.sections = []
                 self.parents = {}
+                self.details = []
+                self.inside_details = {}
 
             def handle_starttag(self, tag, attrs):
                 attributes = dict(attrs)
@@ -57,13 +59,18 @@ class WebFeatureCrewTests(TestCase):
                     self.views[element_id] = "hidden" in attributes
                 if tag == "section":
                     self.sections.append(element_id)
+                if tag == "details":
+                    self.details.append(element_id)
                 if element_id:
                     self.ids[element_id] += 1
                     self.parents[element_id] = tuple(self.sections)
+                    self.inside_details[element_id] = tuple(self.details)
 
             def handle_endtag(self, tag):
                 if tag == "section":
                     self.sections.pop()
+                if tag == "details":
+                    self.details.pop()
 
         client = _import_webapp().app.test_client()
         home = client.get("/")
@@ -78,6 +85,13 @@ class WebFeatureCrewTests(TestCase):
         self.assertEqual(page.views, {"new-project": False, "current-run": True,
                                       "decisions": True, "history": True, "log-details": True})
         self.assertEqual(page.parents["start"], ("new-project",))
+        self.assertEqual(page.parents["example"], ("new-project",))
+        self.assertEqual(page.inside_details["example"], ())
+        self.assertEqual(page.inside_details["integration-checks"], ("advanced-settings",))
+        self.assertNotIn("workflow", page.ids)
+        self.assertNotIn("output_dir", page.ids)
+        self.assertNotIn("keep_retrying", page.ids)
+        self.assertNotIn("Feature crews (experimental)", html)
         self.assertEqual(page.parents["agent-list"], ("current-run", "run-results"))
         self.assertEqual(page.parents["gatebar"], ())
         self.assertIn('data-run-view="workboard"', html)
@@ -95,6 +109,15 @@ class WebFeatureCrewTests(TestCase):
                 return state
             time.sleep(.01)
         self.fail(f"Run did not reach expected state: {state}")
+
+    def test_sample_check_download_only_serves_bundled_suites(self):
+        client = _import_webapp().app.test_client()
+        example = client.get("/samples/loan-crew-pilot/checks.json")
+        self.assertEqual(example.status_code, 200)
+        self.assertEqual(example.get_json(), LOAN_CHECKS)
+        self.assertIn("attachment", example.headers["Content-Disposition"])
+        self.assertEqual(client.get("/samples/reading-list/checks.json").status_code, 404)
+        self.assertEqual(client.get("/samples/not-an-example/checks.json").status_code, 404)
 
     def test_explicit_web_backlog_reaches_staffing_without_model_planning(self):
         web = _import_webapp()
@@ -173,7 +196,7 @@ class WebFeatureCrewTests(TestCase):
             load_roster.return_value = {**load_profiles(), "implementer": read_profile(named_profile)}
             client = web.app.test_client()
             page = client.get("/").get_data(as_text=True)
-            self.assertIn('value="feature-crews"', page)
+            self.assertIn("workflow: 'feature-crews'", page)
             self.assertIn('value="loan-crew-pilot"', page)
             reply = client.post("/start", json={"goal": "Build notes", "workflow": "feature-crews",
                                                "autonomous": True})

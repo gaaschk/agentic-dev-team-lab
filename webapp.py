@@ -875,7 +875,14 @@ PAGE = """
       </div>
       <div class="project-grid">
         <form id="start" onsubmit="event.preventDefault(); startRun();">
-          <div class="composer-heading"><h2>Your project brief</h2><span>No special format needed</span></div>
+          <div class="composer-heading"><h2 id="brief-heading">Your project brief</h2>
+            <label class="brief-source" for="example">Start from
+              <select id="example"><option value="">Write your own brief</option><optgroup label="Sample briefs">
+                {% for name, sample in examples.items() %}<option value="{{ name }}">{{ sample.title }}</option>{% endfor %}
+              </optgroup></select>
+            </label>
+          </div>
+          <p class="brief-note hint" id="brief-note" role="status" hidden></p>
           <label class="sr-only" for="goal">Project brief</label>
           <textarea id="goal" placeholder="What should your software do, and who is it for?&#10;&#10;Describe the problem, the outcome you want, and anything the team should keep in mind."></textarea>
           <div class="composer-bottom">
@@ -884,19 +891,14 @@ PAGE = """
             <div class="start-actions"><button class="primary-action" type="submit">Start project <span aria-hidden="true">↗</span></button><span id="start-run-hint">You can stop a run at any time.</span></div>
           </div>
           <details class="advanced-settings" id="advanced-settings">
-            <summary>Advanced settings <span>Workflow, recovery, and build details</span></summary>
+            <summary>Advanced settings <span>Optional verification and build details</span></summary>
             <div class="settings-content">
-              <label for="workflow">Workflow</label>
-              <select id="workflow"><option value="release">Sequential release</option><option value="feature-crews">Feature crews (experimental)</option></select>
-              <label id="example-row" hidden>Example<select id="example"><option value="">Custom brief</option>{% for example in examples %}<option value="{{ example }}">{{ example.replace('-', ' ') | title }}</option>{% endfor %}</select></label>
-              <p id="crew-hint" class="hint" hidden>Crews build in parallel where dependencies allow. Without independent checks, the result is a draft.</p>
-              <label id="integration-checks-row" hidden>Independent integration checks (optional)
-                <input type="file" id="integration-checks" accept=".json,application/json">
-                <span class="hint">Use a trusted JSON check file. Checks run on the combined candidate in the offline Python CLI verifier. Agents cannot change them.</span>
-              </label>
-              <label class="checkbox-option" id="retry-row"><input type="checkbox" id="keep_retrying" checked><span>Retry recoverable failures<span class="hint">Recover network errors and malformed answers within the run-wide limit. Stop run ends it. Off: you decide each retry, or Operations does in an autonomous run.</span></span></label>
-              <label id="output-row">Intermediate output folder (optional)<input type="text" id="output_dir" placeholder="For example, ./runs"></label>
-              <p class="hint" id="output-hint" hidden>Completed candidates and QA evidence are retained in Previous projects. Set a folder only if you also want intermediate stage documents saved.</p>
+              <div id="integration-checks-row">
+                <label for="integration-checks">Independent integration checks (optional)</label>
+                <p class="hint" id="checks-help">Leave this blank to build a draft. Upload a JSON file only if you have checks for a Python command-line app. Each check names a feature, runs a command and checks its output. This field does not test web pages.</p>
+                <input type="file" id="integration-checks" accept=".json,application/json" aria-describedby="checks-help">
+                <p class="hint"><a href="{{ url_for('sample_checks', example='loan-crew-pilot') }}" download>Download example checks</a> for the fictional loan CLI. Select that sample above to try them without uploading anything.</p>
+              </div>
               <div class="build-details"><h3>Build details</h3><p id="revision">Running commit:
               {% if revision.sha %}<code title="{{ revision.sha }}">{{ revision.sha[:12] }}</code>
               {% if revision.modified %}<strong>plus local tracked changes (not exactly this commit)</strong>{% elif revision.modified is none %}(local changes unknown){% endif %}
@@ -991,21 +993,27 @@ function showStartError(message) {
   box.hidden = false;
 }
 
-function updateWorkflowForm() {
-  const crews = document.getElementById('workflow').value === 'feature-crews';
-  document.getElementById('example-row').hidden = !crews;
-  document.getElementById('crew-hint').hidden = !crews;
-  document.getElementById('integration-checks-row').hidden = !crews || Boolean(document.getElementById('example').value);
-  document.getElementById('output-row').hidden = crews;
-  document.getElementById('retry-row').hidden = crews;
-  document.getElementById('output-hint').hidden = crews
-    || Boolean(document.getElementById('output_dir').value.trim());
-  document.getElementById('goal').hidden = crews && Boolean(document.getElementById('example').value);
+const sampleBriefs = {{ examples | tojson }};
+const briefSelect = document.getElementById('example');
+const briefInput = document.getElementById('goal');
+let activeSample = '';
+let customBrief = briefInput.value;
+function updateBriefForm() {
+  if (!activeSample) customBrief = briefInput.value;
+  activeSample = briefSelect.value;
+  const sample = sampleBriefs[activeSample];
+  briefInput.value = sample ? sample.brief : customBrief;
+  briefInput.readOnly = Boolean(sample);
+  document.getElementById('brief-heading').textContent = sample ? 'Sample project brief' : 'Your project brief';
+  document.getElementById('integration-checks-row').hidden = Boolean(sample);
+  const note = document.getElementById('brief-note');
+  note.hidden = !sample;
+  note.textContent = !sample ? '' : (sample.has_checks
+    ? 'Read-only sample. Its integration checks run automatically.'
+    : 'Read-only sample. No bundled checks; the result will be a draft.');
 }
-document.getElementById('workflow').addEventListener('change', updateWorkflowForm);
-document.getElementById('example').addEventListener('change', updateWorkflowForm);
-document.getElementById('output_dir').addEventListener('input', updateWorkflowForm);
-updateWorkflowForm();
+briefSelect.addEventListener('change', updateBriefForm);
+updateBriefForm();
 const workspaceViews = [...document.querySelectorAll('[data-workspace-view]')];
 let workspaceView;
 const viewScroll = new Map();
@@ -1076,11 +1084,7 @@ async function startRun() {
   document.getElementById('start-error').hidden = true;
   const goal = document.getElementById('goal').value;
   const autonomous = document.getElementById('autonomous').checked;
-  const keep_retrying = document.getElementById('keep_retrying').checked;
-  const workflow = document.getElementById('workflow').value;
-  const featureMode = workflow === 'feature-crews';
-  const example = featureMode ? document.getElementById('example').value : '';
-  const output_dir = featureMode ? '' : document.getElementById('output_dir').value;
+  const example = briefSelect.value;
   if (!example && !goal.trim()) {  // client-side: say what's missing, not a server round trip
     showStartError('Enter a project brief first.');
     startButton().disabled = false;
@@ -1097,7 +1101,7 @@ async function startRun() {
   }
   startButton().dataset.warned = '';
   let integration_checks;
-  const checkFile = featureMode && !example && document.getElementById('integration-checks').files[0];
+  const checkFile = !example && document.getElementById('integration-checks').files[0];
   if (checkFile) {
     try {
       if (checkFile.size > 256 * 1024) throw new Error();
@@ -1111,7 +1115,7 @@ async function startRun() {
   }
   try {
     const res = await fetch('/start', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({goal: example ? "" : goal, autonomous, keep_retrying, output_dir, workflow, example,
+      body: JSON.stringify({goal: example ? '' : goal, autonomous, workflow: 'feature-crews', example,
                             integration_checks})});
     const body = await res.json();
     if (!body.ok) {
@@ -1187,7 +1191,7 @@ function renderRunHeader(state) {
   header.hidden = !state.run_id;
   if (!state.run_id) return;
   document.getElementById('run-header-workflow').textContent =
-    state.workflow === 'feature-crews' ? 'Feature crews (experimental)' : 'Sequential release';
+    state.workflow === 'feature-crews' ? 'Feature crews' : 'Sequential release';
   document.getElementById('run-header-badge').hidden = !state.autonomous;
   const brief = ((state.example_title || state.goal_excerpt) || '').trim();
   document.getElementById('run-header-brief').textContent = brief ? 'Brief: ' + brief : '';
@@ -1850,7 +1854,23 @@ setInterval(updateInbox, 4000);
 
 @app.route("/")
 def index():
-    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=EXAMPLES)
+    titles = {"loan-crew-pilot": "Fictional loan CLI (with checks)",
+              "loan-submission": "Loan submission", "reading-list": "Reading list"}
+    examples = {name: {"title": titles.get(name, name.replace("-", " ").title()),
+                       "brief": load_brief(name),
+                       "has_checks": load_integration_checks(name) is not None}
+                for name in EXAMPLES}
+    return render_template_string(PAGE, revision=REVISION, repo=GITHUB_REPO, examples=examples)
+
+
+@app.get("/samples/<example>/checks.json")
+def sample_checks(example):
+    checks = load_integration_checks(example) if example in EXAMPLES else None
+    if checks is None:
+        return jsonify(error="No independent checks are bundled with that sample."), 404
+    response = jsonify(checks)
+    response.headers["Content-Disposition"] = f'attachment; filename="{example}-checks.json"'
+    return response
 
 
 @app.route("/start", methods=["POST"])
