@@ -45,11 +45,24 @@ class WebFeatureCrewTests(TestCase):
             def __init__(self):
                 super().__init__()
                 self.ids = Counter()
+                self.views = {}
+                self.sections = []
+                self.parents = {}
 
             def handle_starttag(self, tag, attrs):
-                element_id = dict(attrs).get("id")
+                attributes = dict(attrs)
+                element_id = attributes.get("id")
+                if "data-workspace-view" in attributes:
+                    self.views[element_id] = "hidden" in attributes
+                if tag == "section":
+                    self.sections.append(element_id)
                 if element_id:
                     self.ids[element_id] += 1
+                    self.parents[element_id] = tuple(self.sections)
+
+            def handle_endtag(self, tag):
+                if tag == "section":
+                    self.sections.pop()
 
         client = _import_webapp().app.test_client()
         home = client.get("/")
@@ -61,6 +74,13 @@ class WebFeatureCrewTests(TestCase):
                            "start", "gatebar", "workboard", "workboard-list", "history", "log-details"):
             self.assertEqual(page.ids[element_id], 1, element_id)
         self.assertFalse([key for key, count in page.ids.items() if count > 1])
+        self.assertEqual(page.views, {"new-project": False, "current-run": True,
+                                      "decisions": True, "history": True, "log-details": True})
+        self.assertEqual(page.parents["start"], ("new-project",))
+        self.assertEqual(page.parents["agent-list"], ("current-run", "run-results"))
+        self.assertEqual(page.parents["gatebar"], ())
+        self.assertIn('data-run-view="workboard"', html)
+        self.assertIn('id="inbox-nav-count"', html)
         self.assertIn("fetch('/resume'", html)
         with client.get("/static/app.css") as css:
             self.assertEqual(css.status_code, 200)

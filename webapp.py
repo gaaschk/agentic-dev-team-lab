@@ -838,10 +838,11 @@ PAGE = """
     <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
     <span>Agentic Dev Team<span class="brand-subtitle">Lab workspace</span></span>
   </a>
-  <nav>
-    <a class="nav-link active" href="#new-project"><span aria-hidden="true">＋</span> New project</a>
-    <a class="nav-link" href="#decisions"><span aria-hidden="true">?</span> Decision inbox</a>
-    <a class="nav-link" href="#history"><span aria-hidden="true">◷</span> Previous projects</a>
+  <nav aria-label="Views">
+    <a class="nav-link active" href="#new-project" aria-current="page"><span aria-hidden="true">＋</span> New project</a>
+    <a class="nav-link" href="#current-run"><span aria-hidden="true">▷</span> Current run <small id="run-nav-dot" hidden aria-label="In progress"></small></a>
+    <a class="nav-link" href="#decisions"><span aria-hidden="true">?</span> Inbox <small id="inbox-nav-count" hidden></small></a>
+    <a class="nav-link" href="#history"><span aria-hidden="true">◷</span> History</a>
     <a class="nav-link" href="#log-details"><span aria-hidden="true">≋</span> Activity</a>
   </nav>
   <div class="sidebar-note"><span class="connection-dot" aria-hidden="true"></span> Your development workspace
@@ -854,27 +855,15 @@ PAGE = """
     <span class="lab-label">Agentic Dev Team Lab</span>
   </header>
   <div class="workspace-content">
-    <section id="new-project" class="project-section" aria-labelledby="project-heading">
-      <div class="page-heading"><div><h1 id="project-heading">What are we building?</h1>
-        <p>Give your team a clear starting point. Follow the work as it takes shape.</p></div>
-      </div>
-    </section>
-      <div id="bars">
-        <div id="run-header" hidden>
-          <div><strong>Current run</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
-          <div id="run-header-brief"></div>
-          <a id="run-header-view-brief" target="_blank" rel="noopener">View brief (new tab)</a>
-          <div id="run-header-meta"></div>
-        </div>
-        <div id="runbar">
-          <span id="run-status" role="status" tabindex="-1"></span>
-          <button id="stop-btn" onclick="stopRun()">Stop run</button>
-          <a id="download-project" download hidden>Download project</a>
-        </div>
+    <div class="workspace-gate">
         <div id="gatebar" role="alert">
           <h2 id="gatebar-title" tabindex="-1" hidden></h2><span id="gatebar-text"></span>
           <div id="gate-inner"><span id="gatebar-buttons"></span><button id="gatebar-view" hidden type="button"></button></div>
         </div>
+      </div>
+    <section id="new-project" class="project-section" data-workspace-view aria-labelledby="project-heading">
+      <div class="page-heading"><div><h1 id="project-heading">What are we building?</h1>
+        <p>Give your team a clear starting point. Follow the work as it takes shape.</p></div>
       </div>
       <div class="project-grid">
         <form id="start" onsubmit="event.preventDefault(); startRun();">
@@ -884,7 +873,7 @@ PAGE = """
           <div class="composer-bottom">
             <label class="autonomy-option" for="autonomous"><input type="checkbox" id="autonomous"><span><strong>Run autonomously</strong><span>Skip project approval prompts. Configured checks still run.</span></span></label>
             <p id="start-error" role="alert" hidden></p>
-            <div class="start-actions"><button class="primary-action" type="submit">Start project <span aria-hidden="true">↗</span></button><span>You can stop a run at any time.</span></div>
+            <div class="start-actions"><button class="primary-action" type="submit">Start project <span aria-hidden="true">↗</span></button><span id="start-run-hint">You can stop a run at any time.</span></div>
           </div>
           <details class="advanced-settings" id="advanced-settings">
             <summary>Advanced settings <span>Workflow, recovery, and build details</span></summary>
@@ -912,26 +901,60 @@ PAGE = """
           <p class="guide-footnote">A completed run is not a deployment. Verification reports show exactly what was checked.</p>
         </aside>
       </div>
+    </section>
+    <section id="current-run" data-workspace-view aria-labelledby="current-run-title" hidden>
+      <div class="page-heading"><h1 id="current-run-title">Current run</h1></div>
+      <p id="no-active-run" class="workspace-empty-message">No run in this session. <a href="#new-project">Start a project</a> or <a href="#history">open project history</a>.</p>
+      <div id="bars">
+        <div id="run-header" hidden>
+          <div><strong>Current run</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
+          <div id="run-header-brief"></div>
+          <a id="run-header-view-brief" target="_blank" rel="noopener">View brief (new tab)</a>
+          <div id="run-header-meta"></div>
+        </div>
+        <div id="runbar">
+          <span id="run-status" role="status" tabindex="-1"></span>
+          <a id="run-inbox-link" href="#decisions" hidden>Open inbox</a>
+          <button id="stop-btn" onclick="stopRun()">Stop run</button>
+          <a id="download-project" download hidden>Download project</a>
+        </div>
+      </div>
     <section id="run-results" class="results-section" aria-labelledby="results-heading" hidden>
-      <div class="section-heading"><h2 id="results-heading">Run workspace</h2><span>Decisions, progress, and evidence</span></div>
-      <div class="layout"><div class="timeline-panel"><h3 id="timeline-heading">Run timeline</h3><ul id="agent-list" aria-labelledby="timeline-heading" tabindex="0"></ul></div>
+      <div class="section-heading">
+        <h2 id="results-heading">Run workspace</h2>
+        <div class="run-views" aria-label="Run views">
+          <button type="button" data-run-view="timeline" aria-pressed="true">Timeline</button>
+          <button type="button" data-run-view="workboard" aria-pressed="false">Workboard <span id="workboard-count"></span></button>
+        </div>
+      </div>
+      <div id="run-timeline" class="layout"><div class="timeline-panel"><h3 id="timeline-heading">Run timeline</h3><ul id="agent-list" aria-labelledby="timeline-heading" tabindex="0"></ul></div>
         <div class="detail-panel"><div class="detail-header"><div><span id="detail-title">Select a task</span><span id="detail-assignee" class="task-assignee" hidden></span></div><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
       </div>
       <section id="workboard" class="workboard-panel" aria-labelledby="workboard-heading" hidden>
         <h3 id="workboard-heading">Workboard</h3>
         <p>See who asked for a change, who owns it, and whether the revision passed verification.</p>
+        <p id="workboard-empty">No crew requests or checks yet.</p>
         <ol id="workboard-list"></ol>
       </section>
     </section>
-    <details id="decisions" class="workspace-disclosure">
-      <summary>Decision inbox <span id="decision-count">Questions from feature crews</span></summary>
-      <div class="disclosure-content">
-        <p>Answer a question to unblock its crews. Independent work can continue while you decide.</p>
+    </section>
+    <section id="decisions" data-workspace-view aria-labelledby="decisions-title" hidden>
+      <div class="page-heading"><h1 id="decisions-title">Decision inbox</h1>
+        <p>Answer open questions while independent crews keep working.</p></div>
+      <div class="workspace-card">
+        <p id="decision-count" class="workspace-meta">Loading questions…</p>
         <div id="decision-list"></div><p id="decision-feedback" role="status"></p>
       </div>
-    </details>
-    <details id="history" class="workspace-disclosure"><summary>Previous projects<span>Retained candidates and verification evidence</span></summary><div class="disclosure-content"><p>Run again starts fresh with the same brief and settings. Resume continues an eligible failed or interrupted Feature Crews run under the same run ID. Completed steps are reused; unfinished steps and integration QA run again.</p><ul id="history-list"></ul></div></details>
-    <details id="log-details" class="workspace-disclosure"><summary id="log-summary">Activity log</summary><pre id="log"></pre></details>
+    </section>
+    <section id="history" data-workspace-view aria-labelledby="history-title" hidden>
+      <div class="page-heading"><h1 id="history-title">Project history</h1>
+        <p>View briefs, download results, or resume eligible runs.</p></div>
+      <div class="workspace-card"><p id="history-feedback" role="status"></p><ul id="history-list"></ul></div>
+    </section>
+    <section id="log-details" data-workspace-view aria-labelledby="log-summary" hidden>
+      <div class="page-heading"><h1 id="log-summary">Activity log</h1><p>Live events for the current run.</p></div>
+      <pre id="log" tabindex="0" aria-label="Run activity"></pre>
+    </section>
   </div>
 </main>
 
@@ -954,7 +977,6 @@ function showStartError(message) {
   const box = document.getElementById('start-error');
   box.textContent = String(message || '').replace(/\\[operations\\]\\s*/g, '');
   box.hidden = false;
-  document.getElementById('start').style.display = '';
 }
 
 function updateWorkflowForm() {
@@ -971,11 +993,68 @@ document.getElementById('workflow').addEventListener('change', updateWorkflowFor
 document.getElementById('example').addEventListener('change', updateWorkflowForm);
 document.getElementById('output_dir').addEventListener('input', updateWorkflowForm);
 updateWorkflowForm();
-for (const target of ['history', 'log-details']) {
-  document.querySelector(`.nav-link[href="#${target}"]`).addEventListener('click', () => {
-    document.getElementById(target).open = true;
-  });
+const workspaceViews = [...document.querySelectorAll('[data-workspace-view]')];
+let workspaceView;
+const viewScroll = new Map();
+
+function showWorkspace(id, {navigate = false, focus = false} = {}) {
+  const target = workspaceViews.find(view => view.id === id) || workspaceViews[0];
+  if (navigate && location.hash !== '#' + target.id) {
+    history.pushState(null, '', '#' + target.id);
+  }
+  const changed = workspaceView !== target.id;
+  if (changed && workspaceView) viewScroll.set(workspaceView, window.scrollY);
+  workspaceView = target.id;
+  for (const view of workspaceViews) view.hidden = view !== target;
+  for (const link of document.querySelectorAll('.nav-link')) {
+    const active = link.hash === '#' + target.id;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  if (focus) {
+    const title = target.querySelector('h1');
+    title.tabIndex = -1;
+    title.focus({preventScroll: true});
+  }
+  if (changed) {
+    window.scrollTo({top: viewScroll.get(target.id) || 0, behavior: 'instant'});
+    if (target.id === 'history') loadHistory();
+    if (target.id === 'decisions') updateInbox();
+  }
 }
+
+// In-page navigation keeps the run, selected task, and unsent drafts mounted.
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href^="#"]');
+  if (!link || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey
+      || event.shiftKey || event.altKey) return;
+  if (link.classList.contains('skip-link')) {
+    event.preventDefault();
+    document.getElementById('main').focus({preventScroll: true});
+    return;
+  }
+  if (!workspaceViews.some(view => '#' + view.id === link.hash)) return;
+  event.preventDefault();
+  showWorkspace(link.hash.slice(1), {navigate: true, focus: true});
+});
+window.addEventListener('hashchange', () => showWorkspace(location.hash.slice(1), {focus: true}));
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+
+function openCurrentRun() {
+  showWorkspace('current-run', {navigate: true, focus: true});
+}
+
+function showRunView(view) {
+  document.getElementById('run-timeline').hidden = view !== 'timeline';
+  document.getElementById('workboard').hidden = view !== 'workboard';
+  for (const button of document.querySelectorAll('[data-run-view]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.runView === view));
+  }
+}
+document.querySelectorAll('[data-run-view]').forEach(button => {
+  button.onclick = () => showRunView(button.dataset.runView);
+});
 
 function startButton() { return document.querySelector('#start button'); }
 
@@ -1020,8 +1099,7 @@ async function startRun() {
   }
   document.getElementById('start-error').hidden = true;
   resetRunView();
-  document.getElementById('start').style.display = 'none';
-  if (document.getElementById('history').open) loadHistory();
+  openCurrentRun();
   poll();
 }
 
@@ -1104,6 +1182,11 @@ function renderRunBar(state) {
   runId = state.run_id;
   renderRunHeader(state);
   document.getElementById('runbar').style.display = runId ? 'flex' : 'none';
+  document.getElementById('no-active-run').hidden = Boolean(runId);
+  document.getElementById('run-nav-dot').hidden = state.done;
+  document.getElementById('start-run-hint').textContent = state.done
+    ? 'You can stop a run at any time.' : 'Another project is running. You can draft your brief here.';
+  document.getElementById('run-inbox-link').hidden = state.outcome !== 'waiting';
   const download = document.getElementById('download-project');
   download.hidden = !state.download_url;
   if (state.download_url) {
@@ -1157,10 +1240,11 @@ function renderGateButtons(kind) {
 
 function restoreGateFocus() {
   const status = document.getElementById('run-status');
-  if (gateOpener && document.contains(gateOpener) && typeof gateOpener.focus === 'function') {
-    gateOpener.focus();
-  } else if (status) {
-    status.focus?.();
+  if (gateOpener && document.contains(gateOpener) && !gateOpener.closest('[hidden]')
+      && typeof gateOpener.focus === 'function') {
+    gateOpener.focus({preventScroll: true});
+  } else if (status && workspaceView === 'current-run') {
+    status.focus?.({preventScroll: true});
   }
   gateOpener = null;
 }
@@ -1190,6 +1274,8 @@ function renderGate(state) {
         view.textContent = 'View artifact';
         view.hidden = false;
         view.onclick = () => {
+          openCurrentRun();
+          showRunView('timeline');
           selected = state.pending_stage;
           following = false;
           document.getElementById('follow-checkbox').checked = false;
@@ -1201,10 +1287,10 @@ function renderGate(state) {
         view.hidden = true;
       }
       // H2: never park focus on Approve/Retry; the title (non-committing) gets it.
-      title.focus();
+      if (workspaceView === "current-run") title.focus();
     }
   } else {
-    if (pendingId !== null) restoreGateFocus();
+    if (pendingId !== null && bar.contains(document.activeElement)) restoreGateFocus();
     pendingId = null;
     bar.style.display = 'none';
     document.title = 'Agentic Dev Team Lab';
@@ -1217,8 +1303,6 @@ function statusGlyph(status) {
 
 function ensureRows(names) {
   document.getElementById('run-results').hidden = names.length === 0;
-  document.getElementById('workspace-empty').hidden = names.length > 0;
-  document.querySelector('.project-grid').classList.toggle('has-run', names.length > 0);
   const list = document.getElementById('agent-list');
   if (list.children.length === names.length && names.every((name, index) =>
     list.children[index].firstElementChild?.dataset.name === name)) return;
@@ -1378,7 +1462,7 @@ async function poll() {
   renderRunBar(state);
   renderWorkboard(state.workboard || []);
   if (!state.done) {
-    document.getElementById('start').style.display = 'none';
+    startButton().disabled = true;
     pollTimer = setTimeout(poll, 1000);
   }
   else {
@@ -1388,17 +1472,16 @@ async function poll() {
         'This run is no longer available (the server restarted). An interrupted feature-crew run '
         + 'can be resumed from Previous projects.';
     }
-    document.getElementById('start').style.display = '';
     startButton().disabled = false;
-    if (document.getElementById('history').open) loadHistory();
+    if (workspaceView === 'history') loadHistory();
     if (state.outcome === 'waiting') pollTimer = setTimeout(poll, 2500);
   }
 }
 
 function renderWorkboard(items) {
-  const section = document.getElementById('workboard');
   const list = document.getElementById('workboard-list');
-  section.hidden = !items.length;
+  document.getElementById('workboard-empty').hidden = Boolean(items.length);
+  document.getElementById('workboard-count').textContent = items.length ? '(' + items.length + ')' : '';
   list.replaceChildren();
   for (const item of items) {
     const row = document.createElement('li');
@@ -1426,10 +1509,8 @@ function resetRunView() {
   undownloadedResults = false;
   document.getElementById('agent-list').replaceChildren();
   document.getElementById('run-results').hidden = true;
-  document.getElementById('workspace-empty').hidden = false;
-  document.querySelector('.project-grid').classList.remove('has-run');
+  showRunView('timeline');
   document.getElementById('log').textContent = '';
-  document.getElementById('log-summary').textContent = 'Activity log';
 }
 
 function projectBriefURL(id) {
@@ -1462,18 +1543,23 @@ async function loadHistory() {
       if (project.auto_retry) badges.push('Auto-retry');
       if (project.example) badges.push('Example: ' + project.example);
       if (project.output_root) badges.push('Outputs: ' + project.output_root);
-      const description = document.createElement('span');
-      description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
-        + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
-        + new Date(project.created_at).toLocaleString();
+      const title = document.createElement('strong');
+      title.className = 'history-title';
+      title.textContent = name.length > 110 ? name.slice(0, 110) + '…' : name;
+      const description = document.createElement('p');
+      description.className = 'workspace-meta';
+      description.textContent = [project.status === 'waiting' ? 'Waiting for your decision' : project.status,
+        ...badges, new Date(project.created_at).toLocaleString()].join(' · ');
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
+      item.append(title, description, actions);
       if (project.status === 'waiting') {
         const viewInbox = document.createElement('a');
         viewInbox.href = '#decisions';
         viewInbox.textContent = 'Open Decision inbox';
-        viewInbox.onclick = () => { document.getElementById('decisions').open = true; };
-        item.append(viewInbox);
+        actions.append(viewInbox);
       } else {
-        item.append(retry);
+        actions.append(retry);
       }
       if (project.resumable) {
         const resume = document.createElement('button');
@@ -1482,7 +1568,7 @@ async function loadHistory() {
         resume.title = 'Continue this run under the same run ID. Completed steps are '
           + 'reused; unfinished steps and all integration QA run again.';
         resume.onclick = () => resumeProject(project, resume);
-        item.append(resume);
+        actions.append(resume);
         const resumeWithDecision = document.createElement('button');
         resumeWithDecision.type = 'button';
         resumeWithDecision.textContent = 'Resume with decision';
@@ -1491,21 +1577,20 @@ async function loadHistory() {
           const decision = window.prompt('Decision for this attempt (keep the original scope and checks):');
           if (decision?.trim()) resumeProject(project, resumeWithDecision, decision.trim());
         };
-        item.append(resumeWithDecision);
+        actions.append(resumeWithDecision);
       }
-      item.append(description);
       const viewBrief = document.createElement('a');
       viewBrief.href = projectBriefURL(project.id);
       viewBrief.target = '_blank';
       viewBrief.rel = 'noopener';
       viewBrief.textContent = 'View brief (new tab)';
-      item.append(viewBrief);
+      actions.append(viewBrief);
       if (project.download_url) {
         const download = document.createElement('a');
         download.href = project.download_url;
         download.textContent = project.verification === 'PASS' ? ' Download (checks passed)' : ' Download draft';
         download.title = project.verification_scope || 'See verification.json for the checks and scope.';
-        item.append(download);
+        actions.append(download);
       }
       list.appendChild(item);
     }
@@ -1513,9 +1598,6 @@ async function loadHistory() {
     list.textContent = 'Could not load local project history.';
   }
 }
-document.getElementById('history').addEventListener('toggle', (event) => {
-  if (event.target.open) loadHistory();
-});
 
 async function retryProject(project, button) {
   // A retry spends money with the old settings, so confirm with them shown
@@ -1543,12 +1625,11 @@ async function retryProject(project, button) {
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || 'Could not retry this project.');
     resetRunView();
-    document.getElementById('start').style.display = 'none';
-    loadHistory();
+    openCurrentRun();
     poll();
   } catch (error) {
     button.disabled = false;
-    showStartError(error.message);
+    document.getElementById('history-feedback').textContent = error.message;
   }
 }
 
@@ -1560,12 +1641,11 @@ async function resumeProject(project, button, reconciliationNote = "") {
     const body = await response.json();
     if (!body.ok) throw new Error(body.error || 'Could not resume this project.');
     resetRunView();
-    document.getElementById('start').style.display = 'none';
-    loadHistory();
+    openCurrentRun();
     poll();
   } catch (error) {
     button.disabled = false;
-    showStartError(error.message);
+    document.getElementById('history-feedback').textContent = error.message;
   }
 }
 
@@ -1579,15 +1659,16 @@ async function attachIfRunning(attempt = 0) {
     if (attempt < 5) setTimeout(() => attachIfRunning(attempt + 1), 1000 * (attempt + 1));
     return;
   }
-  if (!state.done || state.outcome === 'waiting') {
-    document.getElementById('start').style.display = 'none';
+  if (state.run_id) {
+    if (!location.hash && (!state.done || state.outcome === 'waiting')
+        && !document.getElementById('start').contains(document.activeElement)) {
+      showWorkspace('current-run');
+    }
     poll();
   }
 }
-attachIfRunning();
 
 let inboxSnapshot = '';
-const inbox = document.getElementById('decisions');
 async function updateInbox() {
   try {
     const response = await fetch('/decisions', {cache: 'no-store'});
@@ -1596,6 +1677,10 @@ async function updateInbox() {
     document.getElementById('decision-count').textContent = questions.length
       ? questions.length + (questions.length === 1 ? ' decision' : ' decisions')
       : 'No pending questions';
+    const badge = document.getElementById('inbox-nav-count');
+    badge.hidden = !questions.length;
+    badge.textContent = String(questions.length);
+    badge.setAttribute('aria-label', questions.length + ' pending decisions');
     const signature = JSON.stringify(questions);
     if (signature === inboxSnapshot) return;
     const list = document.getElementById('decision-list');
@@ -1681,9 +1766,9 @@ async function updateInbox() {
     document.getElementById('decision-count').textContent = 'Inbox unavailable';
   }
 }
-inbox.addEventListener('toggle', updateInbox);
-document.querySelector('a[href="#decisions"]').addEventListener('click', () => { inbox.open = true; });
-updateInbox();
+showWorkspace(location.hash.slice(1));
+attachIfRunning();
+if (workspaceView !== 'decisions') updateInbox();
 setInterval(updateInbox, 4000);
 </script>
 """

@@ -655,6 +655,12 @@ possible loan scenario. The previous `loan-submission` example is unchanged.
 
 ### Feature crews in the web UI
 
+The workspace navigation separates **New project**, **Current run**, **Inbox**,
+**History**, and **Activity**. Open **Workboard** from the current run to see
+crew requests without scrolling past the timeline. Switching views keeps your
+selected task and unsent text in the open browser tab. The inbox badge shows
+pending decisions, and live approval prompts remain available on every view.
+
 Choose **Workflow → Feature crews**, then pick **Custom brief** or a bundled
 example. The project backlog, crew assignments, dependency waves, direct
 challenges, replies, and build previews appear in the run sidebar. Select a
