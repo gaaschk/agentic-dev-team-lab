@@ -771,6 +771,15 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Recover a stalled handoff with another roster agent
+
+If the owner cannot satisfy a required handoff after the first repair,
+Feature Crews can ask the project manager to select one alternate from the
+shared roster for a narrowly scoped design patch. The consumer independently
+rechecks it before building. The alternate does not inherit new permissions,
+change owner seats, alter other crews' files, or ask the operator to solve
+the handoff. An unsuccessful review still defers only the dependent work.
+
 ### Isolated Feature Crews artifacts
 
 Browser runs materialize each crew's files into a private, disposable snapshot.

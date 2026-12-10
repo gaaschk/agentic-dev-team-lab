@@ -47,6 +47,9 @@ class BrowserGateTests(TestCase):
     def test_unresolved_handoff_does_not_ask_owner_or_build_dependents(self):
         self.simulate(False)
 
+    def test_pm_splits_stalled_handoff_repair_to_another_roster_agent(self):
+        self.simulate(True, restaff=True)
+
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
 
@@ -108,9 +111,12 @@ class BrowserGateTests(TestCase):
                               if e["id"].startswith("handoff:")], ["open", "revised", "verified"])
 
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
-                 broken_web=False, missing_app=False):
+                 broken_web=False, missing_app=False, restaff=False):
         suite = LoanBrowserSuite()
-        events, board = [], []
+        events, board, assignments = [], [], {}
+        def assign(label, role, _profile):
+            assignments[label] = role
+
         def decide(_, task, *, stage, **kwargs):
             events.append(stage)
             if (replay and " handoff" in stage
@@ -136,7 +142,22 @@ class BrowserGateTests(TestCase):
                               "plan": "Implement funding.opening_principal(db, application_id)"}
                 elif phase == "verify funding handoff after repair":
                     self.assertIn("Read opening principal from release ledger", task)
-                    result = {"usable": accept, "reason": "Rechecked the producer design."}
+                    result = {"usable": accept and not restaff,
+                              "reason": "The repaired proposal must name the authoritative function."}
+                elif phase == "staff handoff recovery for servicing":
+                    payload = json.loads(task[task.index("{"):])
+                    eligible = payload["eligible_agents"]
+                    self.assertNotIn("architect", eligible)
+                    self.assertNotIn("qa", eligible)
+                    result = {"agent": "implementer", "reason": "Implementation handoff experience."}
+                elif phase == "alternate handoff repair for servicing":
+                    self.assertEqual(assignments[stage], "implementer")
+                    result = {"interface": "funding.opening_principal(db, application_id) reads the release ledger.",
+                              "plan": "Publish the authoritative funding read."}
+                elif phase == "verify funding handoff after staffing recovery":
+                    self.assertEqual(assignments[stage], "architect")
+                    self.assertIn("funding.opening_principal", task)
+                    result = {"usable": True, "reason": "Consumer checked the revised function."}
                 elif phase == "verify acceptance contract":
                     usable = not broken_web or "Borrower submits her own draft." in task
                     result = {"usable": usable, "reason": "The web draft requires staff for borrower submission."}
@@ -178,22 +199,26 @@ class BrowserGateTests(TestCase):
                 self.assertIn("funding: build preview", events)
             elif accept:
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                             emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint)
+                             emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
+                             adaptive_staffing=restaff, assignment=assign)
                 self.assertEqual(result["verification"], "PASS", result["integration_evidence"])
                 if use_browser:
                     self.assertEqual(result["integration_evidence"][-1]["checks"][0]["status"], "PASS")
                 if not replay:
-                    self.assertLess(events.index("servicing: verify funding handoff after repair"),
+                    self.assertLess(events.index("servicing: verify funding handoff after staffing recovery" if restaff
+                                                 else "servicing: verify funding handoff after repair"),
                                     events.index("servicing: build preview"))
             else:
                 with self.assertRaisesRegex(ValueError, "Required crew handoff"):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                        emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint)
+                        emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
+                             adaptive_staffing=restaff, assignment=assign)
                 self.assertNotIn("servicing: build preview", events)
                 self.assertNotIn("web: build preview", events)
                 self.assertIn("intake: build preview", events)
         self.assertEqual([item["status"] for item in board if item["id"].startswith("handoff:")],
-                         ["open", "revised", "verified" if accept else "reopened"])
+                         (["open", "revised", "reopened", "revised", "verified"] if restaff
+                          else ["open", "revised", "verified" if accept else "reopened"]))
         if broken_web:
             self.assertEqual([item["status"] for item in board if item["id"] == "acceptance:web"],
                              ["open", "revised", "verified"])
