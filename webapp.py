@@ -4,6 +4,7 @@ Run: .venv/bin/python -m pip install -r requirements-web.txt
      .venv/bin/python webapp.py
 """
 
+import hashlib
 import json
 import os
 import re
@@ -38,7 +39,7 @@ from team_agents.qa_verify import runtime_problem as qa_runtime_problem
 from team_agents.workbench import CONTEXT_LIMIT, Team, clip
 from team_agents.role_agents import run as native_artifacts
 from team_agents.reviewer_agent import ask_agent_reviewer
-from workflows.feature_crews import run as run_feature_crews
+from workflows.feature_crews import WaitingForDecision, run as run_feature_crews
 from workflows.integration_qa import IntegrationSuite
 from workflows.managed import ManagedRelease
 from workflows.release import default_team
@@ -120,6 +121,7 @@ class WebIO:
         self.project_files = ()
         self.evidence = None
         self.artifact_saved = False
+        self.segment_id = uuid4().hex
         self.run_id = uuid4().hex  # Stop must name this run, so a stale tab can't stop a later one
         self.stop_event = threading.Event()
         # The run summary the page needs while a run is live.
@@ -219,11 +221,11 @@ class WebIO:
                     return
             self.stages.append(self.stage_row(name, "running"))
 
-    def finish_stage(self, name, output, ok=True, result=None):
+    def finish_stage(self, name, output, ok=True, result=None, *, waiting=False):
         with self.lock:
             for stage in reversed(self.stages):
                 if stage["name"] == name and stage["status"] == "running":
-                    stage["status"] = "done" if ok else "failed"
+                    stage["status"] = "waiting" if waiting else ("done" if ok else "failed")
                     stage["output"] = output
                     # What the page shows; a failed stage has only its message.
                     stage["html"] = to_html(result if ok and result is not None else output)
@@ -266,7 +268,7 @@ run_state = {"io": None}
 run_lock = threading.Lock()
 # Only incomplete Feature Crews runs can resume. Explicit Stop and rejection stay final.
 INTERRUPTED_STATUSES = ("started", "running")
-RESUMABLE_STATUSES = (*INTERRUPTED_STATUSES, "failed")
+RESUMABLE_STATUSES = (*INTERRUPTED_STATUSES, "failed", "waiting")
 project_history = ProjectHistory()
 
 
@@ -527,6 +529,20 @@ def retain_candidate(io, files, evidence, *, record):
         io.artifact_saved = record
 
 
+def continue_waiting(run_id):
+    """Only one segment may claim the run. An answer stays saved if the server is busy."""
+    old = project_history.get(run_id)
+    if not old or old["status"] != "waiting":
+        return False, "The run is not waiting."
+    questions = project_history.decisions(run_id)
+    if not questions or any(q["answer"] is None for q in questions):
+        return False, "There is an unanswered question in the Decision inbox."
+    if not run_checkpoint(run_id).verify():
+        return False, "This run has no reusable checkpoint."
+    return start_run(old["brief"], autonomous=old["autonomous"], record=True,
+                     workflow="feature-crews", example=old["example"], resume_id=run_id)
+
+
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None,
               reconciliation_note=""):
@@ -576,6 +592,18 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                             or not run_checkpoint(resume_id).has_budget()):
                         lease.release()
                         return False, "This feature-crew run can no longer be resumed."
+                if resume_id is not None:
+                    questions = project_history.decisions(io.run_id)
+                    if saved_run["status"] == "waiting" and (
+                            not questions or any(q["answer"] is None for q in questions)):
+                        lease.release()
+                        return False, "Answer the open question in the Decision inbox."
+                    history_notes = [q["details"]["prior_note"] for q in questions[:1]
+                                     if q["details"].get("prior_note")]
+                    history_notes += [q["answer"] for q in questions if q["answer"] is not None]
+                    if reconciliation_note:
+                        history_notes.append(reconciliation_note)
+                    reconciliation_note = "\n\n".join(history_notes)
                 project_history.update(io.run_id, "running")
             except (OSError, sqlite3.Error, KeyError, ValueError):
                 if io.lease:
@@ -596,6 +624,9 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 return False
         return True
 
+    answered_at_start = sum(q["answer"] is not None for q in questions) if (
+        record and workflow == "feature-crews" and resume_id is not None) else 0
+
     def worker():
         _thread_io[threading.get_ident()] = io
         if io.lease is None and not record_status("running"):
@@ -615,7 +646,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         if status == "done" and name == "Feature dependencies and build waves":
                             io.start_stage(name)
                         io.finish_stage(name, result if isinstance(result, str)
-                                        else json.dumps(result, indent=2), status == "done", result)
+                                        else json.dumps(result, indent=2), status == "done", result,
+                                        waiting=status == "waiting")
 
                 def decide(*args, **kwargs):
                     # The transport emits request IDs from executor threads, not the web worker.
@@ -630,6 +662,15 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         else:
                             _thread_io[thread_id] = previous
 
+                def ask_operator(issues, blocked_features):
+                    details = {"issues": issues, "blocked_features": blocked_features,
+                               "prior_note": reconciliation_note}
+                    # Exact retries before an answer reuse the same question.
+                    key = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).hexdigest()
+                    io.check_stop()
+                    project_history.ask_decision(io.run_id, key, details)
+                    io.emit("Decision inbox: answer when ready. Unaffected crews can keep working.")
+
                 prompt = make_approval_prompt(io, autonomous)
                 if io.resumed:
                     io.emit(f"[checkpoint] Resuming run {io.run_id}. Completed replies and approvals of "
@@ -641,7 +682,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     progress=progress, check_stop=io.check_stop,
                     checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board,
                     reconciliation_note=reconciliation_note, assignment=io.assign_stage,
-                    orchestrator_task=io.assign_orchestrator)
+                    orchestrator_task=io.assign_orchestrator,
+                    ask_operator=ask_operator if record else None)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
@@ -735,6 +777,9 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 if run_dir:
                     publish_implementation(run_dir, final["proposal"], io)
             outcome = "completed"
+        except WaitingForDecision:
+            outcome = "waiting"
+            io.emit("Independent work is checkpointed. Waiting for a decision before integration.")
         except SystemExit as exc:
             io.emit(str(exc))
         except (OSError, ValueError) as exc:
@@ -764,8 +809,15 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     io.done = True
                 if not recorded:
                     io.emit("[operations] Could not update local project history.")
-                if io.lease:  # only after the final status is saved, so a resume sees it
+                if io.lease:  # release before launching a new segment
                     io.lease.release()
+                if recorded and outcome == "waiting":
+                    try:
+                        decisions = project_history.decisions(io.run_id)
+                        if sum(q["answer"] is not None for q in decisions) > answered_at_start:
+                            continue_waiting(io.run_id)
+                    except (OSError, sqlite3.Error, ValueError):
+                        io.emit("The decision is saved. Continue the run from the inbox.")
 
     threading.Thread(target=worker, daemon=True).start()
     return True, None
@@ -788,6 +840,7 @@ PAGE = """
   </a>
   <nav>
     <a class="nav-link active" href="#new-project"><span aria-hidden="true">＋</span> New project</a>
+    <a class="nav-link" href="#decisions"><span aria-hidden="true">?</span> Decision inbox</a>
     <a class="nav-link" href="#history"><span aria-hidden="true">◷</span> Previous projects</a>
     <a class="nav-link" href="#log-details"><span aria-hidden="true">≋</span> Activity</a>
   </nav>
@@ -870,6 +923,13 @@ PAGE = """
         <ol id="workboard-list"></ol>
       </section>
     </section>
+    <details id="decisions" class="workspace-disclosure">
+      <summary>Decision inbox <span id="decision-count">Questions from feature crews</span></summary>
+      <div class="disclosure-content">
+        <p>Answer a question to unblock its crews. Independent work can continue while you decide.</p>
+        <div id="decision-list"></div><p id="decision-feedback" role="status"></p>
+      </div>
+    </details>
     <details id="history" class="workspace-disclosure"><summary>Previous projects<span>Retained candidates and verification evidence</span></summary><div class="disclosure-content"><p>Run again starts fresh with the same brief and settings. Resume continues an eligible failed or interrupted Feature Crews run under the same run ID. Completed steps are reused; unfinished steps and integration QA run again.</p><ul id="history-list"></ul></div></details>
     <details id="log-details" class="workspace-disclosure"><summary id="log-summary">Activity log</summary><pre id="log"></pre></details>
   </div>
@@ -1003,6 +1063,7 @@ function outcomeCopy(state) {
       : (state.verification === 'PASS' ? 'Completed. Planned acceptance checks passed.'
                                        : 'Workflow finished. Acceptance checks not run; download is a draft.');
   }
+  if (state.outcome === 'waiting') return 'Waiting for your decision. Independent work is saved. Open the Decision inbox.';
   if (state.outcome === 'rejected') return 'You rejected at an approval gate. Nothing ran after it.';
   if (state.outcome === 'stopped') return 'Stopped. Completed outputs were kept; nothing was rolled back.';
   if (state.outcome === 'failed') {
@@ -1062,7 +1123,7 @@ function renderRunBar(state) {
       && (state.workflow === 'release' ? state.outcome === 'completed' : Boolean(state.verification));
   }
   const button = document.getElementById('stop-btn');
-  button.style.display = state.done ? 'none' : '';
+  button.style.display = state.done && state.outcome !== 'waiting' ? 'none' : '';
   button.disabled = state.stopping;
   document.getElementById('run-status').textContent = state.done
     ? outcomeCopy(state)
@@ -1215,7 +1276,7 @@ function renderList() {
     showAssignee(row.querySelector('.task-assignee'), stage);
     row.querySelector('.name').textContent = stage.name;
     row.querySelector('.dot').textContent = statusGlyph(stage.status);
-    row.querySelector('.status').textContent = stage.status;
+    row.querySelector('.status').textContent = stage.status === 'waiting' ? 'Needs decision' : stage.status;
     row.className = 'agent-row status-' + stage.status + (stage.name === selected ? ' selected' : '');
     row.disabled = stage.status === 'pending';
     row.setAttribute('aria-current', stage.name === selected ? 'true' : 'false');
@@ -1279,7 +1340,10 @@ document.getElementById('follow-checkbox').onchange = (e) => {
   if (following) autoFollow();
 };
 
+let displayedSegment;
+let pollTimer;
 async function poll() {
+  clearTimeout(pollTimer);
   const previousRunId = runId;  // renderRunBar rewrites runId from the fresh state
   let state;
   try {
@@ -1293,10 +1357,14 @@ async function poll() {
       document.getElementById('run-status').textContent =
         'Lost connection to the server. Retrying\\u2026 the run keeps going without this page.';
     }
-    setTimeout(poll, Math.min(1000 * pollFailures, 10000));
+    pollTimer = setTimeout(poll, Math.min(1000 * pollFailures, 10000));
     return;
   }
   pollFailures = 0;
+  if (displayedSegment !== state.segment_id) {
+    if (displayedSegment) resetRunView();
+    displayedSegment = state.segment_id;
+  }
   stages = state.stages;
   ensureRows(stages.map(s => s.name));
   renderList();
@@ -1309,7 +1377,10 @@ async function poll() {
   renderGate(state);
   renderRunBar(state);
   renderWorkboard(state.workboard || []);
-  if (!state.done) setTimeout(poll, 1000);
+  if (!state.done) {
+    document.getElementById('start').style.display = 'none';
+    pollTimer = setTimeout(poll, 1000);
+  }
   else {
     if (!state.run_id && previousRunId) {
       // The run we were watching is gone from memory: the server restarted.
@@ -1320,6 +1391,7 @@ async function poll() {
     document.getElementById('start').style.display = '';
     startButton().disabled = false;
     if (document.getElementById('history').open) loadHistory();
+    if (state.outcome === 'waiting') pollTimer = setTimeout(poll, 2500);
   }
 }
 
@@ -1394,7 +1466,15 @@ async function loadHistory() {
       description.textContent = (name.length > 110 ? name.slice(0, 110) + '…' : name)
         + ' | ' + badges.join(' \\u00b7 ') + ' | ' + project.status + ' | '
         + new Date(project.created_at).toLocaleString();
-      item.append(retry);
+      if (project.status === 'waiting') {
+        const viewInbox = document.createElement('a');
+        viewInbox.href = '#decisions';
+        viewInbox.textContent = 'Open Decision inbox';
+        viewInbox.onclick = () => { document.getElementById('decisions').open = true; };
+        item.append(viewInbox);
+      } else {
+        item.append(retry);
+      }
       if (project.resumable) {
         const resume = document.createElement('button');
         resume.type = 'button';
@@ -1499,12 +1579,112 @@ async function attachIfRunning(attempt = 0) {
     if (attempt < 5) setTimeout(() => attachIfRunning(attempt + 1), 1000 * (attempt + 1));
     return;
   }
-  if (!state.done) {
+  if (!state.done || state.outcome === 'waiting') {
     document.getElementById('start').style.display = 'none';
     poll();
   }
 }
 attachIfRunning();
+
+let inboxSnapshot = '';
+const inbox = document.getElementById('decisions');
+async function updateInbox() {
+  try {
+    const response = await fetch('/decisions', {cache: 'no-store'});
+    if (!response.ok) throw new Error();
+    const {questions} = await response.json();
+    document.getElementById('decision-count').textContent = questions.length
+      ? questions.length + (questions.length === 1 ? ' decision' : ' decisions')
+      : 'No pending questions';
+    const signature = JSON.stringify(questions);
+    if (signature === inboxSnapshot) return;
+    const list = document.getElementById('decision-list');
+    // Don't interrupt typing when another crew posts a new question.
+    if (list.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') return;
+    inboxSnapshot = signature;
+    list.replaceChildren();
+    for (const q of questions) {
+      const form = document.createElement('form');
+      form.className = 'decision-question';
+      const heading = document.createElement('h3');
+      heading.textContent = q.project;
+      form.append(heading);
+      const blocked = document.createElement('p');
+      blocked.textContent = 'Affected crews: ' + q.details.blocked_features.join(', ');
+      form.append(blocked);
+      const issues = document.createElement('ul');
+      for (const [crew, reasons] of Object.entries(q.details.issues)) {
+        for (const reason of reasons) {
+          const item = document.createElement('li');
+          item.textContent = crew + ': ' + reason;
+          issues.append(item);
+        }
+      }
+      form.append(issues);
+      const button = document.createElement('button');
+      let answer;
+      if (!q.answered) {
+        const label = document.createElement('label');
+        label.textContent = 'Your decision';
+        answer = document.createElement('textarea');
+        answer.required = true;
+        answer.maxLength = 4000;
+        label.append(answer);
+        form.append(label);
+        button.textContent = 'Send decision';
+      } else {
+        button.textContent = 'Continue with saved decision';
+      }
+      form.append(button);
+      const stop = document.createElement('button');
+      stop.type = 'button';
+      stop.textContent = 'Stop project';
+      stop.onclick = async () => {
+        if (!window.confirm('Stop this project? Completed work is kept, but it cannot resume.')) return;
+        try {
+          const r = await fetch('/stop', {method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({run_id: q.run_id})});
+          if (!r.ok) throw new Error();
+          updateInbox();
+        } catch {
+          document.getElementById('decision-feedback').textContent = 'Could not stop this project.';
+        }
+      };
+      form.append(stop);
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        button.disabled = true;
+        const feedback = document.getElementById('decision-feedback');
+        try {
+          const r = await fetch('/decisions/' + (q.answered ? 'continue' : 'answer'), {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({run_id: q.run_id, question_id: q.id, answer: answer?.value})
+          });
+          const result = await r.json();
+          if (!result.ok) throw new Error(result.error || 'Could not save the decision.');
+          feedback.textContent = result.resumed ? 'Decision saved. The run is continuing.'
+            : 'Decision saved. Work already in flight can finish. If another project is running, '
+              + 'return here to continue once it finishes.';
+          answer?.blur();
+          inboxSnapshot = '';
+          await updateInbox();
+          if (result.resumed) poll();
+          else attachIfRunning();
+        } catch (error) {
+          feedback.textContent = error.message;
+          button.disabled = false;
+        }
+      });
+      list.append(form);
+    }
+  } catch {
+    document.getElementById('decision-count').textContent = 'Inbox unavailable';
+  }
+}
+inbox.addEventListener('toggle', updateInbox);
+document.querySelector('a[href="#decisions"]').addEventListener('click', () => { inbox.open = true; });
+updateInbox();
+setInterval(updateInbox, 4000);
 </script>
 """
 
@@ -1653,6 +1833,8 @@ def resume_project():
         return jsonify(ok=False, error="Could not load local project history."), 503
     if old is None:
         return jsonify(ok=False, error="That project was not found."), 404
+    if old["status"] == "waiting":
+        return jsonify(ok=False, error="Answer or continue this run in the Decision inbox."), 409
     current = run_state["io"]
     if (old["workflow"] != "feature-crews" or old["status"] not in RESUMABLE_STATUSES
             or (current is not None and not current.done)):
@@ -1677,6 +1859,52 @@ def resume_project():
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 
+@app.get("/decisions")
+def decisions():
+    try:
+        rows = project_history.decisions()
+    except (OSError, sqlite3.Error):
+        return jsonify(error="Could not load the decision inbox."), 503
+    visible = []
+    last_question = {q["run_id"]: q["id"] for q in rows}
+    for q in rows:
+        if q["answer"] is None or (q["status"] == "waiting"
+                                    and last_question[q["run_id"]] == q["id"]):
+            details = {k: q["details"][k] for k in ("issues", "blocked_features")}
+            visible.append({**{k: q[k] for k in ("id", "run_id", "project")},
+                            "details": details, "answered": q["answer"] is not None})
+    return jsonify(questions=visible), 200, {"Cache-Control": "no-store"}
+
+
+@app.post("/decisions/answer")
+@app.post("/decisions/continue")
+def decision_reply():
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    try:
+        run_key(run_id)
+    except CheckpointError:
+        return jsonify(ok=False, error="Choose a project in the Decision inbox."), 400
+    save = request.path.endswith("/answer")
+    try:
+        if save:
+            qid, answer = body.get("question_id"), body.get("answer")
+            if (not isinstance(qid, str) or not re.fullmatch(r"[0-9a-f]{64}", qid)
+                    or not isinstance(answer, str) or not answer.strip() or len(answer) > 4000
+                    or "\x00" in answer):
+                return jsonify(ok=False, error="Enter a decision between 1 and 4,000 characters."), 400
+            if not project_history.answer_decision(run_id, qid, answer.strip()):
+                return jsonify(ok=False, error="This question was already answered or is no longer open."), 409
+        started, error = continue_waiting(run_id)
+    except (OSError, sqlite3.Error, ValueError):
+        if not save:
+            return jsonify(ok=False, error="Could not continue the saved run."), 503
+        return jsonify(ok=False, error="Could not confirm continuation. Check the inbox before retrying."), 503
+    if not save and not started:
+        return jsonify(ok=False, error=error), 409
+    return jsonify(ok=True, resumed=started)
+
+
 @app.route("/state")
 def state():
     io = run_state["io"]
@@ -1686,7 +1914,7 @@ def state():
     with io.lock:
         return jsonify(log=list(io.log), stages=list(io.stages), pending_prompt=io.pending_prompt,
                         pending_kind=io.pending_kind, pending_stage=io.pending_stage,
-                        pending_id=io.pending_id, done=io.done, run_id=io.run_id,
+                        pending_id=io.pending_id, done=io.done, run_id=io.run_id, segment_id=io.segment_id,
                         stopping=io.stop_event.is_set(), outcome=io.outcome,
                         workflow=io.workflow, verification=io.verification,
                         goal_excerpt=io.goal.strip().splitlines()[0][:200] if io.goal.strip() else None,
@@ -1779,6 +2007,16 @@ def stop():
     io = run_state["io"]
     body = request.get_json(silent=True)
     run_id = body.get("run_id") if isinstance(body, dict) else None
+    if isinstance(run_id, str) and (not io or io.done or io.run_id != run_id):
+        try:
+            with run_lock:
+                if project_history.stop_waiting(run_id):
+                    if io and run_state["io"] is io and io.run_id == run_id:
+                        with io.lock:
+                            io.outcome = "stopped"
+                    return jsonify(ok=True)
+        except (OSError, sqlite3.Error):
+            return jsonify(ok=False, error="Could not record Stop."), 503
     persist = (lambda: project_history.update(io.run_id, "stopped")) if io and io.lease else None
     try:
         stopped = io is not None and io.request_stop(run_id, persist)

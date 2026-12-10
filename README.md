@@ -675,6 +675,16 @@ crews use the same approval and Stop controls. To retry a failed feature-crew
 run, choose **Run again** under **Previous projects**; the mode and example are kept.
 Run again starts a new linked run; it does not resume a checkpoint.
 
+**Decision inbox** is for unresolved implementation choices after crew
+reconciliation. It shows the question, affected crews, and where to answer.
+Crews whose designs and dependencies are ready keep building. If the remaining
+work needs your answer, the run shows **Waiting for your decision**, not Failed.
+The answer and checkpoint survive a server restart. Sending the answer continues
+the same run once the server is idle; if a different run is active, use
+**Continue with saved decision** afterwards. Work whose exact inputs still match
+is reused. No partial candidate is published, and approval gates and validation
+still apply. Use **Stop project** in the inbox to end a parked run.
+
 **Resume** is separate. A recorded Feature Crews run can continue under the same
 run ID after a failure or server interruption if it has saved replies, remaining
 model-call budget, and no retained final candidate. The host keeps a private, versioned SQLite checkpoint beside project
@@ -682,8 +692,8 @@ history (`.agents/run_checkpoints.sqlite3`, git-ignored). It holds only validate
 stage replies and completed approvals, each keyed by run ID, stage, and the exact
 input or artifact digest:
 
-Use **Resume with decision** when the crews need a specific shared implementation
-decision. It applies to reconciliation for that attempt, without editing the
+Use **Resume with decision** to supply a shared implementation decision to a
+previously failed or interrupted run that has no open inbox question. It applies to reconciliation for that attempt, without editing the
 original brief, skipping checks, or invalidating earlier work. If you need to
 resume again, supply the same decision to reuse matching downstream replies.
 Use a new run for changes to the brief itself.

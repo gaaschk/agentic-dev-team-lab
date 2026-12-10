@@ -330,6 +330,106 @@ class WebResumeTests(TestCase):
             time.sleep(.02)
         self.fail(f"Run did not reach expected state: {state}")
 
+    def test_inbox_checkpoints_independent_work_and_resumes_after_answer(self):
+        for answer_while_building in (False, True):
+            with self.subTest(answer_while_building=answer_while_building):
+                self._inbox_workflow(answer_while_building)
+
+    def _inbox_workflow(self, answer_while_building):
+        web = _import_webapp()
+        ids = ("independent", "blocked", "dependent")
+        builds = Counter()
+        building, finish = Event(), Event()
+        note = "Use the local interface."
+
+        def ask(_, request, *, stage, **kwargs):
+            feature, _, phase = stage.partition(": ")
+            answered = note in request
+            if stage == "Product backlog":
+                data = {"epics": [{"title": "Notes", "features": [
+                    {"id": f, "title": f, "acceptance": ["works"],
+                     "depends_on": ["blocked"] if f == "dependent" else []} for f in ids]}]}
+            elif stage == "Feature crew staffing":
+                data = {"crews": [{"feature": f, "lead": "architect", "critic": "qa",
+                                   "builder": "implementer"} for f in ids]}
+            elif phase == "design":
+                data = {"interface": "local", "plan": "Build"}
+            elif phase == "cross-crew challenge":
+                data = {"findings": []}
+            elif phase == "reply and revise":
+                data = {"interface": "local", "plan": "Build", "requests": [], "answers": [],
+                        "blockers": ["Local or remote?"] if feature == "blocked" else []}
+            elif stage == "Reconcile shared contract":
+                data = {"decisions": ["Each crew owns its own files."], "blockers": []}
+            elif phase == "adopt shared contract":
+                data = {"interface": "local", "plan": "Build",
+                        "blockers": ["Local or remote?"] if feature == "blocked" and not answered else []}
+            elif stage.startswith("Amend shared contract"):
+                data = {"decisions": [], "blockers": ["The operator must choose local or remote."]}
+            elif phase == "build preview":
+                builds[feature] += 1
+                if feature == "independent":
+                    building.set()
+                    if answer_while_building:
+                        self.assertTrue(finish.wait(5))
+                data = {"files": [{"path": f"{feature}.py", "content": "print('ok')"}]}
+            else:
+                raise AssertionError(stage)
+            return json.dumps(data)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "ask_role", side_effect=ask)):
+            client = web.app.test_client()
+            response = client.post("/start", json={"goal": "Notes", "workflow": "feature-crews",
+                                                   "autonomous": True})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(building.wait(5), client.get("/state").get_json()["log"])
+            try:
+                if not answer_while_building:
+                    state = self.wait(client, lambda s: s["done"], timeout=5)
+                    self.assertEqual(state["outcome"], "waiting")
+                    self.assertFalse(state["artifact_saved"])
+                    self.assertEqual(client.get(f"/runs/{state['run_id']}/download").status_code, 404)
+                    # Rebuild the process-local view and read the same durable question.
+                    web.run_state["io"] = None
+                questions = client.get("/decisions").get_json()["questions"]
+                self.assertEqual(len(questions), 1)
+                q = questions[0]
+                self.assertEqual(q["details"]["blocked_features"], ["blocked", "dependent"])
+                self.assertEqual(builds, {"independent": 1})
+                result = client.post("/decisions/answer", json={
+                    "run_id": q["run_id"], "question_id": q["id"], "answer": note})
+                self.assertEqual(result.status_code, 200)
+                if answer_while_building:
+                    self.assertFalse(result.get_json()["resumed"])
+                self.assertEqual(client.post("/decisions/answer", json={
+                    "run_id": q["run_id"], "question_id": q["id"], "answer": "Duplicate"}).status_code, 409)
+            finally:
+                finish.set()
+            state = self.wait(client, lambda s: s.get("outcome") == "completed", timeout=5)
+            self.assertEqual(state["run_id"], q["run_id"])
+            self.assertEqual(builds, {"independent": 1, "blocked": 1, "dependent": 1})
+            self.assertTrue(state["artifact_saved"])
+            self.assertEqual(client.get("/decisions").get_json()["questions"], [])
+
+    def test_stopping_parked_run_closes_question(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None})):
+            client = web.app.test_client()
+            run_id = web.project_history.start("Notes", "", workflow="feature-crews")
+            web.project_history.update(run_id, "waiting")
+            web.project_history.ask_decision(run_id, "a" * 64,
+                {"issues": {"blocked": ["Local or remote?"]}, "blocked_features": ["blocked"]})
+            self.assertEqual(client.post("/stop", json={"run_id": run_id}).status_code, 200)
+            self.assertEqual(client.get("/decisions").get_json()["questions"], [])
+            self.assertEqual(client.post("/decisions/answer", json={
+                "run_id": run_id, "question_id": "a" * 64, "answer": "Local"}).status_code, 409)
+
     def test_resume_endpoint_validates_and_passes_an_optional_decision(self):
         web = _import_webapp()
         with (tempfile.TemporaryDirectory() as tmp,

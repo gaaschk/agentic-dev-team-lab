@@ -60,6 +60,10 @@ class AdoptionBlocker(InvalidArtifact):
                          + "; ".join(blockers))
 
 
+class WaitingForDecision(Exception):
+    """A durable question is open and no independent work remains."""
+
+
 def _check_answer_ids(result, messages, crew, kind):
     expected = Counter(message["finding_id"] for message in messages)
     actual = Counter(answer["finding_id"] for answer in result["answers"])
@@ -275,7 +279,7 @@ def _combine(proposals):
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
         board=lambda item: None, reconciliation_note="", assignment=lambda *_: None,
-        orchestrator_task=lambda _: None):
+        orchestrator_task=lambda _: None, ask_operator=None):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
@@ -331,7 +335,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return result, reservation
 
     def call(role, label, instructions, payload, schema=None, *, validate=None,
-             validation_version="peer-answer-coverage-v1"):
+             validation_version="peer-answer-coverage-v1", blocker_status="failed"):
         check_stop()
         assignment(label, role, roster[role])
         request = model_request(role, label, instructions, payload, schema)
@@ -410,7 +414,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             if checkpoint:
                 checkpoint.complete(reservation, result)
         except (Exception, SystemExit) as exc:
-            progress(label, "failed", str(exc))
+            progress(label, blocker_status if isinstance(exc, AdoptionBlocker) else "failed", str(exc))
             raise
         progress(label, "done", result)
         return result
@@ -487,6 +491,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     # Explicit backlogs bypass the model that otherwise distills the brief.
     # Preserve shared requirements that were written outside the feature list.
     brief_context = {"original_brief": goal} if explicit else {}
+    operator_context = ({"operator_decision_within_original_brief": reconciliation_note}
+                        if reconciliation_note and ask_operator else {})
 
     timeline = [{"wave": number, "features": [
         {"id": f["id"], "title": f["title"], "depends_on": f["depends_on"],
@@ -551,7 +557,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                          "approved scope, report a blocker. Do not invent an alternative contract "
                          "or defer a missing operation to another round of requests.")
             context["shared_contract"] = contract
-            if explicit or reconciliation_note:
+            if explicit or reconciliation_note or ask_operator:
                 label = f"{f}: {phase}"
                 check_stop()
                 adoption_schema = obj(interface=STR, plan=STR, blockers=array(STR))
@@ -610,6 +616,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         key: peers[f][key] for key in ("interface", "plan")},
                     "shared_contract": contract, **brief_context,
                 }
+                if ask_operator:
+                    context.update(original_brief=goal, **operator_context)
 
                 def check_adoption(result):
                     if result["blockers"]:
@@ -624,9 +632,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         "are adopting the same contract in parallel. Do not block on work they have yet to "
                         "write. Preserve the original brief and acceptance criteria. Report real blockers, "
                         "including contradictions or a required interface missing from the contract, rather "
-                        "than assuming an interface not specified there.",
+                        "than assuming an interface not specified there."
+                        + (" Discard assumptions from earlier drafts when the brief or an operator decision "
+                           "rules them out. Do not ask the operator to confirm implementation choices "
+                           "that the brief already resolves." if ask_operator else ""),
                         context, adoption_schema,
-                        validate=check_adoption, validation_version="contract-adoption-v2")
+                        validate=check_adoption, validation_version="contract-adoption-v2",
+                        blocker_status="waiting" if ask_operator else "failed")
                 except AdoptionBlocker as exc:
                     if not collect_blockers:
                         raise
@@ -755,6 +767,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 emit(f"Crew follow-ups stalled at {open_issues} open issues; escalating to the PM.")
                 break
 
+    waiting = {}
     if reconciliation_note or any(blocked(d) for d in agreed.values()):
         if reconciliation_note:
             emit("Reconciling the shared contract with the decision supplied on Resume.")
@@ -778,7 +791,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                               + detail)
                 raise InvalidArtifact("Could not choose a shared contract: " + detail)
 
-        if explicit or reconciliation_note:
+        if explicit or reconciliation_note or ask_operator:
             guidance += (
                 " Treat the original goal as authoritative for scope and technology boundaries. "
                 "Crew replies and their citations are proposals, not requirements. Do not import "
@@ -795,19 +808,28 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "Apply it without changing the original scope, acceptance checks, permissions, "
                 "or safety boundaries. Report a blocker if the decision conflicts with those constraints.")
             payload["operator_reconciliation_decision"] = reconciliation_note
+        if ask_operator:
+            validation = {}
         contract = call(
             default_agent("team_plan", roster), "Reconcile shared contract", guidance,
             payload, SHARED_CONTRACT, **validation)
-        if not validation:
+        if ask_operator and not contract["decisions"] and not contract["blockers"]:
+            check_contract(contract)  # empty output isn't a question
+        if ask_operator and contract["blockers"]:
+            # An unscoped PM decision can affect the entire contract. Don't guess
+            # that it is local; precise crew-level blocks are handled at adoption.
+            waiting = {"Project Manager": contract["blockers"]}
+        elif not validation:
             check_contract(contract)
-        decisions = contract["decisions"]
-        if reconciliation_note:
+        decisions = [] if waiting else contract["decisions"]
+        if reconciliation_note and not ask_operator:
             decisions = ["Operator decision (within the original brief): " + reconciliation_note, *decisions]
         shared = {"shared_contract": decisions}
         before_adoption = agreed
-        allow_amendment = explicit or bool(reconciliation_note)
-        agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
-            contract=decisions, peer_designs=before_adoption, collect_blockers=allow_amendment))
+        allow_amendment = explicit or bool(reconciliation_note) or bool(ask_operator)
+        if not waiting:
+            agreed = _parallel(ids, lambda f: resolve(f, phase="adopt shared contract",
+                contract=decisions, peer_designs=before_adoption, collect_blockers=allow_amendment))
         def blocker_keys(by_feature):
             return {(feature, " ".join(issue.casefold().split()).rstrip("."))
                     for feature, issues in by_feature.items() for issue in issues}
@@ -816,7 +838,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         retired_blockers = set()
         for number in range(1, MAX_CONTRACT_AMENDMENTS + 1):
             adoption_blockers = {f: blocked(r) for f, r in agreed.items() if blocked(r)}
-            if not allow_amendment or not adoption_blockers:
+            if waiting or not allow_amendment or not adoption_blockers:
                 break
             current_blockers = blocker_keys(adoption_blockers)
             if retired_blockers & current_blockers:
@@ -834,8 +856,12 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "relationships, and deny behavior; do not replace a narrow check with a general read. "
                 "If an additive decision cannot preserve the original requirements, report a blocker.",
                 {"goal": goal, "backlog": backlog, "shared_contract": decisions,
-                 "adoption_blockers": adoption_blockers}, SHARED_CONTRACT,
-                validate=check_contract, validation_version="contract-amendment-v1")
+                 "adoption_blockers": adoption_blockers, **operator_context}, SHARED_CONTRACT,
+                **({} if ask_operator else {"validate": check_contract,
+                                          "validation_version": "contract-amendment-v1"}))
+            if ask_operator and amendment["blockers"]:
+                emit("The amendment requires a decision; retaining the last usable designs.")
+                break
             existing = {" ".join(d.casefold().split()).rstrip(".") for d in decisions}
             additions = []
             for d in amendment["decisions"]:
@@ -861,27 +887,62 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 break
             retired_blockers.update(resolved)
         for f, result in agreed.items():
-            if blocked(result):
-                raise AdoptionBlocker(f, blocked(result))
+            if blocked(result) and not waiting.get(f):
+                if not ask_operator:
+                    raise AdoptionBlocker(f, blocked(result))
+                waiting[f] = blocked(result)
+    unavailable = set(ids) if "Project Manager" in waiting else set(waiting)
+    if waiting:
+        # Dependency declarations are not the only evidence: unresolved peer
+        # requests also identify interfaces not safe for either side to assume.
+        unavailable.update(r["target"] for f in waiting if f in agreed
+                           for r in agreed[f].get("requests", ()))
+        for wave in waves:
+            for feature in wave:
+                if unavailable.intersection(feature["depends_on"]):
+                    unavailable.add(feature["id"])
+        ask_operator(waiting, [f for f in ids if f in unavailable])
+        for f in ids:
+            if f in unavailable:
+                label = f"{f}: build preview"
+                progress(label, "running", None)
+                progress(label, "waiting", "Waiting for a decision affecting this feature or a dependency.")
     collaboration = {"crews": crews, "initial_designs": initial, "critiques": critiques,
                      "revised_designs": agreed, "waves": [[f["id"] for f in w] for w in waves],
                      **({"first_replies": first_replies} if exchanges or shared else {}),
                      **({"crew_followups": exchanges} if exchanges else {}), **shared}
     emit(json.dumps(collaboration, indent=2))
-    if not gate("Approve these designs for implementation preview? [y/N] ", collaboration):
+    ready_designs = {f: design for f, design in agreed.items() if f not in unavailable}
+    approval = ({"revised_designs": ready_designs, **shared} if waiting else collaboration)
+    if ready_designs and not gate("Approve these designs for implementation preview? [y/N] ", approval):
         return None
+
+    def build_designs(feature):
+        if not ask_operator or not shared:
+            return ready_designs
+        # The approved shared contract and declared dependency closure are the
+        # builder's inputs. An unrelated crew joining later need not invalidate it.
+        needed, pending = {feature}, [feature]
+        while pending:
+            for dependency in by_id[pending.pop()]["depends_on"]:
+                if dependency not in needed:
+                    needed.add(dependency)
+                    pending.append(dependency)
+        return {f: ready_designs[f] for f in ids if f in needed}
 
     proposals = {}
     for wave in waves:
         check_stop()
-        proposals.update(_parallel([f["id"] for f in wave], lambda f: call(
+        proposals.update(_parallel([f["id"] for f in wave if f["id"] in ready_designs], lambda f: call(
             crews[f]["builder"], f"{f}: build preview",
             "Propose only files owned by this feature. Use the revised peer interfaces and "
             "dependency files as given. A shared contract, if present, governs all crews. "
             "No edits to another crew's files. Produce a preview, not test claims.",
-            {"feature": by_id[f], "designs": agreed, **shared, **brief_context,
+            {"feature": by_id[f], "designs": build_designs(f), **shared, **brief_context,
              "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}},
             None)))
+    if waiting:
+        raise WaitingForDecision()
     files = _combine(proposals)
     result = {"backlog": backlog, "collaboration": collaboration,
               "implementation_preview": {"files": files}, "verification": "NOT_RUN"}
