@@ -362,7 +362,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return result, reservation
 
     def call(role, label, instructions, payload, schema=None, *, validate=None,
-             validation_version="peer-answer-coverage-v1", reuse_completed=True):
+             validation_version="peer-answer-coverage-v1", reuse_completed=True,
+             legacy_validation_versions=()):
         check_stop()
         assignment(label, role, roster[role])
         request = model_request(role, label, instructions, payload, schema)
@@ -373,6 +374,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             # The old prompt limits are part of the saved request digest.
             # Reconstruct each prior contract and validate the saved artifact again.
             legacy_keys = [_digest(request)] if validate is not None else []
+            legacy_keys += [_digest((version, request)) for version in legacy_validation_versions]
             for default_limit, design_limits in LEGACY_TEXT_LIMITS:
                 legacy_request = model_request(role, label, instructions, payload, schema,
                                                default_limit=default_limit, design_limits=design_limits)
@@ -1438,14 +1440,17 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         paths = {f: sorted(file["path"] for file in proposals[f]["files"]) for f in ids}
         answer_schema = array(obj(finding_id=STR, answer=STR))
 
-        def owned(f, label, revised):
-            # Each crew may rewrite only the files it built: changed files stay reserved to their owner.
+        def require_owned(f, revised):
+            # Reject wrong paths before committing the reply or applying any part of the batch.
             if sorted(file["path"] for file in revised["files"]) != paths[f]:
-                raise ValueError(f"{f} {label} changed file ownership.")
-            return revised
+                raise InvalidArtifact(f"{f}: return exactly your saved owned paths: {', '.join(paths[f])}.")
+
+        def repair_blocked(exc):
+            previous["repair_blocker"] = str(exc)
+            emit("Browser repair stopped with the last independently checked draft intact. " + str(exc))
 
         def repair(f):
-            return owned(f, "integration repair", call(
+            return call(
                 crews[f]["builder"], f"{f}: integration repair{suffix}",
                 "Use the failing host observations to repair only your feature's files. "
                 "Return every original file path with its final content. Do not change paths or checks. "
@@ -1456,9 +1461,15 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  "peer_files": {p: proposals[p]["files"] for p in ids if p != f and (
                      p in by_id[f]["depends_on"] or
                      any(f in check["owners"] and p in check["owners"] for check in observed))}},
-                obj(files=FILES, requests=peer_requests(f))))
+                obj(files=FILES, requests=peer_requests(f)),
+                validate=lambda revised: require_owned(f, revised),
+                validation_version="repair-owned-files-v1")
 
-        repairs = parallel(owners, repair)
+        try:
+            repairs = parallel(owners, repair)
+        except InvalidArtifact as exc:
+            repair_blocked(exc)
+            break
         for f in owners:
             proposals[f] = publish(f, repairs[f])
             for check in failed:
@@ -1488,7 +1499,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             emit("Repair requests: " + ", ".join(f"{s} → {i['target']}" for s in mine for i in mine[s]))
 
             def answer(t):
-                reply = owned(t, "repair answer", call(
+                def validate(reply):
+                    require_owned(t, reply)
+                    _check_answer_ids(reply, incoming[t], t, "repair request")
+
+                return call(
                     crews[t]["builder"], f"{t}: answer repair requests{suffix}",
                     "Peer crews need these concrete changes in files you own to pass the failing host "
                     "checks. Answer every request by finding_id and return every one of your original "
@@ -1496,10 +1511,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     {"feature": by_id[t], "requests": incoming[t], "owned_files": before[t],
                      "requester_files": {i["from_feature"]: before[i["from_feature"]] for i in incoming[t]},
                      "failures": observed},
-                    obj(files=FILES, answers=answer_schema),
-                    validate=lambda result: _check_answer_ids(
-                        result, incoming[t], t, "repair request")))
-                return reply
+                    obj(files=FILES, answers=answer_schema), validate=validate,
+                    validation_version="repair-owned-answers-v1",
+                    legacy_validation_versions=("peer-answer-coverage-v1",))
 
             def answered(t, reply):
                 status = "revised" if reply["files"] != before[t] else "answered without revision"
@@ -1517,9 +1531,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     obj(verified=array({**STR, "enum": [i["finding_id"] for i in mine[s]]}),
                         requests=peer_requests(s)))
 
-            replies, rechecks = pipeline([t for t in ids if incoming[t]], answer,
-                                          {s: {i["target"] for i in mine[s]} for s in mine},
-                                          recheck, answered)
+            try:
+                replies, rechecks = pipeline([t for t in ids if incoming[t]], answer,
+                                              {s: {i["target"] for i in mine[s]} for s in mine},
+                                              recheck, answered)
+            except InvalidArtifact as exc:
+                repair_blocked(exc)
+                break
             for t, reply in replies.items():
                 proposals[t] = publish(t, reply)
             for s, items in mine.items():

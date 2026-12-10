@@ -944,7 +944,8 @@ class WebResumeTests(TestCase):
         model = LoanModel()
 
         def legacy_digest(value):
-            if isinstance(value, tuple) and value[0] == "peer-answer-coverage-v1":
+            if isinstance(value, tuple) and value[0] in {
+                    "peer-answer-coverage-v1", "repair-owned-files-v1", "repair-owned-answers-v1"}:
                 return original_digest(value[1])
             return original_digest(value)
 

@@ -97,6 +97,23 @@ class BrowserGateTests(TestCase):
     def test_browser_repair_retries_on_proven_forward_progress(self):
         self.simulate(True, repair_ranks=[11, 24], expected_qa="PASS")
 
+    def test_integration_repair_validates_ownership_before_checkpoint_and_retries(self):
+        import sqlite3
+        from contextlib import closing
+        from team_agents.run_checkpoint import RunCheckpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "checkpoint.sqlite3"
+            checkpoint = RunCheckpoint(db, str(uuid4()))
+            self.simulate(True, repair_ranks=[25], repair_paths="corrected", checkpoint=checkpoint)
+            with closing(sqlite3.connect(db)) as connection:
+                states = connection.execute("SELECT state FROM crew_calls WHERE stage = ? ORDER BY id",
+                                            ("web: integration repair",)).fetchall()
+                self.assertEqual(states, [("reserved",), ("done",)])
+
+    def test_repeated_wrong_ownership_keeps_the_last_independently_checked_files(self):
+        self.simulate(True, repair_ranks=[25], repair_paths="wrong", expected_qa="CHANGES_REQUIRED")
+
     def test_browser_repair_stops_when_observation_does_not_advance(self):
         self.simulate(True, repair_ranks=[11, 11, 24], expected_qa="CHANGES_REQUIRED")
 
@@ -229,7 +246,7 @@ class BrowserGateTests(TestCase):
 
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
                  broken_web=False, missing_app=False, restaff=False,
-                 repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None):
+                 repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None, repair_paths=None):
         suite = LoanBrowserSuite()
         events, board, assignments = [], [], {}
         emitted, intake_deadlines = [], []
@@ -317,7 +334,11 @@ class BrowserGateTests(TestCase):
                         result = {"files": [{"path": path, "content": content}]}
                 elif phase.startswith("integration repair"):
                     self.assertEqual(feature, "web")
-                    result = {"files": [{"path": "app.py",
+                    corrected = "prior_validation_error" in task
+                    if corrected and repair_paths:
+                        self.assertIn("return exactly your saved owned paths: app.py", task)
+                    file = "app.py" if not repair_paths or (corrected and repair_paths == "corrected") else "intake.py"
+                    result = {"files": [{"path": file,
                                "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
                               "requests": []}
                 elif phase.startswith("deliver required artifacts"):
@@ -370,7 +391,14 @@ class BrowserGateTests(TestCase):
                              emit=emitted.append, board=post, ask_operator=ask, checkpoint=checkpoint,
                              adaptive_staffing=restaff, assignment=assign, progress=progress)
                 self.assertEqual(result["verification"], expected_qa, result["integration_evidence"])
-                if repair_ranks:
+                if repair_paths:
+                    self.assertEqual(events.count("web: integration repair"), 2)
+                    self.assertEqual(runner.call_count, 1 if repair_paths == "wrong" else 2)
+                    if repair_paths == "wrong":
+                        self.assertIn("return exactly your saved owned paths", result["integration_evidence"][-1]["repair_blocker"])
+                        initial_files = runner.call_args_list[0].args[0]
+                        self.assertEqual(result["implementation_preview"]["files"], initial_files)
+                elif repair_ranks:
                     self.assertIn(("Integration QA", "failed"), timeline)
                     self.assertIn(("Integration QA retest", "failed"), timeline)
                     if expected_qa == "PASS":

@@ -538,9 +538,13 @@ Use exactly these features.
         suite = Mock(owners={"submit"})
         suite.run.return_value = {"verdict": "CHANGES_REQUIRED",
             "checks": [{"name": "restart", "status": "FAIL", "owners": ["submit"]}]}
-        with self.assertRaisesRegex(ValueError, "changed file ownership"):
-            self.simulate(integration=suite, foreign_repair=True)
+        result, events = self.simulate(integration=suite, foreign_repair=True)
+        self.assertEqual(result["verification"], "CHANGES_REQUIRED")
+        self.assertIn("return exactly your saved owned paths: submit.py",
+                      result["integration_evidence"][-1]["repair_blocker"])
+        self.assertEqual(events.count("submit: integration repair"), 2)
         suite.run.assert_called_once()
+        self.assertEqual(result["implementation_preview"]["files"], suite.run.call_args.args[0])
 
     def test_unavailable_integration_runtime_does_not_trigger_repairs_or_pass(self):
         suite = Mock(owners={"submit"})
