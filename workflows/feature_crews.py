@@ -939,6 +939,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         # owner must make. The PM can replace stale draft assumptions once
         # before the host publishes an actual decision to the Inbox.
         old_contract = shared["shared_contract"]
+        fixed_scope = getattr(type(integration), "fixed_product_scope", False)
         question_schema = obj(
             feature={**STR, "enum": [*ids, "Project Manager"]},
             category={**STR, "enum": ["scope_conflict", "owner_preference", "authority"]},
@@ -964,7 +965,10 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             "make an implementation detail a product question. Do not request authority here; "
             "keep work within the existing permissions and approval gates. Each proposed question "
             "needs an affected feature ID, a concise choice, and why only the owner can answer. "
-            "Use Project Manager only for a product choice affecting the whole project.",
+            "Use Project Manager only for a product choice affecting the whole project."
+            + (" This trusted sample has a fixed acceptance contract and no product choices. "
+               "Return no owner questions. Resolve implementation gaps under the brief."
+               if fixed_scope else ""),
             {"original_brief": goal, **operator_context, "backlog": backlog,
              "previous_contract": old_contract, "reported_gaps": waiting},
             obj(decisions=array(STR), questions=array(question_schema)),
@@ -972,7 +976,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         revised_contract = triage["decisions"] or old_contract
         original_gaps = waiting
         waiting = {}
-        if triage["questions"]:
+        if triage["questions"] and fixed_scope:
+            emit("The sample has a fixed product contract. Crew questions remain technical work.")
+        elif triage["questions"]:
             proposals_by_id = {str(i): q for i, q in enumerate(triage["questions"], 1)}
             eligible = [i for i, q in proposals_by_id.items() if q["category"] != "authority"]
 

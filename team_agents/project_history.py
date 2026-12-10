@@ -13,6 +13,7 @@ from pathlib import Path
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / ".agents" / "project_history.sqlite3"
 # "rejected" is a person's deliberate "no" at an approval gate: not a failure.
 STATUSES = ("started", "running", "completed", "stopped", "failed", "rejected", "waiting")
+DECISION_TRIAGE_VERSION = 3
 FIELDS = ("id", "parent_id", "brief", "output_root", "autonomous", "auto_retry",
           "status", "run_path", "created_at", "updated_at", "workflow", "example", "integration_checks")
 
@@ -142,7 +143,7 @@ class ProjectHistory:
                     SELECT 1 FROM decision_reviews d WHERE d.run_id = q.run_id AND d.question_id = q.id
                 )""", (run_id,)).fetchall()
             if ({qid for qid, _ in rows} != set(expected)
-                    or any(json.loads(details).get("triage_version") for _, details in rows)):
+                    or any(json.loads(details).get("triage_version", 0) >= DECISION_TRIAGE_VERSION for _, details in rows)):
                 return False
             return bool(db.execute("""UPDATE runs SET status = 'running', updated_at = ?
                 WHERE id = ? AND status IN ('waiting', 'running') AND workflow = 'feature-crews'
@@ -192,8 +193,8 @@ class ProjectHistory:
                     AND d.question_id = decision_questions.id
                  ) AND EXISTS (
                     SELECT 1 FROM runs WHERE id = ? AND (status = 'waiting' OR
-                      (status IN ('running', 'started') AND json_extract(details, '$.triage_version') = 2))
-                 )""", (answer, run_id, question_id, run_id)).rowcount)
+                      (status IN ('running', 'started') AND json_extract(details, '$.triage_version') >= ?))
+                 )""", (answer, run_id, question_id, run_id, DECISION_TRIAGE_VERSION)).rowcount)
 
     def stop_waiting(self, run_id):
         with closing(self._connect()) as db, db:
