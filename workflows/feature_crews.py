@@ -499,6 +499,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
     # Explicit backlogs bypass the model that otherwise distills the brief.
     # Preserve shared requirements that were written outside the feature list.
     brief_context = {"original_brief": goal} if explicit else {}
+    pinned_contract = getattr(type(integration), "pinned_contract", ())
     operator_context = ({"operator_decision_within_original_brief": reconciliation_note}
                         if reconciliation_note and ask_operator else {})
 
@@ -643,7 +644,12 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         "than assuming an interface not specified there."
                         + (" Discard assumptions from earlier drafts when the brief or an operator decision "
                            "rules them out. Do not ask the operator to confirm implementation choices "
-                           "that the brief already resolves." if ask_operator else ""),
+                           "that the brief already resolves." if ask_operator else "")
+                        + (" The pinned sample contract already resolves names, data shapes, role rules "
+                           "and the writable test database. Supersede conflicting peer proposals. "
+                           "Checking implementation later is not a blocker now. List only factual "
+                           "contradictions within the pinned contract itself."
+                           if pinned_contract else ""),
                         context, adoption_schema,
                         # Adoption errors are technical blockers. Only the explicit
                         # owner-question path below can park a feature for a decision.
@@ -787,7 +793,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 break
 
     waiting = {}
-    if reconciliation_note or any(blocked(d) for d in agreed.values()):
+    if pinned_contract:
+        emit("Adopting the host-pinned example interface contract; no cross-crew approval is needed.")
+        shared = {"shared_contract": list(pinned_contract)}
+        agreed.update(_parallel(ids, lambda f: resolve(
+            f, phase="adopt pinned sample contract", contract=shared["shared_contract"],
+            peer_designs=agreed, collect_blockers=True)))
+    elif reconciliation_note or any(blocked(d) for d in agreed.values()):
         if reconciliation_note:
             emit("Reconciling the shared contract with the decision supplied on Resume.")
         else:
@@ -925,7 +937,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
     reconciliation_error = ""
     unreconciled = {}
-    if legacy_questions and ask_operator:
+    if pinned_contract:
+        unreconciled = {f: blocked(agreed[f]) for f in ids if blocked(agreed[f])}
+        if unreconciled:
+            reconciliation_error = "A crew could not adopt the pinned sample contract."
+    if legacy_questions and ask_operator and not pinned_contract:
         emit("Re-reviewing older Inbox questions against the original brief. No owner answer was entered.")
         for issues in legacy_questions.values():
             for feature, reasons in issues.items():

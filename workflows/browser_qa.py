@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 
+from examples.loan_browser_pilot import CREW_CONTRACT
 from team_agents.candidate_store import candidate_digest
 from team_agents.qa_verify import _materialize
 
@@ -76,8 +77,10 @@ class LoanBrowserSuite:
                 "rule disable borrower submission. The web crew owns the app.py bootstrap and "
                 "routes, using the peer operations for changes to persisted loan state."),
     )
-    required_artifacts = {"web": ("app.py",)}
+    required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
+                          "funding": ("funding.py",), "servicing": ("servicing.py",)}
     fixed_product_scope = True
+    pinned_contract = CREW_CONTRACT
     scope = SCOPE
 
     def _images(self, check_stop):
