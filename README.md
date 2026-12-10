@@ -787,6 +787,24 @@ deliveries and issue numbers. Open **Queued GitHub tasks** in New Project to
 review them. The queue stores only the issue reference and title. It does not
 pass issue bodies to agents, start a run, write to GitHub or send to Slack.
 
+### Send product decisions to a private Slack DM
+
+The Slack connector is off by default. In a private service config, explicitly
+set the Slack app's bot token and signing secret as LAB_SLACK_BOT_TOKEN and
+LAB_SLACK_SIGNING_SECRET, and the approved workspace and operator as
+LAB_SLACK_TEAM_ID and LAB_SLACK_OWNER_ID. Configure the /crew-answer command to
+POST to /connectors/slack/answer over HTTPS. The bot uses auth.test,
+conversations.open (im:write), and chat.postMessage (chat:write). See [Slack's
+signing reference](https://docs.slack.dev/authentication/verifying-requests-from-slack).
+
+Only the host's accepted product questions are eligible. The bridge verifies
+the bot's workspace and opens a DM for the configured owner. Signed responses
+must come from that same owner, workspace, and the recorded DM, and must be
+fresh. A reference is single-use through the existing Inbox decision write;
+duplicate callbacks never start a second run. If Slack cannot confirm delivery,
+the original Inbox item still works and the bridge does not blindly resend.
+Slack credentials are never sent to agents.
+
 ### Reuse a project template
 
 In **History**, choose **Save as template** on a Feature Crews run and give it a
