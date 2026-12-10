@@ -39,6 +39,27 @@ class BrowserGateTests(TestCase):
         self.assertIn("servicing.py must define top-level init_schema(db)", result["checks"][0]["reason"])
 
     @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_missing_visible_contract_fields_are_web_only_not_a_submission_failure(self):
+        files = [{**f, "content": f["content"].replace('id="status"', 'id="different"')}
+                 if f["path"] == "app.py" else f for f in FILES]
+        report = LoanBrowserSuite().run(files)
+        observation = report["checks"][0]
+        self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(observation["owners"], ["web"])
+        self.assertIn("borrower draft view", observation["reason"])
+        self.assertIn("IDs status, balance-cents, and payment-count", observation["reason"])
+
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
+    def test_misread_status_tuple_is_distinct_from_missing_markup(self):
+        files = [{**f, "content": f["content"].replace('id="status">{status}', 'id="status">1')}
+                 if f["path"] == "app.py" else f for f in FILES]
+        report = LoanBrowserSuite().run(files)
+        observation = report["checks"][0]
+        self.assertEqual(report["verdict"], "CHANGES_REQUIRED")
+        self.assertIn("read the third field", observation["reason"])
+        self.assertIn("borrower draft view", observation["reason"])
+
+    @skipUnless(os.environ.get("LAB_TEST_BROWSER_QA") == "1", "isolated Chromium images not requested")
     def test_payment_redirect_without_commit_reports_persistence_not_submission(self):
         files = [{**f, "content": f["content"].replace(
             'servicing.pay(db, fields["payment_id"][0], int(fields["amount_cents"][0]))',
@@ -86,7 +107,7 @@ class BrowserGateTests(TestCase):
             ("staff sign-in after restart", "persisted balance after restart"),
             ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart"),
         ]
-        for markers, rank in zip(observations, (82, 97, 107)):
+        for markers, rank in zip(observations, (202, 230, 250)):
             def docker(*args, **kwargs):
                 if args[0] == "image":
                     return 0, "sha256:" + "1" * 64

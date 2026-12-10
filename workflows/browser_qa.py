@@ -24,7 +24,8 @@ LIMITS = ("--pull=never", "--read-only", "--cap-drop=all", "--security-opt=no-ne
 SCOPE = "Host-owned Chromium lifecycle check of the fictional loan app; no deployment checks."
 RESTART_STEPS = ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart")
 STEPS = {
-    "before": ("borrower isolation", "borrower submission", "staff approval and funding",
+    "before": ("borrower isolation", "borrower draft view", "borrower submits draft",
+               "borrower submission persists", "staff approval and funding",
                "staff first payment", "staff payment persistence", "staff payment replay",
                "borrower cannot post payment"),
     "after": RESTART_STEPS,
@@ -34,7 +35,9 @@ STEPS = {
 STEP_OWNERS = {
     "application did not start": ("web",),
     "borrower isolation": ("web",),
-    "borrower submission": ("intake", "web"),
+    "borrower draft view": ("intake", "web"),
+    "borrower submits draft": ("intake", "web"),
+    "borrower submission persists": ("intake", "web"),
     "staff approval and funding": ("funding", "web"),
     "staff first payment": ("servicing", "web"),
     "staff payment persistence": ("servicing", "web"),
@@ -56,7 +59,7 @@ STEP_HINTS = {
 }
 
 
-LOGIN_DIAGNOSTICS = {
+BROWSER_DIAGNOSTICS = {
     "diagnostic:login-form": "The browser could not load the login form or select the required demo role.",
     "diagnostic:login-post": ("The browser did not receive a valid POST /login response. With BaseHTTPRequestHandler, "
                               "send the HTTP status before Set-Cookie and Location headers."),
@@ -66,6 +69,18 @@ LOGIN_DIAGNOSTICS = {
                               "an HTTP response. Check the authenticated page handler and the peer schema "
                               "initializers, including servicing.init_schema(db)."),
     "diagnostic:login-status": "The signed-in application page returned the wrong visibility status for this role.",
+    "diagnostic:application-fields": ("The visible application page must include exactly one visible element "
+                                       "each with IDs status, balance-cents, and payment-count. Render the "
+                                       "value alone in each element; place labels and units outside."),
+    "diagnostic:application-status": ("The visible status element did not show the expected application state. "
+                                        "Unpack intake.get_application(db, id) as (id, borrower, status), "
+                                        "and read the third field, not the numeric ID."),
+    "diagnostic:application-payments": ("The visible balance-cents or payment-count element did not show the "
+                                          "expected whole-number value. Check the ledger and Web rendering."),
+}
+BROWSER_DIAGNOSTIC_OWNERS = {
+    "diagnostic:login-page": ("web", "servicing"),
+    "diagnostic:application-fields": ("web",),
 }
 
 
@@ -133,7 +148,10 @@ class LoanBrowserSuite:
         ("web", "Avery can submit only her own draft using a server-side borrower session. "
                 "Approval, release, and payment are staff-only. Do not let a staff-only mutation "
                 "rule disable borrower submission. The web crew owns the app.py bootstrap and "
-                "routes, using the peer operations for changes to persisted loan state."),
+                "routes, using the peer operations for changes to persisted loan state. "
+                "Read status from the third field of intake.get_application(db, id). Render one visible "
+                "element each with the exact IDs status, balance-cents, and payment-count on the application "
+                "page. Keep text labels and units outside those elements; before funding show 0 and 0."),
     )
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
@@ -263,8 +281,8 @@ class LoanBrowserSuite:
                         raise BrowserUnavailable("The isolated Chromium container could not run.")
                     if not steps or steps[0] != "browser started":
                         raise BrowserUnavailable("Chromium could not start.")
-                    diagnostic_code = steps[-1] if steps[-1] in LOGIN_DIAGNOSTICS else None
-                    diagnostic = LOGIN_DIAGNOSTICS.get(diagnostic_code, "")
+                    diagnostic_code = steps[-1] if steps[-1] in BROWSER_DIAGNOSTICS else None
+                    diagnostic = BROWSER_DIAGNOSTICS.get(diagnostic_code, "")
                     steps = tuple(steps[1:-1] if diagnostic else steps[1:])
                     if code or steps != expected:
                         if steps != expected[:len(steps)]:
@@ -279,11 +297,14 @@ class LoanBrowserSuite:
                         # Progress is only derived from trusted, fixed browser stage symbols.
                         offset = len(STEPS["before"]) if phase != "before" else 0
                         observed = expected.index(step) + 1 if step in expected else 0
-                        login_rank = list(LOGIN_DIAGNOSTICS).index(diagnostic_code) + 1 if diagnostic else 7
-                        rank = (offset + observed) * 10 + (login_rank if observed else 0)
+                        diagnostic_rank = (list(BROWSER_DIAGNOSTICS).index(diagnostic_code) + 1
+                                           if diagnostic else len(BROWSER_DIAGNOSTICS) + 1)
+                        rank = (offset + observed) * 20 + (diagnostic_rank if observed else 0)
+                        owners = BROWSER_DIAGNOSTIC_OWNERS.get(
+                            diagnostic_code, ("web",) if (diagnostic_code or "").startswith("diagnostic:login-")
+                            else STEP_OWNERS[step])
                         return evidence("FAIL", f"{reason} {diagnostic}" if diagnostic else reason,
-                                        ("web", "servicing") if diagnostic_code == "diagnostic:login-page" else
-                                        ("web",) if diagnostic else STEP_OWNERS[step], progress=rank)
+                                        owners, progress=rank)
                     completed_releases.append(candidate_digest(releases[release]))
                     require("rm", "-f", app)
                 if replacement is not None:
