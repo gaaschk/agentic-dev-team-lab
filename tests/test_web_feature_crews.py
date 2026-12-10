@@ -361,12 +361,21 @@ class WebResumeTests(TestCase):
     def test_failed_draft_repair_is_not_mislabeled_an_owner_question(self):
         self._inbox_workflow(False, routine=True, repair_fails=True)
 
-    def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False):
+    def test_post_triage_adoption_blocker_gets_a_concrete_contract_repair(self):
+        self._inbox_workflow(False, routine=True, recovery=True)
+
+    def test_resume_reopens_repair_without_replaying_completed_triage(self):
+        self._inbox_workflow(False, routine=True, repair_fails=True, resume_repair=True)
+
+    def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False,
+                        recovery=False, resume_repair=False):
         web = _import_webapp()
         ids = ("independent", "blocked", "dependent")
         builds = Counter()
         building, finish = Event(), Event()
         note = "Use the local interface."
+
+        repair_calls = []
 
         def ask(_, request, *, stage, **kwargs):
             feature, _, phase = stage.partition(": ")
@@ -401,8 +410,23 @@ class WebResumeTests(TestCase):
             elif phase == "adopt corrected contract":
                 self.assertIn("Use the local interface.", request)
                 data = {"interface": "local", "plan": "Build",
-                        "blockers": ["Broken interface"] if repair_fails and feature == "blocked" else []}
+                        "blockers": ["Missing authoritative opening principal"]
+                        if (repair_fails or recovery) and feature == "blocked" else []}
+            elif stage == "Repair corrected shared contract":
+                repair_calls.append(request)
+                self.assertIn("Missing authoritative opening principal", request)
+                self.assertIn("Use the local interface.", request)
+                self.assertIn("crew_designs", request)
+                data = {"decisions": ["Funding writes opening principal in the release ledger entry."]
+                        if recovery or (resume_repair and len(repair_calls) == 2)
+                        else ["Use the local interface."], "blockers": []}
+            elif phase == "adopt repaired contract":
+                self.assertIn("Funding writes opening principal in the release ledger entry.", request)
+                self.assertIn("Use the local interface.", request)
+                data = {"interface": "local", "plan": "Build", "blockers": []}
             elif phase == "build preview":
+                if recovery:
+                    self.assertIn("Funding writes opening principal", request)
                 builds[feature] += 1
                 if feature == "independent":
                     building.set()
@@ -435,6 +459,17 @@ class WebResumeTests(TestCase):
                     self.assertEqual(stages["blocked: adopt corrected contract"], "failed")
                     self.assertEqual(stages["blocked: build preview"], "failed")
                     self.assertNotIn("waiting", stages.values())
+                    if resume_repair:
+                        run_id = state["run_id"]
+                        self.assertEqual(client.post("/resume", json={"run_id": run_id}).status_code, 200)
+                        resumed = self.wait(client, lambda s: s["done"] and s["resumed"], timeout=5)
+                        self.assertEqual(resumed["run_id"], run_id)
+                        self.assertEqual(resumed["outcome"], "completed", resumed["log"])
+                        self.assertTrue(resumed["artifact_saved"])
+                        self.assertEqual(len(repair_calls), 2)
+                        self.assertIn("Reused completed reply: Resolve draft gaps before asking owner",
+                                      "\n".join(resumed["log"]))
+                        self.assertEqual(client.get("/decisions").get_json()["questions"], [])
                 else:
                     self.assertEqual(builds, {"independent": 1, "blocked": 1, "dependent": 1})
                 return
