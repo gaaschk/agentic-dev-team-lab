@@ -98,6 +98,13 @@ class GithubTaskQueue:
                        (task["delivery"], task["repository"], task["number"], task["title"]))
             return True
 
+    def contains(self, repository, issue):
+        if not self.path.exists():
+            return False
+        with closing(self._connect()) as db:
+            return db.execute("SELECT 1 FROM github_tasks WHERE repository = ? AND issue = ?",
+                              (repository, issue)).fetchone() is not None
+
     def recent(self, repository):
         if not self.path.exists():
             return []

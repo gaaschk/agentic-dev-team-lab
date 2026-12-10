@@ -828,6 +828,16 @@ patch has not run repository code or tests and is never pushed automatically.
 This first slice does not support private repos, new files, deletions, protected
 paths, or uploaded checks alongside the repository input.
 
+For a signed queued issue, choose **Use for project** to carry its verified
+reference into the repo project. Choose the base and files and write the brief
+separately; the issue body does not instruct agents.
+
+Operators can run **python -m team_agents.stage_repo_branch RUN_ID** to build
+a local review branch from the retained draft. The helper fetches the exact
+public parent, validates the selected originals and staged paths, and commits
+only the patch to a disposable bare repository. It configures no remote for
+writes, runs no repository code or tests, and does not publish or open a PR.
+
 ### Recover a stalled handoff with another roster agent
 
 If the owner cannot satisfy a required handoff after the first repair,

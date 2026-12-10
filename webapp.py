@@ -982,6 +982,7 @@ PAGE = """
             <input type="text" id="repo-commit" maxlength="40" spellcheck="false">
             <label for="repo-files">Selected file paths, one per line</label>
             <textarea id="repo-files" rows="3" spellcheck="false"></textarea>
+            <p id="repo-task-hint" class="hint" role="status" hidden></p>
           </details>
           <details class="advanced-settings" id="github-task-list" hidden>
             <summary>Queued GitHub tasks</summary>
@@ -1118,6 +1119,14 @@ function updateBriefForm() {
 const templateSelect = document.getElementById('saved-template');
 const templateNote = document.getElementById('template-note');
 let templateChecks;
+let selectedGithubIssue;
+const repoUrlInput = document.getElementById('repo-url');
+const repoTaskHint = document.getElementById('repo-task-hint');
+function clearRepoIssue() {
+  selectedGithubIssue = undefined;
+  repoTaskHint.hidden = true;
+}
+repoUrlInput.addEventListener('input', clearRepoIssue);
 
 async function refreshTemplates() {
   try {
@@ -1150,6 +1159,7 @@ templateSelect.addEventListener('change', async () => {
     }
     document.getElementById('autonomous').checked = false;
     document.getElementById('integration-checks').value = '';
+    clearRepoIssue();
     for (const field of ['repo-url', 'repo-commit', 'repo-files']) {
       document.getElementById(field).value = '';
     }
@@ -1192,7 +1202,28 @@ async function refreshGithubTasks() {
       link.href = task.url;
       link.target = '_blank';
       link.rel = 'noopener';
-      row.append(link);
+      const prepare = document.createElement('button');
+      prepare.type = 'button';
+      prepare.textContent = 'Use for project';
+      prepare.onclick = () => {
+        selectedGithubIssue = task.number;
+        repoUrlInput.value = task.url.slice(0, task.url.lastIndexOf('/issues/'));
+        document.getElementById('repo-commit').value = '';
+        document.getElementById('repo-files').value = '';
+        if (briefSelect.value) {
+          briefSelect.value = '';
+          updateBriefForm();
+        }
+        templateSelect.value = '';
+        templateChecks = undefined;
+        templateNote.hidden = true;
+        document.getElementById('repo-source').open = true;
+        repoTaskHint.textContent = 'Issue #' + task.number
+          + ' linked. Choose the base SHA and files, then write your brief. The issue body is not used as instructions.';
+        repoTaskHint.hidden = false;
+        document.getElementById('repo-commit').focus();
+      };
+      row.append(link, prepare);
       list.append(row);
     }
   } catch { /* No task queue is required to start a project. */ }
@@ -1288,7 +1319,8 @@ async function startRun() {
   let integration_checks = !example && templateSelect.value ? templateChecks : undefined;
   const url = document.getElementById('repo-url').value.trim();
   const repo = url ? {url, commit: document.getElementById('repo-commit').value.trim(),
-    paths: document.getElementById('repo-files').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean)}
+    paths: document.getElementById('repo-files').value.split(/\\r?\\n/).map(x => x.trim()).filter(Boolean),
+    issue_number: selectedGithubIssue}
     : undefined;
   const checkFile = !example && document.getElementById('integration-checks').files[0];
   if (checkFile) {
@@ -2146,15 +2178,27 @@ def start():
     snapshot = None
     if repo is not None:
         if (workflow != "feature-crews" or example or integration_checks is not None
-                or not isinstance(repo, dict) or set(repo) != {"url", "commit", "paths"}):
+                or not isinstance(repo, dict) or set(repo) - {"issue_number"} != {"url", "commit", "paths"}):
             return jsonify(ok=False, error="Repository mode needs a custom brief without runnable checks."), 400
         live = run_state["io"]
         if live is not None and not live.done:
             return jsonify(ok=False, error="A project is already running."), 409
         try:
+            issue = repo.get("issue_number")
+            if issue is not None:
+                config = webhook_config(os.environ)
+                if (config is None or type(issue) is not int or issue <= 0
+                        or not isinstance(repo["url"], str)
+                        or repo["url"].rstrip("/").casefold() != "https://github.com/" + config[0]
+                        or not github_task_queue().contains(config[0], issue)):
+                    return jsonify(ok=False, error="Choose an issue from this project's signed GitHub queue."), 400
             snapshot = load_public_snapshot(repo["url"], repo["commit"], repo["paths"])
+            if issue is not None:
+                snapshot["issue_number"] = issue
         except RepoInputError as exc:
             return jsonify(ok=False, error=str(exc)), 400
+        except (OSError, sqlite3.Error, ValueError):
+            return jsonify(ok=False, error="Could not verify the repository or queued issue."), 503
     if integration_checks is not None:
         if workflow != "feature-crews" or example:
             return jsonify(ok=False, error="Supply integration checks only with a custom Feature Crews brief."), 400
