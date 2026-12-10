@@ -4,18 +4,38 @@ const assert = require("node:assert/strict");
 const origin = "http://127.0.0.1:8080";
 const appPath = "/applications/1";
 
+class BrowserObservation extends Error {
+    constructor(code) {
+        super(code);
+        this.code = code;
+    }
+}
+
 async function login(browser, role, visible = true) {
     const context = await browser.newContext({javaScriptEnabled: false, serviceWorkers: "block"});
     await context.route("**/*", route =>
         new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage();
     page.setDefaultTimeout(4000);
-    await page.goto(origin + "/login", {waitUntil: "domcontentloaded"});
-    await page.locator('select[name="role"]').selectOption(role);
-    const response = page.waitForResponse(res => res.url() === origin + appPath &&
-        res.request().method() === "GET");
-    await page.getByRole("button", {name: "Sign in", exact: true}).click();
-    assert.ok((visible ? [200] : [403, 404]).includes((await response).status()));
+    try {
+        await page.goto(origin + "/login", {waitUntil: "domcontentloaded"});
+        await page.locator('select[name="role"]').selectOption(role);
+    } catch {
+        throw new BrowserObservation("login-form");
+    }
+    const posted = page.waitForResponse(res => res.url() === origin + "/login" &&
+        res.request().method() === "POST").catch(() => null);
+    const redirected = page.waitForResponse(res => res.url() === origin + appPath &&
+        res.request().method() === "GET").catch(() => null);
+    const [post, response] = await Promise.all([
+        posted, redirected, page.getByRole("button", {name: "Sign in", exact: true}).click().catch(() => null),
+    ]);
+    if (!post) throw new BrowserObservation("login-post");
+    if (![302, 303].includes(post.status()) || !response) throw new BrowserObservation("login-redirect");
+    if (!(await context.cookies(origin)).length) throw new BrowserObservation("login-session");
+    if (!(visible ? [200] : [403, 404]).includes(response.status())) {
+        throw new BrowserObservation("login-status");
+    }
     return {context, page};
 }
 
@@ -94,4 +114,8 @@ async function main() {
         await browser.close();
     }
 }
-main().catch(() => { process.exitCode = 1; });
+main().catch(error => {
+    // Never forward a candidate-controlled exception, page body, cookie, or request header.
+    if (error instanceof BrowserObservation) console.log("diagnostic:" + error.code);
+    process.exitCode = 1;
+});

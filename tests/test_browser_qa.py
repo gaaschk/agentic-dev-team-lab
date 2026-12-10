@@ -245,3 +245,14 @@ class BrowserGateTests(TestCase):
         self.assertEqual(failed["checks"][0]["owners"], ["funding", "web"])
         from team_agents.candidate_store import candidate_digest
         self.assertNotEqual(candidate_digest(FILES), failed["candidate_digest"])
+
+        bad_login = [{**f, "content": f["content"].replace(
+            'self.respond(303, headers=(("Location", APP), ("Set-Cookie", f"sid={token}; Path=/; HttpOnly")))',
+            'self.send_header("Set-Cookie", f"sid={token}; Path=/; HttpOnly")\n'
+            '            self.respond(303, headers=(("Location", APP),))')}
+            if f["path"] == "app.py" else f for f in FILES]
+        self.assertNotEqual(candidate_digest(FILES), candidate_digest(bad_login))
+        login_failure = suite.run(bad_login)
+        self.assertEqual(login_failure["verdict"], "CHANGES_REQUIRED", login_failure)
+        self.assertEqual(login_failure["checks"][0]["owners"], ["web"])
+        self.assertIn("did not receive a valid POST /login response", login_failure["checks"][0]["reason"])
