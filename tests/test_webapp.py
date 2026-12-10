@@ -57,6 +57,16 @@ class StageDocumentWritingTests(TestCase):
         cls.write_stage_document = staticmethod(webapp.write_stage_document)
         cls.write_implementation_files = staticmethod(webapp.write_implementation_files)
 
+    def test_deferred_stage_does_not_turn_a_dependency_into_a_second_failure(self):
+        io = _import_webapp().WebIO()
+        io.seed_stages(["Funding contract", "Servicing build"])
+        io.start_stage("Funding contract")
+        io.finish_stage("Funding contract", "No release ledger read.", ok=False)
+        io.defer_stage("Servicing build", "Waiting for the Funding contract.")
+        io.defer_stage("Web build", "Waiting for Servicing.")
+        self.assertEqual([s["status"] for s in io.stages], ["failed", "deferred", "deferred"])
+        self.assertIn("Waiting for the Funding contract.", io.stages[1]["html"])
+
     def test_writes_markdown_and_json_for_a_dict_result(self):
         with TemporaryDirectory() as tmp:
             run_dir = Path(tmp)

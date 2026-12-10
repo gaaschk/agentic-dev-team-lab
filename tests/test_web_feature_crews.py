@@ -625,7 +625,7 @@ class WebResumeTests(TestCase):
                     self.assertIn("not an owner decision", "\n".join(state["log"]))
                     stages = {stage["name"]: stage["status"] for stage in state["stages"]}
                     self.assertEqual(stages["blocked: adopt corrected contract"], "failed")
-                    self.assertEqual(stages["blocked: build preview"], "failed")
+                    self.assertEqual(stages["blocked: build preview"], "deferred")
                     self.assertNotIn("waiting", stages.values())
                     if resume_repair:
                         run_id = state["run_id"]
