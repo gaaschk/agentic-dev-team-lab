@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 OBSERVE_CALL = ContextVar("observe_crew_model_call", default=None)
+CREW_QUEUE_WAIT = ContextVar("crew_dispatch_wait", default=None)
 MIN_SAMPLES = 20
 RECENT_LIMIT = 40
 RETENTION_SECONDS = 30 * 24 * 60 * 60
@@ -22,7 +23,7 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS model_calls (
     id INTEGER PRIMARY KEY, observed_at REAL NOT NULL, stage TEXT NOT NULL,
     requested TEXT NOT NULL, provider TEXT, model TEXT, outcome TEXT NOT NULL,
     elapsed REAL NOT NULL, timeout INTEGER NOT NULL, input_tokens INTEGER,
-    output_tokens INTEGER, cost_usd REAL)"""
+    output_tokens INTEGER, cost_usd REAL, queue_wait REAL)"""
 
 
 def stage_group(stage):
@@ -61,6 +62,12 @@ class CrewMetrics:
             db.execute(SCHEMA)
             db.execute("CREATE INDEX IF NOT EXISTS model_calls_profile ON model_calls"
                        " (stage, requested, id DESC)")
+            columns = "PRAGMA table_info(model_calls)"
+            if not any(c[1] == "queue_wait" for c in db.execute(columns)):
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not any(c[1] == "queue_wait" for c in db.execute(columns)):
+                        db.execute("ALTER TABLE model_calls ADD COLUMN queue_wait REAL")
             return db
         except BaseException:
             db.close()
@@ -73,10 +80,10 @@ class CrewMetrics:
         with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO model_calls
                 (observed_at, stage, requested, provider, model, outcome, elapsed, timeout,
-                 input_tokens, output_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 input_tokens, output_tokens, cost_usd, queue_wait) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (now, stage_group(sample["stage"]), sample["requested"], sample["provider"], sample["model"],
                  sample["outcome"], sample["elapsed"], sample["timeout"], sample["input_tokens"],
-                 sample["output_tokens"], sample["cost_usd"]))
+                 sample["output_tokens"], sample["cost_usd"], sample.get("queue_wait")))
             db.execute("DELETE FROM model_calls WHERE observed_at < ? OR id <= "
                        "(SELECT MAX(id) FROM model_calls) - ?", (now - RETENTION_SECONDS, MAX_ROWS))
 

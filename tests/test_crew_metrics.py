@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import plan_release
-from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL, RETENTION_SECONDS
+from team_agents.crew_metrics import CREW_QUEUE_WAIT, CrewMetrics, OBSERVE_CALL, RETENTION_SECONDS, SCHEMA
 
 
 class MetricsTests(unittest.TestCase):
@@ -72,6 +72,29 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cap_from_text('{"version": 1, "adaptive_timeout_cap_seconds": 601}')
 
+    def test_dispatch_wait_is_measured_at_worker_start_and_scoped(self):
+        from workflows.feature_crews import _submit_crew
+
+        executor = Mock()
+        with patch("workflows.feature_crews.monotonic", side_effect=(1.0, 1.625)):
+            _submit_crew(executor, CREW_QUEUE_WAIT.get)
+            self.assertIsNone(CREW_QUEUE_WAIT.get())
+            self.assertEqual(executor.submit.call_args.args[0](), .625)
+            self.assertIsNone(CREW_QUEUE_WAIT.get())
+
+    def test_legacy_metrics_keep_old_rows_without_fabricating_queue_wait(self):
+        legacy = SCHEMA.replace(", queue_wait REAL", "")
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(legacy)
+            db.execute("""INSERT INTO model_calls
+                (observed_at, stage, requested, outcome, elapsed, timeout)
+                VALUES (?, 'build', 'smart-auto', 'response received', 195, 240)""", (self.now,))
+        self.record(queue_wait=.625)
+        self.record()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT elapsed, queue_wait FROM model_calls ORDER BY id").fetchall(),
+                             [(195, None), (195, .625), (195, None)])
+
     def test_transport_observes_final_route_and_usage_without_content(self):
         def upstream(request, **_):
             response = io.StringIO(json.dumps({
@@ -87,6 +110,7 @@ class MetricsTests(unittest.TestCase):
 
         observed = Mock()
         handle = OBSERVE_CALL.set(observed)
+        timing = CREW_QUEUE_WAIT.set(.625)
         try:
             with (patch.dict(os.environ, {"SMART_ROUTER_URL": "https://example.test",
                                          "SMART_ROUTER_API_KEY": "KEY"}),
@@ -95,10 +119,11 @@ class MetricsTests(unittest.TestCase):
                 self.assertEqual(plan_release.ask_role("ROLE", "SECRET PROMPT", model="smart-auto"), "ANSWER")
         finally:
             OBSERVE_CALL.reset(handle)
+            CREW_QUEUE_WAIT.reset(timing)
         event = observed.call_args.args[0]
         self.assertEqual((event["provider"], event["model"], event["input_tokens"],
-                          event["output_tokens"], event["cost_usd"]),
-                         ("openrouter", "verified/final", 20, 9, .001))
+                          event["output_tokens"], event["cost_usd"], event["queue_wait"]),
+                         ("openrouter", "verified/final", 20, 9, .001, .625))
         self.assertNotIn("SECRET PROMPT", repr(event))
         self.assertNotIn("ANSWER", repr(event))
 

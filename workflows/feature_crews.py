@@ -6,9 +6,11 @@ from itertools import count
 import json
 from pathlib import PurePosixPath
 import re
+from time import monotonic
 import unicodedata
 
 from team_agents.run_checkpoint import digest as checkpoint_digest
+from team_agents.crew_metrics import CREW_QUEUE_WAIT
 from team_agents.crew_workspace import CrewWorkspaces
 from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
@@ -145,13 +147,26 @@ def _files_revision(files):
     return "files " + _digest(sorted((f["path"], f["content"]) for f in files))[:12]
 
 
+def _submit_crew(pool, action, *args):
+    queued = monotonic()
+
+    def run_action():
+        timing = CREW_QUEUE_WAIT.set(max(0.0, monotonic() - queued))
+        try:
+            return action(*args)
+        finally:
+            CREW_QUEUE_WAIT.reset(timing)
+
+    return pool.submit(run_action)
+
+
 def _pipeline(owners, answer, waits, recheck, on_answer):
     """Owners answer in parallel. Each requester rechecks as soon as the owners it
     asked have answered, so a slow, unrelated owner never holds it up. A recheck's
     input is fixed by its own owners' answers, never by timing."""
     replies, rechecks = {}, {}
     with ThreadPoolExecutor(max_workers=3) as pool:
-        pending = {pool.submit(answer, f): ("answer", f) for f in owners}
+        pending = {_submit_crew(pool, answer, f): ("answer", f) for f in owners}
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
@@ -165,7 +180,7 @@ def _pipeline(owners, answer, waits, recheck, on_answer):
                 for requester, targets in waits.items():
                     if f in targets and targets <= replies.keys():
                         mine = {t: replies[t] for t in sorted(targets)}
-                        pending[pool.submit(recheck, requester, mine)] = ("recheck", requester)
+                        pending[_submit_crew(pool, recheck, requester, mine)] = ("recheck", requester)
     return replies, rechecks
 
 
@@ -262,7 +277,8 @@ def _check_staffing(staffing, ids, roster):
 
 def _parallel(items, action):
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return dict(zip(items, pool.map(action, items)))
+        jobs = [(item, _submit_crew(pool, action, item)) for item in items]
+        return {item: job.result() for item, job in jobs}
 
 
 def _combine(proposals):
@@ -401,13 +417,16 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     if transport:
                         raise
                     check_stop()
+                    observation = str(exc)
+                    if not observation.startswith(f"{label}:"):
+                        observation = f"{label}: {observation}"
                     if isinstance(exc, LocalInferenceTimeout):
-                        emit(f"{label}: {exc} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
+                        emit(f"{observation} Retrying this agent once with a {TIMEOUT_RETRY_SECONDS}s timeout.")
                         transport["timeout"] = TIMEOUT_RETRY_SECONDS
                     else:
                         # A gateway/connection deadline is not controlled by a
                         # longer local HTTP read timeout.
-                        emit(f"{label}: {exc} Retrying this agent once after a router or connection timeout.")
+                        emit(f"{observation} Retrying this agent once after a router or connection timeout.")
                         transport["timeout"] = MODEL_TIMEOUT_SECONDS
                 except InvalidArtifact as exc:
                     if corrected:

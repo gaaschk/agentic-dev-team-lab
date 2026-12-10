@@ -863,7 +863,10 @@ Recorded browser runs save a bounded local sample of model attempts by stage
 family, requested route, and verified upstream provider/model when available.
 The record contains elapsed time, configured timeout, outcome, and reported token
 usage or cost when supplied. It never contains prompts, model replies or secrets.
-Elapsed time is end to end; it is not inferred provider inference or queue time.
+Elapsed time covers the whole router request. In parallel crew tasks the log
+also shows the measured local wait for a worker before the task started; retries
+within the same task share this dispatch sample. Serial work has no queue sample.
+Provider inference and provider queue time are not inferred from either value.
 
 Operations keeps the normal timeout for mixed or sparse samples. With at least
 20 recent completions on a consistent upstream, it may raise the initial stage
