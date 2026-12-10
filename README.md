@@ -981,3 +981,16 @@ Funding design finishes while Intake waits, Intake retries once, and the PM
 assigns the unresolved handoff to a different roster agent. The corrected
 handoff is saved and the integrated fixture completes real Chromium QA.
 This does not call a model provider or prove a fresh model-generated build.
+
+### Offline GitHub-to-Slack rehearsal
+
+```sh
+PYTHONPATH=tests python -B -m unittest test_connector_loop
+```
+
+A signed issue is queued once, an independently entered brief starts a pinned
+project, and a signed reply from the configured owner resumes the same run.
+The fixture produces a draft patch and a real local Git branch based on the
+pinned revision. This uses test credentials, a fake Slack transport and a local
+Git fetch; it sends no messages, writes no remote branch and does not connect a
+live workspace.
