@@ -285,11 +285,18 @@ class BrowserGateTests(TestCase):
             self.assertEqual([e["status"] for e in reopened.handoff_events()
                               if e["id"].startswith("handoff:")], ["open", "revised", "verified"])
 
+    def test_stalled_artifact_delivery_can_be_reassigned_without_touching_other_crews(self):
+        self.simulate(True, servicing_schema="broken", delivery_rescue="fixed")
+
+    def test_alternate_owned_delivery_cannot_publish_peer_files(self):
+        self.simulate(True, servicing_schema="broken", delivery_rescue="foreign")
+
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
                  broken_web=False, missing_app=False, restaff=False,
-                 repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None, repair_paths=None):
+                 repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None, repair_paths=None,
+                 delivery_rescue=None):
         suite = LoanBrowserSuite()
-        events, board, assignments = [], [], {}
+        events, board, assignments, alternate_builders = [], [], {}, []
         emitted, intake_deadlines = [], []
         timeline = []
         funding_finished = Event()
@@ -382,6 +389,17 @@ class BrowserGateTests(TestCase):
                     result = {"files": [{"path": file,
                                "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
                               "requests": []}
+                elif phase == "staff artifact delivery recovery":
+                    self.assertEqual(feature, "servicing")
+                    payload = json.loads(task[task.index("{"):])
+                    self.assertTrue({"architect", "qa", "implementer"}.isdisjoint(payload["eligible_agents"]))
+                    alternate_builders.append(next(iter(payload["eligible_agents"])))
+                    result = {"agent": alternate_builders[-1], "reason": "Independent scoped repair."}
+                elif phase == "alternate artifact delivery":
+                    self.assertEqual(assignments[stage], alternate_builders[-1])
+                    self.assertIn("servicing.py must define top-level init_schema(db)", task)
+                    result = {"files": [{"path": "servicing.py" if delivery_rescue == "fixed" else "app.py",
+                                         "content": (FIXTURE / "servicing.py").read_text()}]}
                 elif phase.startswith("deliver required artifacts"):
                     if feature == "servicing" and servicing_schema:
                         first_path_fix = servicing_schema == "progress" and phase == "deliver required artifacts"
@@ -416,11 +434,12 @@ class BrowserGateTests(TestCase):
         outcomes.append({"verdict": "PASS", "checks": []})
         with (nullcontext() if use_browser else
               patch.object(suite, "run", side_effect=outcomes)) as runner:
-            if missing_app or servicing_schema == "broken":
+            if missing_app or (servicing_schema == "broken" and delivery_rescue != "fixed"):
                 error = "Missing required: app.py" if missing_app else "servicing.py must define"
                 with self.assertRaisesRegex(ValueError, error):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
-                        emit=lambda *_: None, board=post, ask_operator=ask, progress=progress)
+                        emit=lambda *_: None, board=post, ask_operator=ask, progress=progress,
+                        adaptive_staffing=bool(delivery_rescue), assignment=assign)
                 runner.assert_not_called()
                 if servicing_schema == "broken":
                     self.assertIn(("web: build preview", "deferred"), timeline)
@@ -430,7 +449,7 @@ class BrowserGateTests(TestCase):
             elif accept:
                 result = run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
                              emit=emitted.append, board=post, ask_operator=ask, checkpoint=checkpoint,
-                             adaptive_staffing=restaff, assignment=assign, progress=progress)
+                             adaptive_staffing=restaff or bool(delivery_rescue), assignment=assign, progress=progress)
                 self.assertEqual(result["verification"], expected_qa, result["integration_evidence"])
                 if repair_paths:
                     self.assertEqual(events.count("web: integration repair"), 2)
@@ -456,7 +475,7 @@ class BrowserGateTests(TestCase):
                 with self.assertRaisesRegex(ValueError, "Required crew handoff"):
                     run(BRIEF, decide=decide, approve=lambda *_: True, integration=suite,
                         emit=lambda *_: None, board=post, ask_operator=ask, checkpoint=checkpoint,
-                             adaptive_staffing=restaff, assignment=assign, progress=progress)
+                             adaptive_staffing=restaff or bool(delivery_rescue), assignment=assign, progress=progress)
                 self.assertIn(("servicing: build preview", "deferred"), timeline)
                 self.assertIn(("web: build preview", "deferred"), timeline)
                 self.assertNotIn(("servicing: build preview", "running"), timeline)
@@ -471,8 +490,12 @@ class BrowserGateTests(TestCase):
             expected = {"repair": ["open", "verified"], "broken": ["open", "reopened"],
                         "progress": ["open", "revised", "verified"]}
             self.assertEqual([item["status"] for item in board if item["id"] == "delivery:servicing"],
-                             expected[servicing_schema])
+                             (["open", "reopened", "verified"] if delivery_rescue == "fixed"
+                              else expected[servicing_schema]))
             self.assertEqual("servicing: deliver required artifacts 2" in events, servicing_schema == "progress")
+        if delivery_rescue:
+            self.assertEqual(events.count("servicing: staff artifact delivery recovery"), 1)
+            self.assertEqual("web: build preview" in events, delivery_rescue == "fixed")
         if inject_timeout:
             from workflows.feature_crews import MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS
             self.assertEqual(intake_deadlines, [MODEL_TIMEOUT_SECONDS, TIMEOUT_RETRY_SECONDS])

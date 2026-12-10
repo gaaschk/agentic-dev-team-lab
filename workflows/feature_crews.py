@@ -349,7 +349,10 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         reservation = checkpoint.reserve(label, key) if checkpoint else None
         raw = decide(system, task, response_format=fmt, model=model, stage=label, timeout=timeout)
         if schema is None:
-            return parse_files(raw), reservation
+            files = parse_files(raw)
+            if validate is not None:
+                validate(files)
+            return files, reservation
         try:
             result = json.loads(raw, object_pairs_hook=_unique_json_object)
         except InvalidArtifact:
@@ -1354,6 +1357,44 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  requirement_id=checkpoint_digest(requirement),
                  input_digest=checkpoint_digest([candidate["files"], payload]))
 
+        def rescue_delivery(candidate, defect):
+            # An alternate can repair the exact trusted owner paths, not widen
+            # the task or silently replace extra files the owner already delivered.
+            if not adaptive_staffing or not required or not delivery_contract or repo_snapshot:
+                return None
+            if any(file["path"] not in required | reserved_for_others
+                   for draft in (preview, previous, candidate) for file in draft["files"]):
+                return None
+            candidates = [agent for agent in roster if agent not in crews[f].values()]
+            if not candidates:
+                return None
+            pm = default_agent("team_plan", roster)
+            choice = call(
+                pm, f"{f}: staff artifact delivery recovery",
+                "Choose one other agent to repair only this bounded feature artifact. Ownership, the "
+                "original crew, dependencies and authority do not change. Leave agent empty if none is suitable.",
+                {"feature": f, "defect": defect, "required_paths": sorted(required), "eligible_agents": {
+                    agent: {"goal": roster[agent].goal, "capabilities": roster[agent].capabilities}
+                    for agent in candidates}},
+                obj(agent={**STR, "enum": ["", *candidates]}, reason=STR))
+            if not choice["agent"]:
+                return None
+
+            def verify(replacement):
+                if sorted(file["path"] for file in replacement["files"]) != sorted(required):
+                    raise InvalidArtifact("Return only the exact feature-owned required_paths.")
+                _, problem = discrepancies(replacement)
+                if problem:
+                    raise InvalidArtifact(problem)
+
+            return call(
+                choice["agent"], f"{f}: alternate artifact delivery",
+                "Repair only the exact feature-owned required files against the established contract. "
+                "Do not add or edit any other files, change the plan, or claim tests passed.",
+                {**payload, "defect": defect, "previous_files": [
+                    file for file in candidate["files"] if file["path"] in required]}, None,
+                validate=verify, validation_version="alternate-owned-delivery-v1")
+
         post_delivery("open", preview, text)
         previous = preview
         for attempt in range(1, 4):
@@ -1371,6 +1412,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 return corrected
             if remaining >= observed or attempt == 3:
                 post_delivery("reopened", corrected, text)
+                try:
+                    recovered = rescue_delivery(corrected, text)
+                except (InvalidArtifact, RetryableAgentError):
+                    emit(f"Alternate artifact delivery for {f} did not complete; only its dependents wait.")
+                    recovered = None
+                if recovered:
+                    post_delivery("verified", recovered, "Required artifacts verified after staffing recovery.")
+                    return recovered
                 return {"delivery_error": text}
             post_delivery("revised", corrected, text)
             observed, previous = remaining, corrected
