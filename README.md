@@ -681,8 +681,10 @@ crews use the same approval and Stop controls. To retry a failed feature-crew
 run, choose **Run again** under **Previous projects**; the mode and example are kept.
 Run again starts a new linked run; it does not resume a checkpoint.
 
-**Decision inbox** is for unresolved implementation choices after crew
-reconciliation. It shows the question, affected crews, and where to answer.
+**Decision inbox** is for owner choices after crew reconciliation. Before
+posting, the project manager makes a bounded pass to resolve routine
+implementation gaps within the brief and prior decisions. A genuine scope,
+preference, or authority decision can still reach the inbox. It shows the question, affected crews, and where to answer.
 Crews whose designs and dependencies are ready keep building. If the remaining
 work needs your answer, the run shows **Waiting for your decision**, not Failed.
 The answer and checkpoint survive a server restart. Sending the answer continues
@@ -690,6 +692,14 @@ the same run once the server is idle; if a different run is active, use
 **Continue with saved decision** afterwards. Work whose exact inputs still match
 is reused. No partial candidate is published, and approval gates and validation
 still apply. Use **Stop project** in the inbox to end a parked run.
+
+Use **Ask adviser** on an open question for a draft based on the saved brief,
+prior decisions, and the reported blockers. It makes one optional model call.
+The adviser distinguishes routine choices, owner preferences, and requests to
+expand authority. **Use draft** copies the recommendation into an editable
+reply. Only **Send decision** answers the question and can continue the run.
+The role is configured in `team_agents/roles/decision_adviser.md`; set
+`LAB_DECISION_ADVISER_MODEL` to override its model.
 
 **Resume** is separate. A recorded Feature Crews run can continue under the same
 run ID after a failure or server interruption if it has saved replies, remaining

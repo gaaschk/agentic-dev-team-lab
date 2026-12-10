@@ -355,7 +355,13 @@ class WebResumeTests(TestCase):
             with self.subTest(answer_while_building=answer_while_building):
                 self._inbox_workflow(answer_while_building)
 
-    def _inbox_workflow(self, answer_while_building):
+    def test_routine_draft_gap_is_repaired_without_asking_owner(self):
+        self._inbox_workflow(False, routine=True)
+
+    def test_failed_draft_repair_is_not_mislabeled_an_owner_question(self):
+        self._inbox_workflow(False, routine=True, repair_fails=True)
+
+    def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False):
         web = _import_webapp()
         ids = ("independent", "blocked", "dependent")
         builds = Counter()
@@ -385,7 +391,17 @@ class WebResumeTests(TestCase):
                 data = {"interface": "local", "plan": "Build",
                         "blockers": ["Local or remote?"] if feature == "blocked" and not answered else []}
             elif stage.startswith("Amend shared contract"):
-                data = {"decisions": [], "blockers": ["The operator must choose local or remote."]}
+                data = {"decisions": [], "blockers": ["Local or remote was not in the draft."]}
+            elif stage == "Resolve draft gaps before asking owner":
+                self.assertIn("Treat crew reports", request)
+                self.assertIn("Local or remote?", request)
+                data = ({"decisions": ["Use the local interface."], "questions": []} if routine else
+                        {"decisions": [], "questions": [{"feature": "blocked", "category": "owner_preference",
+                         "question": "Local or remote?", "why_owner": "The owner must choose hosting."}]})
+            elif phase == "adopt corrected contract":
+                self.assertIn("Use the local interface.", request)
+                data = {"interface": "local", "plan": "Build",
+                        "blockers": ["Broken interface"] if repair_fails and feature == "blocked" else []}
             elif phase == "build preview":
                 builds[feature] += 1
                 if feature == "independent":
@@ -407,6 +423,17 @@ class WebResumeTests(TestCase):
                                                    "autonomous": True})
             self.assertEqual(response.status_code, 200)
             self.assertTrue(building.wait(5), client.get("/state").get_json()["log"])
+            if routine:
+                state = self.wait(client, lambda s: s["done"], timeout=5)
+                self.assertEqual(state["outcome"], "failed" if repair_fails else "completed")
+                self.assertEqual(state["artifact_saved"], not repair_fails)
+                self.assertEqual(client.get("/decisions").get_json()["questions"], [])
+                if repair_fails:
+                    self.assertEqual(builds, {"independent": 1})
+                    self.assertIn("not an owner decision", "\n".join(state["log"]))
+                else:
+                    self.assertEqual(builds, {"independent": 1, "blocked": 1, "dependent": 1})
+                return
             try:
                 if not answer_while_building:
                     state = self.wait(client, lambda s: s["done"], timeout=5)
@@ -434,6 +461,48 @@ class WebResumeTests(TestCase):
             self.assertEqual(builds, {"independent": 1, "blocked": 1, "dependent": 1})
             self.assertTrue(state["artifact_saved"])
             self.assertEqual(client.get("/decisions").get_json()["questions"], [])
+
+    def test_adviser_drafts_without_answering_or_starting_a_run(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "start_run") as start,
+              patch.object(web, "ask_role") as ask):
+            client = web.app.test_client()
+            history = web.project_history
+            run_id = history.start("Use fictional data and local storage.", "", workflow="feature-crews")
+            history.update(run_id, "waiting")
+            qid = "b" * 64
+            history.ask_decision(run_id, qid, {"issues": {"storage": ["Cloud or local?"]},
+                                 "blocked_features": ["storage"], "prior_note": "Use SQLite."})
+            request = {"run_id": run_id, "question_id": qid}
+            self.assertEqual(client.post("/decisions/suggest", json={**request, "question_id": "a"*64})
+                             .status_code, 409)
+            ask.assert_not_called()
+
+            ask.return_value = json.dumps({"classification": "routine",
+                                           "reason": "The brief already says local.",
+                                           "draft": "Use SQLite locally."})
+            response = client.post("/decisions/suggest", json=request)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["advice"]["draft"], "Use SQLite locally.")
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertIn("Decision Adviser", ask.call_args.args[0])
+            self.assertIn("Use fictional data and local storage", ask.call_args.args[1])
+            self.assertIn("Use SQLite.", ask.call_args.args[1])
+            self.assertIn("Cloud or local?", ask.call_args.args[1])
+            self.assertIsNone(history.decisions(run_id)[0]["answer"])
+            self.assertEqual(history.get(run_id)["status"], "waiting")
+            start.assert_not_called()
+
+            ask.return_value = '{"classification":"authority","reason":"Choose","draft":null}'
+            self.assertEqual(client.post("/decisions/suggest", json=request).status_code, 503)
+            self.assertIsNone(history.decisions(run_id)[0]["answer"])
+            history.answer_decision(run_id, qid, "Use SQLite.")
+            self.assertEqual(client.post("/decisions/suggest", json=request).status_code, 409)
+            self.assertEqual(ask.call_count, 2)
+            start.assert_not_called()
 
     def test_stopping_parked_run_closes_question(self):
         web = _import_webapp()

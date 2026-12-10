@@ -24,7 +24,7 @@ class AgentProfilesTests(TestCase):
             ceo cso debugger deploy_engineer design_engineer design_explorer design_partner
             designer_who_codes devex_lead documentation_author dx_tester eng_manager office_hours
             performance_engineer qa_lead qa_reporter release_engineer retro_facilitator senior_designer
-            spec_author sre staff_engineer support_agent technical_writer
+            spec_author sre staff_engineer support_agent technical_writer decision_adviser
         """.split()))
         for key, profile in profiles.items():
             text = instructions_for(key)
