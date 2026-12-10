@@ -102,8 +102,13 @@ _MODULE_TABLE = re.compile(
     r"""["`\[]?(?:applications|releases|payments)\b""", re.IGNORECASE)
 
 
+_ESCAPED_FORM_ATTR = re.compile(
+    r"""<(?:form|select|option|input|button|div|span)\b[^<>\n]{0,1000}\s"""
+    r"""(?:name|id|method|action|value|type)\s*=\s*\\["']""", re.IGNORECASE)
+
+
 def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "web")):
-    """Confirm the pinned sample's shared schema without importing candidate code."""
+    """Confirm pinned structural contracts without importing candidate code."""
     by_path = {f["path"]: f["content"] for f in files}
     checks = []
     for owner in owners:
@@ -125,6 +130,13 @@ def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "we
                            "reason": (f"{path} uses a Python module name as a SQLite schema. Use unqualified "
                                       "applications, releases and payments in the shared database, not "
                                       "intake.applications, funding.releases or servicing.payments.")})
+        if owner == "web" and source is not None and any(
+                isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and _ESCAPED_FORM_ATTR.search(node.value) for node in ast.walk(source)):
+            checks.append({"name": "web HTML attribute quoting", "owners": ["web"], "status": "FAIL",
+                           "reason": ("app.py emits literal backslashes before HTML attribute quotes. "
+                                      'Use ordinary HTML such as <select name="role"> in the response, '
+                                      "with no literal backslashes. Fix the Web markup only.")})
     return checks
 
 
