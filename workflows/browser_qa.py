@@ -77,10 +77,14 @@ BROWSER_DIAGNOSTICS = {
                                         "and read the third field, not the numeric ID."),
     "diagnostic:application-payments": ("The visible balance-cents or payment-count element did not show the "
                                           "expected whole-number value. Check the ledger and Web rendering."),
+    "diagnostic:application-labels": ("The correct application values are present, but the field text includes labels. "
+                                        "Render only the value inside #status, #balance-cents, and #payment-count. "
+                                        "Move labels outside those elements without changing Intake or the ledger."),
 }
 BROWSER_DIAGNOSTIC_OWNERS = {
     "diagnostic:login-page": ("web", "servicing"),
     "diagnostic:application-fields": ("web",),
+    "diagnostic:application-labels": ("web",),
 }
 
 
