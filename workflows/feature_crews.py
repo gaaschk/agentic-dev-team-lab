@@ -284,7 +284,8 @@ def _combine(proposals):
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
         board=lambda item: None, reconciliation_note="", assignment=lambda *_: None,
-        orchestrator_task=lambda _: None, ask_operator=None, legacy_questions=None, workspace_root=None):
+        orchestrator_task=lambda _: None, ask_operator=None, legacy_questions=None, workspace_root=None,
+        adaptive_staffing=False):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
@@ -1070,6 +1071,28 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         agreed)
     unavailable = human_blocked | execution_blocked
     handoff_failures = {}
+
+    def select_backup(producer, consumer, requirement, obstruction):
+        # A recovery task is split off; existing seats, workspace and authority do not change.
+        excluded = {crews[producer]["lead"], crews[producer]["critic"],
+                    crews[consumer]["lead"], crews[consumer]["critic"]}
+        candidates = [agent for agent in roster if agent not in excluded]
+        if not adaptive_staffing or not candidates:
+            return None
+        choice = call(default_agent("team_plan", roster), f"{producer}: staff handoff recovery for {consumer}",
+                      "Decide whether one other agent from the shared roster can resolve this specific "
+                      "handoff. Assign only this proposed design repair, not ownership or new tools. "
+                      "Use an empty agent if nobody is suitable. The original consumer independently verifies.",
+                      {"requirement": requirement, "obstruction": obstruction, "producer": producer,
+                       "consumer": consumer, "eligible_agents": {
+                           agent: {"goal": roster[agent].goal, "capabilities": roster[agent].capabilities}
+                           for agent in candidates}},
+                      obj(agent={**STR, "enum": ["", *candidates]}, reason=STR))
+        if choice["agent"]:
+            emit(f"Project Manager split out a bounded {producer} handoff recovery task "
+                 f"for {choice['agent']}; {consumer} will verify it.")
+        return choice["agent"] or None
+
     # Declarations come from host-owned suite classes, never candidate content.
     for producer, consumer, requirement in getattr(type(integration), "handoffs", ()):
         if producer in unavailable or consumer in unavailable:
@@ -1117,6 +1140,27 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 post_handoff("verified", requirement)
                 continue
         post_handoff("reopened", review["reason"])
+        try:
+            backup = select_backup(producer, consumer, requirement, review["reason"])
+            if backup:
+                previous = agreed[producer]
+                delegated = call(
+                    backup, f"{producer}: alternate handoff repair for {consumer}",
+                    "Propose the smallest correction to the producer's current design for this handoff. "
+                    "The producer keeps its ownership and the consumer verifies. Do not change peer "
+                    "designs, scope, permissions, or the acceptance criteria.",
+                    {"required_handoff": requirement, "missing": review["reason"], "design": previous,
+                     "consumer_design": consumer_design, "shared_contract": contract, **brief_context}, PROPOSAL)
+                if revise(producer, previous, delegated):
+                    agreed[producer] = {**previous, **delegated}
+                    post_handoff("revised", requirement)
+                    review = verify_handoff(agreed[producer], " after staffing recovery")
+                    if review["usable"]:
+                        post_handoff("verified", requirement)
+                        continue
+                post_handoff("reopened", review["reason"])
+        except (InvalidArtifact, RetryableAgentError):
+            emit(f"Alternate handoff repair for {consumer} did not complete; only its dependents wait.")
         handoff_failures[consumer] = [review["reason"]]
         unavailable |= parked_features({consumer: handoff_failures[consumer]}, agreed)
     # Trusted acceptance suites can also check a receiving crew's own plan.
