@@ -25,7 +25,8 @@ SCOPE = "Host-owned Chromium lifecycle check of the fictional loan app; no deplo
 RESTART_STEPS = ("staff sign-in after restart", "persisted balance after restart", "payment replay after restart")
 STEPS = {
     "before": ("borrower isolation", "borrower submission", "staff approval and funding",
-               "staff payment and replay", "borrower cannot post payment"),
+               "staff first payment", "staff payment persistence", "staff payment replay",
+               "borrower cannot post payment"),
     "after": RESTART_STEPS,
     "replacement": (*RESTART_STEPS, "replacement records second payment"),
     "rollback": (*RESTART_STEPS, "rollback replays replacement payment"),
@@ -35,7 +36,9 @@ STEP_OWNERS = {
     "borrower isolation": ("web",),
     "borrower submission": ("intake", "web"),
     "staff approval and funding": ("funding", "web"),
-    "staff payment and replay": ("servicing", "web"),
+    "staff first payment": ("servicing", "web"),
+    "staff payment persistence": ("servicing", "web"),
+    "staff payment replay": ("servicing", "web"),
     "borrower cannot post payment": ("web",),
     "staff sign-in after restart": ("web",),
     "persisted balance after restart": ("funding", "servicing", "web"),
@@ -44,6 +47,13 @@ STEP_OWNERS = {
     "rollback replays replacement payment": ("servicing", "web"),
 }
 
+
+
+STEP_HINTS = {
+    "staff payment persistence": ("The payment form redirected, but the funded page did not show the "
+                                  "expected balance and one payment. Commit the caller's successful SQLite "
+                                  "transaction before redirecting, and read from the same database."),
+}
 
 
 LOGIN_DIAGNOSTICS = {
@@ -59,11 +69,11 @@ LOGIN_DIAGNOSTICS = {
 }
 
 
-def _schema_contract_checks(files):
+def _schema_contract_checks(files, owners=("intake", "funding", "servicing")):
     """Confirm the pinned sample's schema entry points without importing candidate code."""
     by_path = {f["path"]: f["content"] for f in files}
     checks = []
-    for owner in ("intake", "funding", "servicing"):
+    for owner in owners:
         path = owner + ".py"
         try:
             source = ast.parse(by_path[path])
@@ -127,6 +137,13 @@ class LoanBrowserSuite:
     )
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
+    delivery_contract_revision = "fictional-loan-schema-v1"
+
+    def delivery_issues(self, owner, files):
+        if owner not in ("intake", "funding", "servicing"):
+            return []
+        return [check["reason"] for check in _schema_contract_checks(files, (owner,))]
+
     fixed_product_scope = True
     progress_repair_rounds = 3
     pinned_contract = CREW_CONTRACT
@@ -254,6 +271,8 @@ class LoanBrowserSuite:
                             raise BrowserUnavailable("The trusted browser checker returned an invalid stage trace.")
                         step = steps[-1] if steps else "application did not start"
                         reason = f"Browser check failed: {step}."
+                        if step in STEP_HINTS:
+                            reason += " " + STEP_HINTS[step]
                         if replacement is not None:
                             identifiers["completed_releases"] = completed_releases
                             reason += f" Rehearsal stopped on the {release} release."

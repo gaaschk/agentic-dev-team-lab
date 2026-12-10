@@ -66,10 +66,14 @@ async function state(page, status, balance, count) {
     }
 }
 
-async function pay(page, second = false, balance = 7500, count = 1) {
+async function postPayment(page, second = false) {
     await page.locator('input[name="payment_id"]').fill(second ? "fictional-payment-2" : "fictional-payment-1");
     await page.locator('input[name="amount_cents"]').fill("2500");
     await action(page, "Record payment", "payments");
+}
+
+async function pay(page, second = false, balance = 7500, count = 1) {
+    await postPayment(page, second);
     await state(page, "Funded", balance, count);
 }
 
@@ -102,8 +106,11 @@ async function main() {
             await state(staff.page, "Approved");
             await action(staff.page, "Release funds", "release");
             await state(staff.page, "Funded", 10000, 0);
-            console.log("staff payment and replay");
-            await pay(staff.page);
+            console.log("staff first payment");
+            await postPayment(staff.page);
+            console.log("staff payment persistence");
+            await state(staff.page, "Funded", 7500, 1);
+            console.log("staff payment replay");
             await pay(staff.page);
             console.log("borrower cannot post payment");
             await borrower.page.reload();
