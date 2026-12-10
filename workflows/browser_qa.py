@@ -38,6 +38,16 @@ STEP_OWNERS = {
 
 
 
+LOGIN_DIAGNOSTICS = {
+    "diagnostic:login-form": "The browser could not load the login form or select the required demo role.",
+    "diagnostic:login-post": ("The browser did not receive a valid POST /login response. With BaseHTTPRequestHandler, "
+                              "send the HTTP status before Set-Cookie and Location headers."),
+    "diagnostic:login-redirect": "POST /login must return a 302 or 303 redirect to /applications/1.",
+    "diagnostic:login-session": "The login redirect did not leave a browser session cookie.",
+    "diagnostic:login-status": "The signed-in application page returned the wrong visibility status for this role.",
+}
+
+
 class BrowserUnavailable(Exception):
     pass
 
@@ -171,10 +181,13 @@ class LoanBrowserSuite:
                         raise BrowserUnavailable("The isolated Chromium container could not run.")
                     if not steps or steps[0] != "browser started":
                         raise BrowserUnavailable("Chromium could not start.")
-                    steps = tuple(steps[1:])
+                    diagnostic = LOGIN_DIAGNOSTICS.get(steps[-1], "")
+                    steps = tuple(steps[1:-1] if diagnostic else steps[1:])
                     if code or steps != expected:
                         step = expected[min(len(steps), len(expected)) - 1] if steps else "application did not start"
-                        return evidence("FAIL", f"Browser check failed: {step}.", STEP_OWNERS[step])
+                        reason = f"Browser check failed: {step}."
+                        return evidence("FAIL", f"{reason} {diagnostic}" if diagnostic else reason,
+                                        ("web",) if diagnostic else STEP_OWNERS[step])
                     require("rm", "-f", app)
                 return evidence("PASS", "Submission, approval, funding, payment, and replay passed after restart.")
         except (BrowserUnavailable, OSError) as exc:

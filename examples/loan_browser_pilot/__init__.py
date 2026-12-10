@@ -61,7 +61,8 @@ release. Servicing uses that function; it must not copy the principal from a dra
 
 ## Browser acceptance contract
 - GET /login offers a form with a select named role (values borrower, other_borrower,
-  staff) and a button named Sign in. Successful login redirects to /applications/1.
+  staff) and a button named Sign in. Successful login sends the HTTP redirect
+  status before Set-Cookie and Location headers and redirects to /applications/1.
 - GET /applications/1 is unavailable (403 or 404) to the other borrower, and
   visible to Avery and staff. The page has visible elements with IDs status,
   balance-cents and payment-count. Status text: Draft, Submitted, Approved, Funded.
