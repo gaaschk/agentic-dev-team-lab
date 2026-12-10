@@ -10,7 +10,10 @@ CREW_CONTRACT = (
     "The host supplies LAB_DEMO_DB in a writable isolated volume. Each module exposes "
     "init_schema(db) -> None using CREATE TABLE IF NOT EXISTS. app.py calls all three "
     "schema functions, then intake.seed_initial_draft(db) -> None on each startup. "
-    "Seeding inserts only if absent and never resets an existing application.",
+    "Seeding inserts only if absent and never resets an existing application. "
+    "There is one SQLite database with unqualified tables applications, releases and payments. "
+    "Use FROM applications or UPDATE applications, never intake.applications, funding.releases, "
+    "servicing.payments, or SQLite ATTACH. Python module names are not database namespaces.",
     "intake.py owns applications(id INTEGER PRIMARY KEY, borrower TEXT NOT NULL, "
     "status TEXT NOT NULL) and creates/drafts application 1 for Avery. "
     "get_application(db, application_id) returns (id, borrower, status) or None. "

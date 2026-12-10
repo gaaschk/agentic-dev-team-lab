@@ -84,21 +84,34 @@ BROWSER_DIAGNOSTIC_OWNERS = {
 }
 
 
-def _schema_contract_checks(files, owners=("intake", "funding", "servicing")):
-    """Confirm the pinned sample's schema entry points without importing candidate code."""
+_MODULE_TABLE = re.compile(
+    r"""\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\s+["`\[]?(?:intake|funding|servicing)["`\]]?\s*\.\s*"""
+    r"""["`\[]?(?:applications|releases|payments)\b""", re.IGNORECASE)
+
+
+def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "web")):
+    """Confirm the pinned sample's shared schema without importing candidate code."""
     by_path = {f["path"]: f["content"] for f in files}
     checks = []
     for owner in owners:
-        path = owner + ".py"
+        path = "app.py" if owner == "web" else owner + ".py"
         try:
             source = ast.parse(by_path[path])
-            funcs = {node.name for node in source.body if isinstance(node, ast.FunctionDef)}
         except (KeyError, SyntaxError, ValueError, RecursionError):
-            funcs = set()
-        if "init_schema" not in funcs:
+            source = None
+        if owner != "web" and (source is None or not any(
+                isinstance(node, ast.FunctionDef) and node.name == "init_schema" for node in source.body)):
             checks.append({"name": f"{owner} schema contract", "owners": [owner], "status": "FAIL",
                            "reason": (f"{path} must define top-level init_schema(db) using the shared SQLite "
                                       "connection. Create the crew-owned tables before Web serves a request.")})
+        if source is not None and any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"execute", "executemany", "executescript"} and node.args
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                and _MODULE_TABLE.search(node.args[0].value) for node in ast.walk(source)):
+            checks.append({"name": f"{owner} shared SQLite tables", "owners": [owner], "status": "FAIL",
+                           "reason": (f"{path} uses a Python module name as a SQLite schema. Use unqualified "
+                                      "applications, releases and payments in the shared database, not "
+                                      "intake.applications, funding.releases or servicing.payments.")})
     return checks
 
 
@@ -155,10 +168,10 @@ class LoanBrowserSuite:
     )
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
-    delivery_contract_revision = "fictional-loan-schema-v1"
+    delivery_contract_revision = "fictional-loan-shared-sqlite-v2"
 
     def delivery_issues(self, owner, files):
-        if owner not in ("intake", "funding", "servicing"):
+        if owner not in self.owners:
             return []
         return [check["reason"] for check in _schema_contract_checks(files, (owner,))]
 
