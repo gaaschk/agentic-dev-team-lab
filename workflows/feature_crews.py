@@ -9,6 +9,7 @@ import re
 import unicodedata
 
 from team_agents.run_checkpoint import digest as checkpoint_digest
+from team_agents.crew_workspace import CrewWorkspaces
 from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
 from team_agents.model_config import agent_model
@@ -283,7 +284,7 @@ def _combine(proposals):
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
         board=lambda item: None, reconciliation_note="", assignment=lambda *_: None,
-        orchestrator_task=lambda _: None, ask_operator=None, legacy_questions=None):
+        orchestrator_task=lambda _: None, ask_operator=None, legacy_questions=None, workspace_root=None):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
@@ -1200,6 +1201,15 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return {f: ready_designs[f] for f in ids if f in needed}
 
     proposals = {}
+    workspaces = (CrewWorkspaces(workspace_root, {f: by_id[f]["depends_on"] for f in ids})
+                  if workspace_root is not None else None)
+
+    def publish(f, candidate):
+        files = candidate["files"]
+        if workspaces is not None:
+            files = workspaces.view(f).publish(files)
+        return {"files": files}
+
     required_artifacts = getattr(type(integration), "required_artifacts", {})
     reserved_paths = {path: feature for feature, paths in required_artifacts.items() for path in paths}
     artifact_failures = {}
@@ -1208,7 +1218,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         required = set(required_artifacts.get(f, ()))
         reserved_for_others = {path for path, owner in reserved_paths.items() if owner != f}
         payload = {"feature": by_id[f], "designs": build_designs(f), **shared, **brief_context,
-                   "dependency_files": {dep: proposals[dep]["files"] for dep in by_id[f]["depends_on"]}}
+                   "dependency_files": {
+                       dep: (workspaces.view(f).files(dep) if workspaces is not None else proposals[dep]["files"])
+                       for dep in by_id[f]["depends_on"]}}
         if required or reserved_for_others:
             payload["required_paths"] = sorted(required)
             payload["paths_reserved_for_others"] = sorted(reserved_for_others)
@@ -1269,7 +1281,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             if "delivery_error" in result:
                 artifact_failures[f] = result["delivery_error"]
             else:
-                proposals[f] = result
+                proposals[f] = publish(f, result)
     if waiting:
         raise WaitingForDecision()
     if reconciliation_error:
@@ -1322,12 +1334,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "put that crew's feature ID and the exact change in requests. Keep requests empty otherwise.",
                 {"feature": by_id[f], "failures": [c for c in observed if f in c["owners"]],
                  "owned_files": proposals[f]["files"], "peer_designs": agreed, **shared, **brief_context,
-                 "peer_files": {p: proposals[p]["files"] for p in ids if p != f}},
+                 "peer_files": {p: proposals[p]["files"] for p in ids if p != f and (
+                     p in by_id[f]["depends_on"] or
+                     any(f in check["owners"] and p in check["owners"] for check in observed))}},
                 obj(files=FILES, requests=peer_requests(f))))
 
         repairs = _parallel(owners, repair)
         for f in owners:
-            proposals[f] = {"files": repairs[f]["files"]}
+            proposals[f] = publish(f, repairs[f])
             for check in failed:
                 if f in check["owners"]:
                     post(f"qa:{check['name']}", "check", "Integration QA",
@@ -1387,7 +1401,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                                           {s: {i["target"] for i in mine[s]} for s in mine},
                                           recheck, answered)
             for t, reply in replies.items():
-                proposals[t] = {"files": reply["files"]}
+                proposals[t] = publish(t, reply)
             for s, items in mine.items():
                 for item in items:
                     t = item["target"]

@@ -676,6 +676,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         legacy_committed = False
         try:
             if workflow == "feature-crews":
+                scratch = Path(tempfile.mkdtemp(prefix="lab-crew-workspaces-"))
+
                 def progress(name, status, result):
                     if status == "pending":
                         io.add_stages([name])
@@ -750,7 +752,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     reconciliation_note=reconciliation_note, assignment=io.assign_stage,
                     orchestrator_task=io.assign_orchestrator,
                     ask_operator=ask_operator if record else None,
-                    legacy_questions=legacy_batch or None)
+                    legacy_questions=legacy_batch or None, workspace_root=scratch)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
