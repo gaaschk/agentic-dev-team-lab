@@ -899,6 +899,19 @@ allow a dependent task to begin before its handoff passes.
 python -m team_agents.crew_timing_report --metrics .agents/crew_metrics.sqlite3 --days 7
 ```
 
+To isolate the router's share of successful requests, compare the local crew
+and Smart Router logs. This reads up to 8 MiB from the tail of each file and
+matches only unambiguous request IDs whose final provider, model, and status
+agree. Output is aggregate only; no request IDs or log content are printed.
+
+```bash
+python -m team_agents.router_timing_report --crew-log /path/to/dev-team.log --router-log /path/to/router.log
+```
+
+Upstream transport is not pure model inference. The remainder can include
+routing and earlier attempts; the report does not tune timeouts.
+
+
 The local read-only report groups attempts by stage family, requested route,
 and verified model/provider. It separates successful router round-trip p50/p95
 from observed local dispatch wait. It counts timeouts separately and reports
