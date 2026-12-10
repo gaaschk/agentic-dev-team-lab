@@ -158,20 +158,26 @@ class CrewMetrics:
                 WHERE stage = ? AND requested = ? AND observed_at >= ?
                 ORDER BY id DESC LIMIT ?""",
                 (stage_group(stage), requested, self.clock() - RETENTION_SECONDS, RECENT_LIMIT)).fetchall()
-        complete = [(p, m, elapsed) for p, m, outcome, elapsed in rows
-                    if outcome == "response received" and p and m]
+        # Successful but unverified replies still count in the stability
+        # denominator. Dropping them could make a minority route appear stable.
+        successful = [(p, m, elapsed) for p, m, outcome, elapsed in rows
+                      if outcome == "response received"]
+        complete = [(p, m, elapsed) for p, m, elapsed in successful
+                    if p and m and type(elapsed) in (int, float) and 0 <= elapsed <= RETENTION_SECONDS]
         if not complete:
             return None
-        # The router can change providers behind the same model alias. Don't
-        # generalize on mixed histories or assume which provider timed out.
         routes = Counter((p, m) for p, m, _ in complete)
         (provider, model), count = routes.most_common(1)[0]
-        if count < MIN_SAMPLES or count < .9 * len(complete):
+        if count < MIN_SAMPLES or count * 10 < 9 * len(successful):
             return None
         samples = sorted(elapsed for p, m, elapsed in complete if (p, m) == (provider, model))
         p95 = samples[math.ceil(.95 * len(samples)) - 1]
-        # Don't tighten the deadline in the presence of censored completions.
-        timeout_floor = max((elapsed for _, _, outcome, elapsed in rows if outcome == "request timed out"),
+        # Censored calls can only set a floor for their verified route. Local
+        # timeouts normally have no upstream headers; don't attribute those
+        # delays, or another provider's delays, to the dominant route.
+        timeout_floor = max((elapsed for p, m, outcome, elapsed in rows
+                             if (p, m) == (provider, model) and outcome == "request timed out"
+                             and type(elapsed) in (int, float) and 0 <= elapsed <= RETENTION_SECONDS),
                             default=0)
         seconds = min(ceiling, max(default, math.ceil(1.25 * max(p95, timeout_floor) + 10)))
         return {"timeout": seconds, "provider": provider, "model": model,

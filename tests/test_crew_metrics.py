@@ -50,12 +50,26 @@ class MetricsTests(unittest.TestCase):
         self.record(outcome="router returned HTTP 522", elapsed=350, provider=None, model=None)
         self.assertEqual(self.metrics.recommend("web: build preview", "smart-auto", 240)["timeout"], 254)
         self.record(outcome="request timed out", elapsed=310, provider=None, model=None)
+        self.record(outcome="request timed out", elapsed=320, provider="bedrock", model="other")
+        self.assertEqual(self.metrics.recommend("web: build preview", "smart-auto", 240)["timeout"], 254)
+        self.record(outcome="request timed out", elapsed=310)
         self.assertEqual(self.metrics.recommend("web: build preview", "smart-auto", 240)["timeout"], 360)
         self.now += RETENTION_SECONDS + 1
         self.assertIsNone(self.metrics.recommend("web: build preview", "smart-auto", 240))
         self.record()
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 1)
+
+    def test_missing_route_attribution_counts_against_stability(self):
+        for _ in range(20):
+            self.record()
+        for _ in range(2):
+            self.record(provider=None, model=None)
+        self.assertIsNotNone(self.metrics.recommend("web: build preview", "smart-auto", 240))
+        self.record(provider=None, model=None)
+        before = self.db.read_bytes()
+        self.assertIsNone(self.metrics.recommend("web: build preview", "smart-auto", 240))
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_ops_proposal_targets_only_validated_policy_and_never_applies_it(self):
         from team_agents.ops_proposal import propose
