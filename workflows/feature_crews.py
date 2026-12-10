@@ -283,7 +283,7 @@ def _combine(proposals):
 def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         progress=lambda *_: None, check_stop=lambda: None, checkpoint=None,
         board=lambda item: None, reconciliation_note="", assignment=lambda *_: None,
-        orchestrator_task=lambda _: None, ask_operator=None):
+        orchestrator_task=lambda _: None, ask_operator=None, legacy_questions=None):
     """Return a preview. Only an explicit host suite may execute it in offline QA.
 
     checkpoint (host-owned, optional) reuses validated replies and approvals of
@@ -911,6 +911,15 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
 
     reconciliation_error = ""
     unreconciled = {}
+    if legacy_questions and ask_operator:
+        emit("Re-reviewing older Inbox questions against the original brief. No owner answer was entered.")
+        for issues in legacy_questions.values():
+            for feature, reasons in issues.items():
+                if feature not in ids:
+                    feature = "Project Manager"
+                waiting[feature] = list(dict.fromkeys([*waiting.get(feature, []), *reasons]))
+        if not shared:
+            shared = {"shared_contract": []}
     if waiting and ask_operator:
         # Raw crew blockers describe draft gaps, not necessarily decisions the
         # owner must make. The PM can replace stale draft assumptions once
@@ -1104,6 +1113,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         emit(reconciliation_error)
     if waiting:
         ask_operator(waiting, [f for f in ids if f in human_blocked])
+    elif legacy_questions and not reconciliation_error:
+        ask_operator({}, [])
     for f in ids:
         if f in unavailable:
             label = f"{f}: build preview"

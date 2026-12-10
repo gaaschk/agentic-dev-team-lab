@@ -771,6 +771,17 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Re-review older Inbox questions
+
+In **Inbox**, **Return to crews** re-reviews an unanswered older batch against
+the same original brief and any actual owner answers. It resumes the same
+checkpoint and spends model calls only where saved inputs no longer match.
+Two roles review whether a question really needs a product decision.
+Once re-review succeeds, old requests are retained in the local record without
+inventing answers; any genuine product decision appears as a new Inbox item.
+A failed review leaves the original batch visible and retryable.
+An active run or a batch already using the new Inbox format cannot be returned.
+
 ### Fictional lending browser pilot
 
 Select **Fictional lending web app (browser checks)** when starting a new

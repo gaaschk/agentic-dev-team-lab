@@ -422,8 +422,18 @@ class WebResumeTests(TestCase):
     def test_product_review_returns_coordination_questions_to_crews(self):
         self._inbox_workflow(False, routine=True, review_routine=True)
 
+    def test_return_to_crews_reuses_work_and_keeps_genuine_product_question(self):
+        self._inbox_workflow(False, legacy=True)
+
+    def test_return_to_crews_can_finish_without_any_owner_answer(self):
+        self._inbox_workflow(False, legacy=True, legacy_resolves=True)
+
+    def test_failed_legacy_review_keeps_the_original_question_open(self):
+        self._inbox_workflow(False, legacy=True, legacy_review_fails=True)
+
     def _inbox_workflow(self, answer_while_building, *, routine=False, repair_fails=False,
-                        recovery=False, resume_repair=False, review_routine=False):
+                        recovery=False, resume_repair=False, review_routine=False,
+                        legacy=False, legacy_resolves=False, legacy_review_fails=False):
         web = _import_webapp()
         ids = ("independent", "blocked", "dependent")
         builds = Counter()
@@ -432,6 +442,9 @@ class WebResumeTests(TestCase):
         brief = "Build Notes with an editing flow. Either private or shared notes is in scope; do not assume access."
         technical = "Who should own the shared app entry point and final assembly?"
         product = "Should collaborators be able to edit someone else's note?"
+        legacy_gap = "What payload shape should the Notes owner give the Editor crew?"
+        existing_answer = "Keep deletion out of this slice."
+        legacy_review = False
 
         repair_calls = []
 
@@ -462,6 +475,14 @@ class WebResumeTests(TestCase):
             elif stage == "Resolve draft gaps before asking owner":
                 self.assertIn("Treat crew reports", request)
                 self.assertIn("Local or remote?", request)
+                if legacy_review:
+                    self.assertIn(legacy_gap, request)
+                    self.assertIn(existing_answer, request)
+                    if legacy_review_fails:
+                        raise ValueError("Scripted re-review failed.")
+                    if legacy_resolves:
+                        # Retain the exact shared contract to prove unaffected build reuse.
+                        return json.dumps({"decisions": [], "questions": []})
                 questions = [{"feature": "Project Manager", "category": "owner_preference",
                               "question": technical, "why_owner": "It affects every crew."}]
                 if not routine:
@@ -481,7 +502,8 @@ class WebResumeTests(TestCase):
                 data = {"decisions": [note] if review_routine else [],
                         "product_question_ids": [] if review_routine else ["2"]}
             elif phase == "adopt corrected contract":
-                self.assertIn("Use the local interface.", request)
+                if not legacy_review:
+                    self.assertIn("Use the local interface.", request)
                 data = {"interface": "local", "plan": "Build",
                         "blockers": ["Missing authoritative opening principal"]
                         if (repair_fails or recovery) and feature == "blocked" else []}
@@ -565,6 +587,56 @@ class WebResumeTests(TestCase):
                 self.assertIn(product, q["details"]["issues"]["blocked"][0])
                 self.assertNotIn(technical, json.dumps(q))
                 self.assertEqual(builds, {"independent": 1})
+                if legacy:
+                    import sqlite3
+                    run_id, legacy_id = q["run_id"], q["id"]
+                    history = web.project_history
+                    url = "/decisions/return-to-crews"
+                    self.assertFalse(q["can_return"])
+                    self.assertEqual(client.post(url, json={"run_id": run_id}).status_code, 409)
+                    saved_details = {"issues": {"blocked": [legacy_gap, product]},
+                                     "blocked_features": ["blocked", "dependent"]}
+                    # Recreate the exact old row shape with no triage version.
+                    with sqlite3.connect(history.path) as db:
+                        db.execute("UPDATE decision_questions SET details = ? WHERE id = ?",
+                                   (json.dumps(saved_details), legacy_id))
+                    history.ask_decision(run_id, "e" * 64, {"issues": {"blocked": ["Delete notes?"]},
+                                                           "blocked_features": ["blocked"]})
+                    self.assertTrue(history.answer_decision(run_id, "e" * 64, existing_answer))
+                    self.assertTrue(any(x["can_return"] for x in client.get("/decisions").get_json()["questions"]))
+                    # Active service blocks the re-review without retiring anything.
+                    active = web.WebIO()
+                    web.run_state["io"] = active
+                    self.assertEqual(client.post(url, json={"run_id": run_id}).status_code, 409)
+                    web.run_state["io"] = None
+                    legacy_review = True
+                    self.assertEqual(client.post(url, json={"run_id": run_id,
+                                                          "answer": "DO NOT STORE"}).status_code, 200)
+                    state = self.wait(client, lambda s: s["done"], timeout=5)
+                    self.assertEqual(state["run_id"], run_id)
+                    self.assertEqual(history.get(run_id)["brief"], brief)
+                    self.assertEqual(builds["independent"], 1)
+                    rows = {x["id"]: x for x in history.decisions(run_id)}
+                    self.assertEqual(rows["e" * 64]["answer"], existing_answer)
+                    self.assertIsNone(rows[legacy_id]["answer"])
+                    self.assertEqual(rows[legacy_id]["details"], saved_details)
+                    if legacy_review_fails:
+                        self.assertIsNone(rows[legacy_id]["reviewed_at"])
+                        self.assertEqual(state["outcome"], "waiting")
+                        return
+                    self.assertTrue(rows[legacy_id]["reviewed_at"])
+                    if legacy_resolves:
+                        self.assertEqual(state["outcome"], "completed", state["log"])
+                        self.assertEqual(client.get("/decisions").get_json()["questions"], [])
+                        return
+                    self.assertEqual(state["outcome"], "waiting")
+                    inbox = client.get("/decisions").get_json()["questions"]
+                    self.assertEqual(len(inbox), 1)
+                    self.assertFalse(inbox[0]["can_return"])
+                    self.assertIn(product, json.dumps(inbox))
+                    self.assertNotIn(legacy_gap, json.dumps(inbox))
+                    self.assertFalse(history.answer_decision(run_id, legacy_id, "stale answer"))
+                    return
                 result = client.post("/decisions/answer", json={
                     "run_id": q["run_id"], "question_id": q["id"], "answer": note})
                 self.assertEqual(result.status_code, 200)

@@ -549,7 +549,7 @@ def continue_waiting(run_id):
     old = project_history.get(run_id)
     if not old or old["status"] != "waiting":
         return False, "The run is not waiting."
-    questions = project_history.decisions(run_id)
+    questions = [q for q in project_history.decisions(run_id) if not q["reviewed_at"]]
     if not questions or any(q["answer"] is None for q in questions):
         return False, "There is an unanswered question in the Decision inbox."
     if not run_checkpoint(run_id).verify():
@@ -561,10 +561,11 @@ def continue_waiting(run_id):
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None,
-              reconciliation_note="", integration_checks=None):
+              reconciliation_note="", integration_checks=None, review_legacy=False):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
+    legacy_batch = {}
     with run_lock:
         current = run_state["io"]
         if current is not None and not current.done:
@@ -617,10 +618,16 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         return False, "This feature-crew run can no longer be resumed."
                 if resume_id is not None:
                     questions = project_history.decisions(io.run_id)
-                    if saved_run["status"] == "waiting" and (
-                            not questions or any(q["answer"] is None for q in questions)):
+                    open_questions = [q for q in questions if not q["reviewed_at"] and q["answer"] is None]
+                    if review_legacy:
+                        if (saved_run["status"] not in {"waiting", "running"} or not open_questions
+                                or any(q["details"].get("triage_version") for q in open_questions)):
+                            lease.release()
+                            return False, "No older unanswered Inbox batch is available for re-review."
+                        legacy_batch = {q["id"]: q["details"]["issues"] for q in open_questions}
+                    elif open_questions or (saved_run["status"] == "waiting" and not questions):
                         lease.release()
-                        return False, "Answer the open question in the Decision inbox."
+                        return False, "Use the Decision inbox to answer or return the open questions."
                     history_notes = [q["details"]["prior_note"] for q in questions[:1]
                                      if q["details"].get("prior_note")]
                     history_notes += [q["answer"] for q in questions if q["answer"] is not None]
@@ -628,7 +635,12 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         history_notes.append(reconciliation_note)
                     reconciliation_note = "\n\n".join(history_notes)
                 io.restore_handoffs(run_checkpoint(io.run_id))
-                project_history.update(io.run_id, "running")
+                if legacy_batch:
+                    if not project_history.claim_decision_review(io.run_id, legacy_batch):
+                        lease.release()
+                        return False, "The Inbox changed. Refresh and try again."
+                else:
+                    project_history.update(io.run_id, "running")
             except (OSError, sqlite3.Error, KeyError, ValueError):
                 if io.lease:
                     io.lease.release()
@@ -659,6 +671,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         if run_dir:
             io.emit(f"[operations] Writing this run's output to {run_dir}")
         team = scratch = None
+        legacy_committed = False
         try:
             if workflow == "feature-crews":
                 def progress(name, status, result):
@@ -687,13 +700,18 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                             _thread_io[thread_id] = previous
 
                 def ask_operator(issues, blocked_features):
+                    nonlocal legacy_committed
                     details = {"issues": issues, "blocked_features": blocked_features,
-                               "prior_note": reconciliation_note}
-                    # Exact retries before an answer reuse the same question.
-                    key = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).hexdigest()
-                    io.check_stop()
-                    project_history.ask_decision(io.run_id, key, details)
-                    io.emit("Decision inbox: answer when ready. Unaffected crews can keep working.")
+                               "prior_note": reconciliation_note, "triage_version": 2}
+                    key = hashlib.sha256(json.dumps(details, sort_keys=True).encode()).hexdigest() if issues else None
+                    with io.lock:
+                        io.check_stop()
+                        project_history.ask_decision(io.run_id, key, details, replaces=legacy_batch)
+                        legacy_committed = bool(legacy_batch)
+                    if issues:
+                        io.emit("Decision inbox: answer when ready. Unaffected crews can keep working.")
+                    elif legacy_batch:
+                        io.emit("Older Inbox questions were reviewed and returned to the crews.")
 
                 prompt = make_approval_prompt(io, autonomous)
                 if io.resumed:
@@ -707,7 +725,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     checkpoint=run_checkpoint(io.run_id) if record else None, board=io.post_board,
                     reconciliation_note=reconciliation_note, assignment=io.assign_stage,
                     orchestrator_task=io.assign_orchestrator,
-                    ask_operator=ask_operator if record else None)
+                    ask_operator=ask_operator if record else None,
+                    legacy_questions=legacy_batch or None)
                 io.check_stop()
                 if result is None:
                     io.emit("Feature crew plan was not approved; no implementation preview was published.")
@@ -827,6 +846,9 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     elif outcome == "failed" and io.rejected:
                         # A rejection at any gate is a decision, not a failure.
                         outcome = "rejected"
+                    if (legacy_batch and not legacy_committed and outcome == "failed"
+                            and not io.artifact_saved):
+                        outcome = "waiting"
                     io.outcome = outcome
                     recorded = record_status(outcome)
                     io.done = True
@@ -1822,6 +1844,28 @@ async function updateInbox() {
         button.textContent = 'Continue with saved decision';
       }
       form.append(button);
+      if (q.can_return) {
+        const returnToCrews = document.createElement('button');
+        returnToCrews.type = 'button';
+        returnToCrews.textContent = 'Return to crews';
+        returnToCrews.title = 'Re-review older questions without sending an answer or starting over.';
+        returnToCrews.onclick = async () => {
+          returnToCrews.disabled = true;
+          try {
+            const r = await fetch('/decisions/return-to-crews', {method: 'POST',
+              headers: {'Content-Type': 'application/json'}, body: JSON.stringify({run_id: q.run_id})});
+            const result = await r.json();
+            if (!result.ok) throw new Error(result.error || 'Could not re-review the questions.');
+            resetRunView();
+            openCurrentRun();
+            poll();
+          } catch (error) {
+            returnToCrews.disabled = false;
+            document.getElementById('decision-feedback').textContent = error.message;
+          }
+        };
+        form.append(returnToCrews);
+      }
       const stop = document.createElement('button');
       stop.type = 'button';
       stop.textContent = 'Stop project';
@@ -2134,7 +2178,9 @@ def decisions():
                                     and last_question[q["run_id"]] == q["id"]):
             details = {k: q["details"][k] for k in ("issues", "blocked_features")}
             visible.append({**{k: q[k] for k in ("id", "run_id", "project")},
-                            "details": details, "answered": q["answer"] is not None})
+                            "details": details, "answered": q["answer"] is not None,
+                            "can_return": (q["answer"] is None and not q["details"].get("triage_version")
+                                           and q["status"] in {"waiting", "running"})})
     return jsonify(questions=visible), 200, {"Cache-Control": "no-store"}
 
 
@@ -2153,7 +2199,7 @@ def suggest_decision():
 
     def open_question():
         return next((q for q in project_history.decisions(run_id)
-                     if q["id"] == qid and q["answer"] is None
+                     if q["id"] == qid and q["answer"] is None and not q["reviewed_at"]
                      and q["status"] in {"running", "waiting", "started"}), None)
 
     if not adviser_lock.acquire(blocking=False):
@@ -2171,6 +2217,28 @@ def suggest_decision():
     finally:
         adviser_lock.release()
     return jsonify(ok=True, advice=advice), 200, {"Cache-Control": "no-store"}
+
+
+@app.post("/decisions/return-to-crews")
+def return_to_crews():
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    try:
+        run_key(run_id)
+    except CheckpointError:
+        return jsonify(ok=False, error="Choose a saved project to re-review."), 400
+    try:
+        old = project_history.get(run_id)
+        if not old or old["status"] not in {"waiting", "running"} or old["workflow"] != "feature-crews":
+            return jsonify(ok=False, error="This project has no older Inbox questions to re-review."), 409
+        if not run_checkpoint(run_id).verify():
+            return jsonify(ok=False, error="This project has no reusable checkpoint."), 409
+        started, error = start_run(old["brief"], autonomous=old["autonomous"], record=True,
+                                   workflow="feature-crews", example=old["example"], resume_id=run_id,
+                                   integration_checks=old["integration_checks"], review_legacy=True)
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(ok=False, error="Could not re-review the Inbox. No answer was entered."), 503
+    return jsonify(ok=started, error=error), (200 if started else 409)
 
 
 @app.post("/decisions/answer")
