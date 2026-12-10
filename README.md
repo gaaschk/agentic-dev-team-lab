@@ -771,6 +771,16 @@ revision and preserve the records. Old code ignores the additional files; its
 current-run-only download behavior returns. This change adds no deployment
 authority and makes no claim about browser QA, service health, or tenant isolation.
 
+### Isolated Feature Crews artifacts
+
+Browser runs materialize each crew's files into a private, disposable snapshot.
+The owning crew publishes files; a builder receives only its declared dependency
+files. Integration repair shares relevant check-owner snapshots and the files
+needed for an explicit cross-crew repair request. The host validates paths and
+contents and assembles exact revisions. None of this grants Feature Crews shell,
+network or arbitrary host filesystem access. After a restart the host rebuilds
+these temporary files from the saved replies instead of rerunning finished calls.
+
 ### Measured Feature Crews timeouts
 
 Recorded browser runs save a bounded local sample of model attempts by stage
