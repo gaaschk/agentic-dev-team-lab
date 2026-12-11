@@ -7,6 +7,10 @@ class RetryableAgentError(SystemExit):
     """A transport or response failure, not a blocker or an approval decision."""
 
 
+class EmptyModelResponse(RetryableAgentError):
+    """The provider replied but returned no usable text artifact."""
+
+
 class TransientTimeout(RetryableAgentError):
     """A model/network timeout: the only failure the operations agent may
     retry automatically, and only for a stage explicitly marked safe to repeat."""
