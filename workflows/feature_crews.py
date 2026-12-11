@@ -1557,11 +1557,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                 "If passing also needs a concrete change in files another crew owns, do not edit them: "
                 "put that crew's feature ID and the exact change in requests. Keep requests empty otherwise.",
                 {"feature": by_id[f], "failures": [c for c in observed if f in c["owners"]],
-                 "owned_files": proposals[f]["files"], "peer_designs": agreed, **shared, **brief_context,
+                 "required_paths": paths[f], "owned_files": proposals[f]["files"],
+                 "peer_designs": agreed, **shared, **brief_context,
                  "peer_files": {p: proposals[p]["files"] for p in ids if p != f and (
                      p in by_id[f]["depends_on"] or
                      any(f in check["owners"] and p in check["owners"] for check in observed))}},
-                obj(files=FILES, requests=peer_requests(f)),
+                obj(files=array(obj(path={**STR, "enum": paths[f]}, content=STR)),
+                    requests=peer_requests(f)),
                 validate=lambda revised: require_owned(f, revised),
                 validation_version="repair-owned-files-v1")
 

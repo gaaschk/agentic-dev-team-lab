@@ -419,6 +419,10 @@ class BrowserGateTests(TestCase):
                 elif phase.startswith("integration repair"):
                     self.assertEqual(feature, "web")
                     corrected = "prior_validation_error" in task
+                    self.assertIn('"required_paths": ["app.py"]', task)
+                    schema = kwargs["response_format"]["json_schema"]["schema"]
+                    self.assertEqual(schema["properties"]["files"]["items"]["properties"]["path"]["enum"],
+                                     ["app.py"])
                     if corrected and repair_paths:
                         self.assertIn("return exactly your saved owned paths: app.py", task)
                     file = "app.py" if not repair_paths or (corrected and repair_paths == "corrected") else "intake.py"
