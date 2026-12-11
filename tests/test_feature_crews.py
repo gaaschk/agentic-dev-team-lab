@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from examples.loan_crew_pilot import BRIEF, CHECKS
 from loan_crew_fixture import PEER_ANSWER, PEER_RECHECK, LoanModel
-from team_agents.agent_retry import EmptyModelResponse, LocalInferenceTimeout, RunStopped, TransientTimeout
+from team_agents.agent_retry import CreditsUnavailable, EmptyModelResponse, LocalInferenceTimeout, RunStopped, TransientTimeout
 from team_agents.candidate_store import candidate_digest
 from team_agents.qa_verify import runtime_problem
 from team_agents.run_checkpoint import RunCheckpoint
@@ -390,6 +390,52 @@ Use exactly these features.
             run("Demo", decide=model, approve=lambda _: False, emit=events.append, checkpoint=checkpoint)
             self.assertEqual(model.calls, ["Product backlog"])
             self.assertIn("[checkpoint] Redoing a saved reply that failed validation: Product backlog", events)
+
+    def test_credit_grace_retries_only_the_failed_step_and_stays_cancellable(self):
+        target = "draft: cross-crew challenge"
+        for mode in ("recovered", "exhausted", "stopped"):
+            with self.subTest(mode=mode):
+                model, attempts, waits = LoanModel(), [], []
+                stopped = Event()
+
+                def check_stop():
+                    if stopped.is_set():
+                        raise RunStopped("Stopped.")
+
+                def wait_for_credits(delay, check):
+                    waits.append(delay)
+                    if mode == "stopped":
+                        stopped.set()
+                    check()
+
+                def decide(system, task, *, stage, **kwargs):
+                    if stage == target:
+                        attempts.append((system, task, kwargs))
+                        if mode != "recovered" or len(attempts) <= 2:
+                            raise CreditsUnavailable("router returned HTTP 402")
+                    return model(system, task, stage=stage, **kwargs)
+
+                with patch.object(feature_crews, "_wait_for_credits", side_effect=wait_for_credits):
+                    def action():
+                        return run(BRIEF, decide=decide, approve=lambda _: True, emit=lambda _: None,
+                                   check_stop=check_stop)
+
+                    if mode == "recovered":
+                        self.assertTrue(action()["implementation_preview"]["files"])
+                        self.assertEqual(waits, [30, 60])
+                        self.assertEqual(len(attempts), 3)
+                        self.assertEqual(model.calls.count("draft: design"), 1)
+                    elif mode == "exhausted":
+                        with self.assertRaisesRegex(CreditsUnavailable, "top-up grace period"):
+                            action()
+                        self.assertEqual(waits, [30, 60, 120, 240])
+                        self.assertEqual(len(attempts), 5)
+                    else:
+                        with self.assertRaises(RunStopped):
+                            action()
+                        self.assertEqual(waits, [30])
+                        self.assertEqual(len(attempts), 1)
+                    self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
 
     def test_empty_router_reply_gets_one_changed_attempt_within_the_same_stage(self):
         target = "draft: reply and revise"

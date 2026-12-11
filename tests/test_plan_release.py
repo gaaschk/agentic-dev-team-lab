@@ -202,6 +202,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_402_diagnostic_reports_authenticated_route_metadata_not_error_body(self):
         from urllib.error import HTTPError
+        from team_agents.agent_retry import CreditsUnavailable
 
         env = {"SMART_ROUTER_URL": "https://example.invalid", "SMART_ROUTER_API_KEY": "sensitive-test-key"}
         with patch.dict("os.environ", env), patch.object(plan_release, "build_opener") as build:
@@ -215,7 +216,7 @@ class ReleaseTests(unittest.TestCase):
                 raise HTTPError(request.full_url, 402, "private provider details", headers, None)
 
             build.return_value.open.side_effect = refused
-            with self.assertRaises(SystemExit) as exc:
+            with self.assertRaises(CreditsUnavailable) as exc:
                 plan_release.ask_role("Role", "private prompt", model="smart-auto", stage="Audit")
             message = str(exc.exception)
             for label in ("HTTP 402", "requested model: smart-auto", "last upstream provider: openrouter",
