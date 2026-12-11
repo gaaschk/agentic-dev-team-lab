@@ -82,6 +82,10 @@ def stage_local_branch(snapshot, revisions, run_id, *, parent=None):
         tree = _oid(_git(repo, env, "write-tree").decode().strip())
         staged = _oid(_git(repo, env, "commit-tree", tree, "-p", commit, "-m",
                            "Draft from recorded Dev Team project").decode().strip())
+        revised = {entry["path"]: entry["content"] for entry in revisions}
+        for path in modified:
+            if _git(repo, env, "show", staged + ":" + path) != revised[path].encode("utf-8"):
+                raise BranchStageError("The review branch does not match the exact saved draft.")
         _git(repo, env, "update-ref", "refs/heads/" + branch, staged)
         _git(repo, env, "symbolic-ref", "HEAD", "refs/heads/" + branch)
         if _git(repo, env, "rev-parse", "HEAD^").decode().strip() != commit:
