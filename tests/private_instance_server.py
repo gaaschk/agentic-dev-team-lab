@@ -1,4 +1,5 @@
 """Test fixture: real loopback server, deterministic local crew, no router traffic."""
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ webapp.operations_preflight = lambda **_: None
 
 
 def crew(goal, *, checkpoint, ask_operator, workspace_root, **_):
+    assert "LAB_INSTANCE_ACCESS_TOKEN" not in os.environ
     root = webapp.project_history.path.parent
     assert workspace_root.parent == root
     token = checkpoint.reserve("fixture-build", "1" * 64)

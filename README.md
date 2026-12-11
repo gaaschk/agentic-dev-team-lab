@@ -816,6 +816,20 @@ state, history, Inbox, task listings, and artifact routes are not served on
 this port. Leave it unset until a private connector trial is approved.
 Never forward the normal operator port to the public internet.
 
+### Protect a private staging instance
+
+A separate `LAB_INSTANCE_DATA` staging instance can use optional HTTP Basic
+authentication. Set a distinct `LAB_INSTANCE_ACCESS_TOKEN` in each instance's
+private 0600 JSON service config. Generate it with
+`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Open the exact
+loopback IP and port from the config and sign in as `operator`. If using SSH
+forwarding, match the loopback address and port at both ends.
+
+This token is not passed to tools or model providers. Leave connectors off and
+never expose this listener to the public internet. It is a single-operator
+staging login, not SaaS authentication or tenant isolation on a shared server.
+Existing services without the option are unchanged.
+
 ### Reuse a project template
 
 In **History**, choose **Save as template** on a Feature Crews run and give it a
