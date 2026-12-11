@@ -867,6 +867,15 @@ For a signed queued issue, choose **Use for project** to carry its verified
 reference into the repo project. Choose the base and files and write the brief
 separately; the issue body does not instruct agents.
 
+Before retrying an archived failed Feature Crews run, an operator can run
+**python -m team_agents.recheck_candidate RUN_ID** to run the original integration
+checks against the exact saved candidate without starting any agents. This works only
+when the original suite fingerprint still matches. The command reports the archived
+and new verdicts separately, and never changes history, approves, or publishes the
+candidate. Exit code 0 means pass, 1 means checks found a failure, and 2 means the
+check did not run or the archived inputs are unavailable. The same local sandbox
+requirements apply as for normal integration QA.
+
 Operators can run **python -m team_agents.stage_repo_branch RUN_ID** to build
 a local review branch from the retained draft. The helper fetches the exact
 public parent, validates the selected originals and staged paths, and commits

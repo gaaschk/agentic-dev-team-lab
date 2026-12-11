@@ -304,10 +304,14 @@ class LoanBrowserSuite:
         report["rollback_verified"] = report["verdict"] == "PASS"
         return report
 
+    @property
+    def digest(self):
+        return hashlib.sha256(b"loan-browser-v3\0" + CHECKER.read_bytes()).hexdigest()
+
     def _run(self, files, *, replacement=None, check_stop):
         identifiers = {
             "candidate_digest": candidate_digest(files),
-            "suite_digest": hashlib.sha256(b"loan-browser-v3\0" + CHECKER.read_bytes()).hexdigest(),
+            "suite_digest": self.digest,
         }
 
         def evidence(status, reason, owners=None, progress=0):
