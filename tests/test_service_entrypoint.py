@@ -143,3 +143,34 @@ class ServiceEntrypointTests(TestCase):
             imported.assert_called_once_with("webapp")
             factory.assert_not_called()
             self.assertFalse(app.debug)
+
+    def test_report_distinguishes_configured_incomplete_and_off_without_exposing_settings(self):
+        from team_agents.github_tasks import webhook_config
+        from team_agents.slack_decisions import slack_config
+        settings = {**SETTINGS, "LAB_GITHUB_TASK_REPOSITORY": "example/private-name",
+                    "LAB_GITHUB_WEBHOOK_SECRET": "g" * 36, "LAB_SLACK_BOT_TOKEN": "partial-secret"}
+        app = SimpleNamespace(debug=True, config={})
+        module = SimpleNamespace(app=app, webhook_config=webhook_config, slack_config=slack_config)
+        factory = Mock()
+        with (TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True),
+              patch.object(serve.importlib, "import_module", return_value=module),
+              patch.dict(sys.modules, {"werkzeug.serving": SimpleNamespace(make_server=factory)}),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            path = self.config(tmp, settings)
+            self.assertEqual(serve.main(["--config", str(path), "--check", "--report"]), 0)
+        factory.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {
+            "mode": "default", "staging_login": "off", "connector_listener": "off",
+            "github": "configured", "slack": "incomplete", "delivery_verified": False,
+            "listener_started": False,
+        })
+        for value in settings.values():
+            self.assertNotIn(value, output.getvalue())
+
+    def test_report_requires_check_and_does_not_import_app(self):
+        with (patch.object(serve.importlib, "import_module") as imported,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit) as error):
+            serve.main(["--report"])
+        self.assertEqual(error.exception.code, 2)
+        imported.assert_not_called()

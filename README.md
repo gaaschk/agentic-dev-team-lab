@@ -816,6 +816,16 @@ state, history, Inbox, task listings, and artifact routes are not served on
 this port. Leave it unset until a private connector trial is approved.
 Never forward the normal operator port to the public internet.
 
+### Check connector configuration without turning anything on
+
+Run `python scripts/serve.py --config path/to/service.json --check --report`
+with the service's Python environment. It reports whether GitHub and Slack
+settings are off, incomplete, or configured, and whether separate ingress or
+optional staging login is configured. It does not open a listener, make an
+external request, print repositories or credentials, or verify delivery. A
+live trial still needs an explicitly approved repository, workspace, operator,
+and HTTPS route to the dedicated listener.
+
 ### Protect a private staging instance
 
 A separate `LAB_INSTANCE_DATA` staging instance can use optional HTTP Basic
