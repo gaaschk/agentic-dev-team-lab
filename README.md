@@ -867,6 +867,14 @@ For a signed queued issue, choose **Use for project** to carry its verified
 reference into the repo project. Choose the base and files and write the brief
 separately; the issue body does not instruct agents.
 
+A failed Feature Crews run with a retained candidate and remaining model-call
+budget can offer **Recover from saved work** in History. This creates a linked run
+and rebuilds from checkpointed replies when the inputs match. It does not start
+from the final failed files, and previous attempts still count against the budget.
+Repair replies, approval gates, and independent integration checks run again.
+Runs with prior Inbox decisions are not eligible, so recovery cannot drop a
+product decision. The original run and its evidence stay intact.
+
 Before retrying an archived failed Feature Crews run, an operator can run
 **python -m team_agents.recheck_candidate RUN_ID** to run the original integration
 checks against the exact saved candidate without starting any agents. This works only

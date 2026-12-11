@@ -196,6 +196,44 @@ class RunCheckpoint:
                               (self.run_id,)).fetchone()[0]
         return used < self.limit
 
+    def seed_recovery(self, child_run_id, *, retry_stage):
+        """Copy exact-input replies into a new run, charging all prior attempts.
+
+        No approvals, decisions or handoff records transfer. Excluded and unfinished
+        calls still count against the inherited budget, but their replies are not
+        available to the child. The caller decides which stages need fresh work.
+        """
+        child = run_key(child_run_id)
+        if child == self.run_id or not self.path.exists():
+            raise CheckpointError("Recovery needs a separate run and an existing checkpoint.")
+        with self._transaction() as db:
+            parent_rows = db.execute(
+                "SELECT stage, input_digest, state, result, result_digest, created_at, updated_at "
+                "FROM crew_calls WHERE run_id = ? ORDER BY id", (self.run_id,)).fetchall()
+            if not parent_rows or len(parent_rows) >= self.limit:
+                raise CheckpointError("Recovery needs a checkpoint with model-call budget remaining.")
+            for table in ("crew_calls", "crew_approvals"):
+                if db.execute(f"SELECT 1 FROM {table} WHERE run_id = ? LIMIT 1", (child,)).fetchone():
+                    raise CheckpointError("This recovery run already has checkpoint state.")
+
+            seeded = []
+            reused = 0
+            for stage, key, state, result, result_digest, created, updated in parent_rows:
+                if state == "done":
+                    self._load(result, result_digest)
+                    if retry_stage(stage):
+                        state, result, result_digest = "reserved", None, None
+                    else:
+                        reused += 1
+                seeded.append((child, stage, key, state, result, result_digest, created, updated))
+            if not reused:
+                raise CheckpointError("No validated replies can be reused for recovery.")
+            db.executemany(
+                "INSERT INTO crew_calls "
+                "(run_id, stage, input_digest, state, result, result_digest, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", seeded)
+        return reused
+
     def verify(self):
         """Check every saved reply before a resume starts; return how many are reusable."""
         if not self.path.exists():

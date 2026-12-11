@@ -614,13 +614,15 @@ def continue_waiting(run_id):
 
 def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
               record=False, parent_id=None, workflow="release", example=None, resume_id=None,
-              reconciliation_note="", integration_checks=None, review_legacy=False, repo_snapshot=None):
+              reconciliation_note="", integration_checks=None, review_legacy=False, repo_snapshot=None,
+              recover_replies=False):
     """Refuse to start a second run while one is still in progress, or if the
     operations agent's environment check finds something a run can't survive.
     resume_id continues a checkpointed feature-crew run under its own ID."""
     if private_instance is not None and (output_dir or workflow != "feature-crews"):
         return False, "Private instances only run Feature Crews and keep output in their own storage."
     legacy_batch = {}
+    recovery_replies = 0
     with run_lock:
         current = run_state["io"]
         if current is not None and not current.done:
@@ -690,6 +692,14 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     if reconciliation_note:
                         history_notes.append(reconciliation_note)
                     reconciliation_note = "\n\n".join(history_notes)
+                if recover_replies:
+                    try:
+                        recovery_replies = run_checkpoint(parent_id).seed_recovery(
+                            io.run_id, retry_stage=_recovery_retries_stage)
+                    except (OSError, ValueError):
+                        lease.release()
+                        project_history.update(io.run_id, "failed")
+                        return False, "The saved replies could not be reused safely. No agents started."
                 io.restore_handoffs(run_checkpoint(io.run_id))
                 if legacy_batch:
                     if not project_history.claim_decision_review(io.run_id, legacy_batch):
@@ -806,6 +816,9 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                         io.emit("Older Inbox questions were reviewed and returned to the crews.")
 
                 prompt = make_approval_prompt(io, autonomous)
+                if recovery_replies:
+                    io.emit(f"[checkpoint] Recovery from {parent_id}: {recovery_replies} saved replies "
+                            "are available for matching inputs. Approval gates, repair and QA run again.")
                 if io.resumed:
                     io.emit(f"[checkpoint] Resuming run {io.run_id}. Completed replies and approvals of "
                             "identical artifacts are reused; unfinished calls and all integration QA run again.")
@@ -1889,6 +1902,14 @@ async function loadHistory() {
       } else {
         actions.append(retry);
       }
+      if (project.recoverable) {
+        const recover = document.createElement('button');
+        recover.type = 'button';
+        recover.textContent = 'Recover from saved work';
+        recover.title = 'Create a linked run using matching saved replies. The original stays unchanged.';
+        recover.onclick = () => retryProject(project, recover, true);
+        actions.append(recover);
+      }
       if (project.resumable) {
         const resume = document.createElement('button');
         resume.type = 'button';
@@ -1961,31 +1982,34 @@ async function loadHistory() {
   }
 }
 
-async function retryProject(project, button) {
+async function retryProject(project, button, recover = false) {
+  const label = recover ? 'Recover from saved work' : 'Run again';
   // A retry spends money with the old settings, so confirm with them shown
   // first; the second click starts it (keeping the link to this project).
   if (!button.dataset.confirming) {
     const resultsAtRisk = undownloadedResults
       ? ' This replaces the current results; download them first if you want them.'
       : '';
-    button.textContent = 'Confirm: start a new run with these settings?' + resultsAtRisk;
+    button.textContent = (recover
+      ? 'Confirm: start a linked recovery with the remaining budget?'
+      : 'Confirm: start a new run with these settings?') + resultsAtRisk;
     button.dataset.confirming = '1';
     setTimeout(() => {
       if (button.dataset.confirming) {
         button.dataset.confirming = '';
-        button.textContent = 'Retry';
+        button.textContent = label;
       }
     }, 8000);
     return;
   }
   button.dataset.confirming = '';
-  button.textContent = 'Retry';
+  button.textContent = label;
   button.disabled = true;
   try {
-    const response = await fetch('/retry', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    const response = await fetch(recover ? '/recover' : '/retry', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({run_id: project.id})});
     const body = await response.json();
-    if (!body.ok) throw new Error(body.error || 'Could not retry this project.');
+    if (!body.ok) throw new Error(body.error || (recover ? 'Could not recover this project.' : 'Could not retry this project.'));
     resetRunView();
     openCurrentRun();
     poll();
@@ -2376,6 +2400,7 @@ def history():
     for project in projects:
         project.pop("integration_checks", None)
         project["resumable"] = False
+        project["recoverable"] = False
         is_current = current is not None and current.run_id == project["id"]
         if project["status"] in INTERRUPTED_STATUSES:
             if not is_current:
@@ -2393,6 +2418,7 @@ def history():
                     project["resumable"] = (checkpoint.saved() > 0 and checkpoint.has_budget()
                                             and not run_lease(project["id"]).held_elsewhere())
                 if retained and project["status"] != "interrupted":
+                    project["recoverable"] = _can_recover(project, retained)
                     project.update(download_url=f"/runs/{project['id']}/download",
                                    verification=retained["evidence"]["verdict"],
                                    verification_scope=retained["evidence"].get("scope", ""))
@@ -2511,6 +2537,52 @@ def retry_project():
                                keep_retrying=old["auto_retry"], record=True, parent_id=run_id,
                                workflow=old["workflow"], example=old["example"],
                                integration_checks=old["integration_checks"], repo_snapshot=snapshot)
+    return jsonify(ok=started, error=error), (200 if started else 409)
+
+
+def _recovery_retries_stage(label):
+    action = label.partition(": ")[2]
+    return any(action == name or action.startswith(name + " ") for name in (
+        "integration repair", "answer repair requests", "recheck repair requests",
+    ))
+
+
+def _can_recover(project, retained):
+    if (project["status"] != "failed" or project["workflow"] != "feature-crews"
+            or not retained or retained["evidence"].get("verdict") not in {"CHANGES_REQUIRED", "NOT_RUN"}
+            or retained["evidence"].get("candidate_digest") != retained["candidate_digest"]):
+        return False
+    run_id = project["id"]
+    checkpoint = run_checkpoint(run_id)
+    return (checkpoint.saved() > 0 and checkpoint.has_budget()
+            and not run_lease(run_id).held_elsewhere()
+            and not project_history.decisions(run_id))
+
+
+@app.post("/recover")
+def recover_project():
+    body = request.get_json(silent=True)
+    run_id = body.get("run_id") if isinstance(body, dict) else None
+    try:
+        run_key(run_id)
+    except CheckpointError:
+        return jsonify(ok=False, error="Choose an archived failed project to recover."), 400
+    try:
+        old = project_history.get(run_id)
+        if not old:
+            return jsonify(ok=False, error="That project was not found."), 404
+        retained = candidate_store().load(run_id)
+        if not _can_recover(old, retained):
+            return jsonify(ok=False, error="Recovery requires a failed Feature Crews candidate, reusable "
+                           "replies, remaining budget, and no prior Inbox decisions."), 409
+        run_checkpoint(run_id).verify()
+        snapshot = project_history.repo_input(run_id)
+    except (OSError, sqlite3.Error, ValueError):
+        return jsonify(ok=False, error="The saved candidate or checkpoint could not be verified."), 422
+    started, error = start_run(old["brief"], autonomous=old["autonomous"], workflow=old["workflow"],
+                               example=old["example"], record=True, parent_id=run_id,
+                               keep_retrying=old["auto_retry"], integration_checks=old["integration_checks"],
+                               repo_snapshot=snapshot, recover_replies=True)
     return jsonify(ok=started, error=error), (200 if started else 409)
 
 

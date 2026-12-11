@@ -51,6 +51,53 @@ class RunCheckpointTests(unittest.TestCase):
         self.assertFalse(checkpoint.approved("Approve backlog?", digest({"epics": []})))
         self.assertFalse(checkpoint.approved("Approve designs?", digest(backlog)))
 
+    def test_recovery_reuses_exact_replies_but_not_approval_or_repair(self):
+        parent = RunCheckpoint(self.path, self.run_id, limit=4)
+        child_id = str(uuid4())
+        child = RunCheckpoint(self.path, child_id, limit=4)
+        key = "a" * 64
+        parent.complete(parent.reserve("intake: build", key), {"files": ["kept"]})
+        parent.complete(parent.reserve("web: integration repair", key), {"files": ["failed repair"]})
+        parent.reserve("funding: unfinished", key)
+        parent.record_approval("Approve build?", key)
+        parent.record_handoff({"status": "verified"})
+
+        self.assertEqual(parent.seed_recovery(child_id, retry_stage=lambda stage: "repair" in stage), 1)
+        self.assertEqual(child.completed("intake: build", key), {"files": ["kept"]})
+        self.assertIsNone(child.completed("intake: build", "b" * 64))
+        self.assertIsNone(child.completed("web: integration repair", key))
+        self.assertFalse(child.approved("Approve build?", key))
+        self.assertEqual(child.handoff_events(), [])
+        self.assertEqual(parent.completed("web: integration repair", key), {"files": ["failed repair"]})
+        self.assertTrue(parent.approved("Approve build?", key))
+        self.assertEqual(parent.handoff_events(), [{"status": "verified"}])
+        child.complete(child.reserve("web: integration repair", key), {"files": ["revised"]})
+        with self.assertRaisesRegex(SystemExit, "budget reached"):
+            child.reserve("extra", key)
+        self.assertEqual(child.saved(), 2)
+        with self.assertRaisesRegex(CheckpointError, "already has"):
+            parent.seed_recovery(child_id, retry_stage=lambda _: False)
+
+    def test_recovery_refuses_corrupt_checkpoint_even_for_excluded_reply(self):
+        parent = RunCheckpoint(self.path, self.run_id)
+        key = "a" * 64
+        child_id = str(uuid4())
+        parent.complete(parent.reserve("build", key), {"files": ["one"]})
+        parent.complete(parent.reserve("repair", key), {"files": ["two"]})
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE crew_calls SET result = '{}' WHERE stage = 'repair'")
+        with self.assertRaisesRegex(CheckpointError, "integrity"):
+            parent.seed_recovery(child_id, retry_stage=lambda stage: stage == "repair")
+        self.assertEqual(RunCheckpoint(self.path, child_id).saved(), 0)
+
+    def test_recovery_refuses_exhausted_budget_and_same_id(self):
+        parent = RunCheckpoint(self.path, self.run_id, limit=1)
+        parent.complete(parent.reserve("build", "a" * 64), {"files": ["one"]})
+        with self.assertRaisesRegex(CheckpointError, "budget remaining"):
+            parent.seed_recovery(str(uuid4()), retry_stage=lambda _: False)
+        with self.assertRaisesRegex(CheckpointError, "separate"):
+            parent.seed_recovery(self.run_id, retry_stage=lambda _: False)
+
     def test_tampered_reply_or_unknown_version_is_refused(self):
         checkpoint = RunCheckpoint(self.path, self.run_id)
         checkpoint.complete(checkpoint.reserve("draft: design", "a" * 64), {"plan": "kept"})
