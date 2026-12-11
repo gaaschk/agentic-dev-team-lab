@@ -225,13 +225,37 @@ def exclusive_instance(root):
         os.close(fd)
 
 
+def config_report(environment, webapp, *, isolated, login, listener):
+    """Static readiness labels only. Never include identifiers or secret values."""
+    def status(prefix, configured):
+        if configured:
+            return "configured"
+        if any(value for key, value in environment.items() if key.startswith(prefix)):
+            return "incomplete"
+        return "off"
+
+    return {
+        "mode": "private-staging" if isolated else "default",
+        "staging_login": "configured" if login else "off",
+        "connector_listener": "configured" if listener else "off",
+        "github": status("LAB_GITHUB_", webapp.webhook_config(environment) is not None),
+        "slack": status("LAB_SLACK_", webapp.slack_config(environment) is not None),
+        "listener_started": False,
+        "delivery_verified": False,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="Private JSON settings file (owned by this user, mode 0600).")
     parser.add_argument("--check", action="store_true",
                         help="Validate private settings and import the app without serving.")
+    parser.add_argument("--report", action="store_true",
+                        help="With --check, print a redacted JSON configuration report.")
     args = parser.parse_args(argv)
+    if args.report and not args.check:
+        parser.error("--report requires --check and never starts a listener.")
     try:
         settings = load_config(args.config)
         # The UI secret is config-file-only, never an agent/provider environment variable.
@@ -263,6 +287,9 @@ def main(argv=None):
             if hooks is not None and not (webapp.webhook_config(environment) or webapp.slack_config(environment)):
                 raise ConfigurationError("The connector listener requires an explicitly configured supported connector.")
             if args.check:
+                if args.report:
+                    print(json.dumps(config_report(environment, webapp, isolated=instance is not None,
+                                                   login=token is not None, listener=hooks is not None)))
                 return 0
             ui = private_ui(webapp.app, token, host, port) if token is not None else webapp.app
             server = make_server(host, port, ui, threaded=True, processes=1)
