@@ -198,6 +198,9 @@ class BrowserGateTests(TestCase):
     def test_repeated_wrong_ownership_keeps_the_last_independently_checked_files(self):
         self.simulate(True, repair_ranks=[25], repair_paths="wrong", expected_qa="CHANGES_REQUIRED")
 
+    def test_unchanged_repair_keeps_the_original_failure_and_skips_retest(self):
+        self.simulate(True, repair_ranks=[11], expected_qa="CHANGES_REQUIRED", unchanged_repair=True)
+
     def test_browser_repair_stops_when_observation_does_not_advance(self):
         self.simulate(True, repair_ranks=[11, 11, 24], expected_qa="CHANGES_REQUIRED")
 
@@ -343,7 +346,7 @@ class BrowserGateTests(TestCase):
     def simulate(self, accept, *, use_browser=False, checkpoint=None, record=None, replay=False,
                  broken_web=False, missing_app=False, restaff=False,
                  repair_ranks=None, expected_qa="PASS", inject_timeout=False, servicing_schema=None, repair_paths=None,
-                 delivery_rescue=None):
+                 delivery_rescue=None, unchanged_repair=False):
         suite = LoanBrowserSuite()
         events, board, assignments, alternate_builders = [], [], {}, []
         emitted, intake_deadlines = [], []
@@ -457,7 +460,7 @@ class BrowserGateTests(TestCase):
                         self.assertIn("return exactly your saved owned paths: app.py", task)
                     file = "app.py" if not repair_paths or (corrected and repair_paths == "corrected") else "intake.py"
                     result = {"files": [{"path": file,
-                               "content": (FIXTURE / "app.py").read_text() + "# " + phase + "\n"}],
+                               "content": (FIXTURE / "app.py").read_text() + ("" if unchanged_repair else f"# {phase}\n")}],
                               "requests": []}
                 elif phase == "staff artifact delivery recovery":
                     self.assertEqual(feature, "servicing")
@@ -528,6 +531,15 @@ class BrowserGateTests(TestCase):
                         self.assertIn("return exactly your saved owned paths", result["integration_evidence"][-1]["repair_blocker"])
                         initial_files = runner.call_args_list[0].args[0]
                         self.assertEqual(result["implementation_preview"]["files"], initial_files)
+                elif unchanged_repair:
+                    self.assertIn("web: integration repair", events)
+                    self.assertEqual(runner.call_count, 1)
+                    self.assertNotIn(("Integration QA retest", "running"), timeline)
+                    self.assertEqual(result["implementation_preview"]["files"], runner.call_args.args[0])
+                    self.assertEqual(len(result["integration_evidence"]), 1)
+                    self.assertIn("unchanged files", result["retained_evidence"]["repair_blocker"])
+                    self.assertFalse(any(item["id"] == "qa:Browser" and item["status"] == "revised"
+                                         for item in board))
                 elif repair_ranks:
                     self.assertIn(("Integration QA", "failed"), timeline)
                     self.assertIn(("Integration QA retest", "failed"), timeline)
