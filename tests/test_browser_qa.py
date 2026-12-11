@@ -20,6 +20,21 @@ FILES = [{"path": file, "content": (FIXTURE / file).read_text()} for file in PAT
 
 
 class BrowserGateTests(TestCase):
+    def test_web_session_binding_catches_unbound_session_before_browser(self):
+        suite = LoanBrowserSuite()
+        broken = "class Handler:\n    def render(self, db):\n        return session.get('role')\n"
+        files = [f for f in FILES if f["path"] != "app.py"] + [{"path": "app.py", "content": broken}]
+        self.assertIn("scope at line 2 reads session without a Python binding", suite.delivery_issues("web", files)[0])
+        with patch("workflows.browser_qa._docker") as docker:
+            result = suite.run(files)
+            docker.assert_not_called()
+        self.assertEqual(result["checks"][0]["owners"], ["web"])
+        self.assertEqual(result["verdict"], "CHANGES_REQUIRED")
+        for fixed in (broken.replace("self, db", "self, db, session"),
+                      broken.replace("        return", "        session = self.get_session()\n        return"),
+                      "def render(session):\n    def inner():\n        return session\n"):
+            self.assertEqual(suite.delivery_issues("web", [{"path": "app.py", "content": fixed}]), [])
+
     def test_missing_runtime_is_not_a_pass(self):
         suite = select_suite("loan-browser-pilot", None)
         with patch("workflows.browser_qa._docker", return_value=(1, "")):
