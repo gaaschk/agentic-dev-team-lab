@@ -232,6 +232,9 @@ class BrowserGateTests(TestCase):
     def test_web_crew_resolves_staff_only_conflict_and_delivers_entry_point_before_qa(self):
         self.simulate(True, broken_web=True)
 
+    def test_web_plan_repairs_new_access_contradiction_after_fixing_balance(self):
+        self.simulate(True, broken_web="two")
+
     def test_servicing_repairs_missing_schema_before_web_consumes_its_files(self):
         self.simulate(True, servicing_schema="repair")
 
@@ -376,10 +379,25 @@ class BrowserGateTests(TestCase):
                     result = {"usable": True, "reason": "Consumer checked the revised function."}
                 elif phase == "verify acceptance contract":
                     usable = not broken_web or "Borrower submits her own draft." in task
-                    result = {"usable": usable, "reason": "The web draft requires staff for borrower submission."}
+                    reason = "The web draft requires staff for borrower submission."
+                    if broken_web == "two":
+                        if "Other borrower is denied." in task:
+                            usable, reason = True, "Plan and interface agree."
+                        elif usable:
+                            usable, reason = False, "The plan lets the other borrower read Avery’s application."
+                        else:
+                            reason = "Balance display before funding must be zero."
+                    result = {"usable": usable, "reason": reason}
                 elif phase == "repair acceptance contract":
-                    self.assertIn("requires staff for borrower submission", task)
+                    self.assertIn("other borrower cannot view", task)
+                    self.assertIn("Balance display" if broken_web == "two" else
+                                  "requires staff for borrower submission", task)
                     result = {"interface": "Borrower submits her own draft.", "plan": "Implement app.py"}
+                elif phase == "repair acceptance contract 2":
+                    self.assertEqual(broken_web, "two")
+                    self.assertIn("lets the other borrower read", task)
+                    result = {"interface": "Borrower submits her own draft. Other borrower is denied.",
+                              "plan": "Implement app.py. Normalize unfunded balances to zero."}
                 elif phase == "build preview":
                     if feature == "web" and broken_web:
                         self.assertIn("Borrower submits her own draft.", task)
@@ -519,7 +537,8 @@ class BrowserGateTests(TestCase):
                                 and "Retrying this agent once" in line for line in emitted), emitted)
         if broken_web:
             self.assertEqual([item["status"] for item in board if item["id"] == "acceptance:web"],
-                             ["open", "revised", "verified"])
+                             ["open", "revised", "revised", "verified"] if broken_web == "two"
+                             else ["open", "revised", "verified"])
             self.assertEqual([item["status"] for item in board if item["id"] == "delivery:web"],
                              ["open", "reopened" if missing_app else "verified"])
             if not missing_app:
