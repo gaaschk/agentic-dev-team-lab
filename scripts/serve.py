@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
+import hmac
 import importlib
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import threading
 DEFAULT_CONFIG = Path.home() / "Library/Application Support/AgenticDevTeam/service.json"
 MAX_CONFIG_BYTES = 64 * 1024
 _ENV_NAME = re.compile(r"LAB_[A-Z][A-Z0-9_]*\Z")
+_ACCESS_SETTING = "LAB_INSTANCE_ACCESS_TOKEN"
 _ROUTER_SETTINGS = {"SMART_ROUTER_URL", "SMART_ROUTER_API_KEY"}
 
 
@@ -160,6 +162,41 @@ def instance_directory(environment):
     return instance
 
 
+def private_access_token(settings, instance):
+    token = settings.pop(_ACCESS_SETTING, None)
+    if token is not None and (instance is None or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token)):
+        raise ConfigurationError("Private access requires a separate instance and a URL-safe token of 43–128 characters.")
+    return token
+
+
+def private_ui(app, token, host, port):
+    """Opt-in guard for one loopback staging instance; never enable external ingress here."""
+    from werkzeug.datastructures import Authorization
+    from werkzeug.wrappers import Response
+
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    origin = f"http://{authority}"
+    secret = token.encode("ascii")
+
+    def handle(environ, start_response):
+        supplied_origin = environ.get("HTTP_ORIGIN")
+        if (environ.get("HTTP_HOST") != authority
+                or environ.get("HTTP_SEC_FETCH_SITE") in {"cross-site", "same-site"}
+                or (supplied_origin is not None and supplied_origin != origin)):
+            return Response("This private instance accepts only its loopback origin.", status=403,
+                            headers={"Cache-Control": "no-store"})(environ, start_response)
+        header = environ.pop("HTTP_AUTHORIZATION", "")
+        auth = Authorization.from_header(header) if len(header) <= 512 else None
+        if (auth is None or auth.type != "basic" or auth.username != "operator"
+                or not hmac.compare_digest((auth.password or "").encode("utf-8"), secret)):
+            return Response("Private staging credentials required.", status=401, headers={
+                "WWW-Authenticate": f'Basic realm="Dev Team staging {port}", charset="UTF-8"',
+                "Cache-Control": "no-store",
+            })(environ, start_response)
+        return app(environ, start_response)
+    return handle
+
+
 @contextmanager
 def private_permissions():
     previous = os.umask(0o077)
@@ -197,10 +234,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         settings = load_config(args.config)
+        # The UI secret is config-file-only, never an agent/provider environment variable.
+        os.environ.pop(_ACCESS_SETTING, None)
         environment = {**os.environ, **settings}
         host, port = bind_address(environment)
         instance = instance_directory(environment)
         hooks = ingress_port(environment, port, isolated=instance is not None)
+        token = private_access_token(settings, instance)
         os.environ.update(settings)
         # Running a script normally puts scripts/, not the checkout root, on sys.path.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -224,7 +264,8 @@ def main(argv=None):
                 raise ConfigurationError("The connector listener requires an explicitly configured supported connector.")
             if args.check:
                 return 0
-            server = make_server(host, port, webapp.app, threaded=True, processes=1)
+            ui = private_ui(webapp.app, token, host, port) if token is not None else webapp.app
+            server = make_server(host, port, ui, threaded=True, processes=1)
             try:
                 with connector_listener(host, hooks, webapp.app, make_server):
                     server.serve_forever()

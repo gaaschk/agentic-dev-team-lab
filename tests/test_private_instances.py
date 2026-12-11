@@ -1,3 +1,4 @@
+from base64 import b64encode
 import importlib.util
 import io
 import json
@@ -41,6 +42,17 @@ class PrivateInstancesTests(unittest.TestCase):
             with self.assertRaisesRegex(serve.ConfigurationError, "no linked entries"):
                 serve.instance_directory({"LAB_INSTANCE_DATA": str(data)})
 
+    def test_ui_secret_is_file_only_and_rejected_without_private_instance(self):
+        key = "LAB_INSTANCE_ACCESS_TOKEN"
+        self.assertIsNone(serve.private_access_token({}, None))
+        for instance, token in ((None, "a" * 43), (Path("/fixture"), "short")):
+            with self.assertRaises(serve.ConfigurationError) as error:
+                serve.private_access_token({key: token}, instance)
+            self.assertNotIn(token, str(error.exception))
+        settings = {key: "b" * 43, "LAB_PORT": "5051"}
+        self.assertEqual(serve.private_access_token(settings, Path("/fixture")), "b" * 43)
+        self.assertNotIn(key, settings)
+
     @unittest.skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_two_loopback_processes_run_concurrently_with_independent_state(self):
         fixture = Path(__file__).with_name("private_instance_server.py")
@@ -50,9 +62,17 @@ class PrivateInstancesTests(unittest.TestCase):
                 sock.bind(("127.0.0.1", 0))
                 return sock.getsockname()[1]
 
-        def request(address, route, payload=None):
+        tokens = {}
+
+        def request(address, route, payload=None, *, token=None, origin=None):
             data = json.dumps(payload).encode() if payload is not None else None
-            req = Request(address + route, data=data, headers={"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            chosen = tokens[address] if token is None else token
+            if chosen:
+                headers["Authorization"] = "Basic " + b64encode(("operator:" + chosen).encode()).decode()
+            if origin:
+                headers["Origin"] = origin
+            req = Request(address + route, data=data, headers=headers)
             try:
                 with urlopen(req, timeout=.5) as reply:
                     return reply.status, reply.read()
@@ -76,7 +96,9 @@ class PrivateInstancesTests(unittest.TestCase):
             root.mkdir(mode=0o700)
             listen = port()
             cfg = home / (tag + ".json")
+            secret = tag * 12
             cfg.write_text(json.dumps({"LAB_INSTANCE_DATA": str(root), "LAB_PORT": str(listen),
+                                       "LAB_INSTANCE_ACCESS_TOKEN": secret,
                                        "SMART_ROUTER_URL": "http://127.0.0.1:1",
                                        "SMART_ROUTER_API_KEY": "fake-fixture-key"}))
             cfg.chmod(0o600)
@@ -85,6 +107,7 @@ class PrivateInstancesTests(unittest.TestCase):
             # Register cleanup before waiting on the service.
             self.addCleanup(stop, process)
             address = f"http://127.0.0.1:{listen}"
+            tokens[address] = secret
             wait_for(lambda: request(address, "/state")[0] == 200)
             return address, root, process
 
@@ -104,7 +127,13 @@ class PrivateInstancesTests(unittest.TestCase):
             try:
                 for address, brief in ((left, "left brief"), (right, "right brief")):
                     payload = {"goal": brief, "workflow": "feature-crews", "autonomous": True}
-                    self.assertEqual(request(address, "/start", payload)[0], 200)
+                    for protected in ("/", "/state", "/history", "/decisions"):
+                        self.assertEqual(request(address, protected, token="")[0], 401)
+                    self.assertEqual(request(address, "/start", payload, token="")[0], 401)
+                    other = right if address == left else left
+                    self.assertEqual(request(address, "/start", payload, token=tokens[other])[0], 401)
+                    self.assertEqual(request(address, "/start", payload, origin=other)[0], 403)
+                    self.assertEqual(request(address, "/start", payload, origin=address)[0], 200)
                     self.assertEqual(request(address, "/start", payload)[0], 409)
 
                 def state(address):
@@ -129,6 +158,7 @@ class PrivateInstancesTests(unittest.TestCase):
                                                     (right, rrun, lrun, "right brief")):
                     wait_for(lambda: state(address)["done"])
                     self.assertEqual(request(address, f"/runs/{other}/download")[0], 404)
+                    self.assertEqual(request(address, f"/runs/{own}/download", token="")[0], 401)
                     status, archive = request(address, f"/runs/{own}/download")
                     self.assertEqual(status, 200)
                     with ZipFile(io.BytesIO(archive)) as bundle:
