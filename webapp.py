@@ -1991,7 +1991,7 @@ async function retryProject(project, button, recover = false) {
       ? ' This replaces the current results; download them first if you want them.'
       : '';
     button.textContent = (recover
-      ? 'Confirm: start a linked recovery with the remaining budget?'
+      ? 'Confirm: each recovery can use up to the original run’s remaining model calls.'
       : 'Confirm: start a new run with these settings?') + resultsAtRisk;
     button.dataset.confirming = '1';
     setTimeout(() => {

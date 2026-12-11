@@ -78,6 +78,21 @@ class RunCheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(CheckpointError, "already has"):
             parent.seed_recovery(child_id, retry_stage=lambda _: False)
 
+    def test_sibling_recoveries_each_have_the_original_remaining_budget(self):
+        parent = RunCheckpoint(self.path, self.run_id, limit=2)
+        key = "a" * 64
+        parent.complete(parent.reserve("build", key), {"files": ["one"]})
+        for _ in range(2):
+            child_id = str(uuid4())
+            self.assertEqual(parent.seed_recovery(child_id, retry_stage=lambda _: False), 1)
+            child = RunCheckpoint(self.path, child_id, limit=2)
+            self.assertEqual(child.completed("build", key), {"files": ["one"]})
+            child.complete(child.reserve("repair", key), {"files": ["two"]})
+            with self.assertRaisesRegex(SystemExit, "budget reached"):
+                child.reserve("extra", key)
+        self.assertTrue(parent.has_budget())
+        self.assertEqual(parent.saved(), 1)
+
     def test_recovery_refuses_corrupt_checkpoint_even_for_excluded_reply(self):
         parent = RunCheckpoint(self.path, self.run_id)
         key = "a" * 64
