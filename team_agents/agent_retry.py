@@ -7,6 +7,10 @@ class RetryableAgentError(SystemExit):
     """A transport or response failure, not a blocker or an approval decision."""
 
 
+class CreditsUnavailable(SystemExit):
+    """The router returned HTTP 402; credit replenishment may still be pending."""
+
+
 class EmptyModelResponse(RetryableAgentError):
     """The provider replied but returned no usable text artifact."""
 

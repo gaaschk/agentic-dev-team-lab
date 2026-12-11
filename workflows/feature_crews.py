@@ -7,18 +7,28 @@ from itertools import count
 import json
 from pathlib import PurePosixPath
 import re
-from time import monotonic
+from time import monotonic, sleep
 import unicodedata
 
 from team_agents.run_checkpoint import digest as checkpoint_digest
 from team_agents.crew_limits import DEFAULT_WORKERS, worker_limit
 from team_agents.crew_metrics import CREW_QUEUE_WAIT
 from team_agents.crew_workspace import CrewWorkspaces
-from team_agents.agent_retry import (EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
+from team_agents.agent_retry import (CreditsUnavailable, EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
                                     TransientTimeout)
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
 from team_agents.model_config import agent_model
 from team_agents.profiles import default_agent, load_profiles
+
+
+CREDIT_RETRY_DELAYS = (30, 60, 120, 240)
+
+
+def _wait_for_credits(seconds, check_stop):
+    # The crew stays busy, but Stop remains responsive throughout the grace period.
+    for _ in range(seconds):
+        check_stop()
+        sleep(1)
 
 
 def obj(**fields):
@@ -415,6 +425,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         transport = {}
         attempt_payload = payload
         corrected = False
+        credit_delays = iter(CREDIT_RETRY_DELAYS)
         try:
             # Timeout recovery and artifact correction are independent, once each.
             # artifact() charges every attempt to the existing run budget.
@@ -424,6 +435,13 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     result, reservation = artifact(role, label, instructions, attempt_payload,
                                                    schema, key, validate, **transport)
                     break
+                except CreditsUnavailable as exc:
+                    delay = next(credit_delays, None)
+                    if delay is None:
+                        raise CreditsUnavailable(
+                            f"{exc}. Credits still unavailable after the top-up grace period.") from None
+                    emit(f"{label}: HTTP 402. Waiting {delay}s for credits before retrying this step.")
+                    _wait_for_credits(delay, check_stop)
                 except TransientTimeout as exc:
                     if transport:
                         raise

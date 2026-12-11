@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from team_agents.agent_retry import (AgentRetry, EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
+from team_agents.agent_retry import (AgentRetry, CreditsUnavailable, EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
 from team_agents.crew_metrics import CREW_QUEUE_WAIT, OBSERVE_CALL, token_count, verified_cost
@@ -126,7 +126,9 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             return answer
     except HTTPError as exc:
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.
-        if exc.code in {504, 522, 524}:
+        if exc.code == 402:
+            error = CreditsUnavailable
+        elif exc.code in {504, 522, 524}:
             error = TransientTimeout
         elif exc.code in {408, 429, 500, 502, 503, 520, 521, 523}:
             error = RetryableAgentError
