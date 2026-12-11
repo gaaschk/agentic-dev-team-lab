@@ -1,4 +1,5 @@
 """Signed connector rehearsal against real local run storage and a disposable Git repo."""
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -8,6 +9,8 @@ import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 from team_agents.project_history import ProjectHistory
@@ -17,6 +20,32 @@ import test_github_tasks as github
 import test_slack_decisions as slack
 import test_stage_repo_branch as git
 from test_webapp import _import_webapp
+
+
+@contextmanager
+def loopback_ingress(app):
+    from werkzeug.serving import make_server
+    from scripts.serve import connector_listener
+
+    servers = []
+
+    def ephemeral(host, _port, app, **options):
+        server = make_server(host, 0, app, **options)
+        servers.append(server)
+        return server
+
+    with connector_listener("127.0.0.1", 5001, app, ephemeral):
+        yield f"http://127.0.0.1:{servers[0].server_port}"
+
+
+def ingress_request(address, route, *, data=None, headers=None):
+    request = Request(address + route, data=data, headers=headers or {})
+    try:
+        with urlopen(request, timeout=3) as response:
+            return response.status, response.read()
+    except HTTPError as exc:
+        with exc:
+            return exc.code, exc.read()
 
 
 @unittest.skipUnless(git.GIT and importlib.util.find_spec("flask"), "Git and Flask required")
@@ -41,49 +70,25 @@ class ConnectorLoopTests(unittest.TestCase):
             github_queue.assert_not_called()
 
     def test_actual_loopback_webhook_listener_keeps_operator_routes_private(self):
-        from urllib.error import HTTPError
-        from urllib.request import Request, urlopen
-        from werkzeug.serving import make_server
-        from scripts.serve import connector_listener
-
         web = _import_webapp()
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {**github.CONFIG, **slack.ENV}, clear=True):
-            root = Path(tmp)
-            history = ProjectHistory(root / "history.sqlite3")
-            servers = []
-
-            def ephemeral(host, _port, app, **opts):
-                server = make_server(host, 0, app, **opts)
-                servers.append(server)
-                return server
-
-            def request(address, route, *, data=None, headers=None):
-                request = Request(address + route, data=data, headers=headers or {})
-                try:
-                    with urlopen(request, timeout=2) as response:
-                        return response.status, response.read()
-                except HTTPError as exc:
-                    with exc:
-                        return exc.code, exc.read()
-
-            with (patch.object(web, "project_history", history),
-                  connector_listener("127.0.0.1", 5001, web.app, ephemeral)):
-                address = f"http://127.0.0.1:{servers[0].server_port}"
+            history = ProjectHistory(Path(tmp) / "history.sqlite3")
+            with patch.object(web, "project_history", history), loopback_ingress(web.app) as address:
                 for path in ("/", "/state", "/history", "/decisions", github.TASKS):
-                    self.assertEqual(request(address, path)[0], 404)
-                    self.assertEqual(request(address, path, data=b"{}")[0], 404)
-                self.assertEqual(request(address, github.WEBHOOK)[0], 404)
-                self.assertEqual(request(address, github.WEBHOOK + "?x=1", data=b"{}")[0], 404)
-                self.assertEqual(request(address, github.WEBHOOK, data=b"{}")[0], 401)
-                self.assertEqual(request(address, slack.CALLBACK, data=b"bad")[0], 401)
+                    self.assertEqual(ingress_request(address, path)[0], 404)
+                    self.assertEqual(ingress_request(address, path, data=b"{}")[0], 404)
+                self.assertEqual(ingress_request(address, github.WEBHOOK)[0], 404)
+                self.assertEqual(ingress_request(address, github.WEBHOOK + "?x=1", data=b"{}")[0], 404)
+                self.assertEqual(ingress_request(address, github.WEBHOOK, data=b"{}")[0], 401)
+                self.assertEqual(ingress_request(address, slack.CALLBACK, data=b"bad")[0], 401)
                 for expected in (True, False):
                     body, headers = github.signed(github.event())
-                    status, response = request(address, github.WEBHOOK, data=body, headers=headers)
+                    status, response = ingress_request(address, github.WEBHOOK, data=body, headers=headers)
                     self.assertEqual(status, 202)
                     self.assertEqual(json.loads(response), {"queued": expected})
                 self.assertEqual(len(web.app.test_client().get(github.TASKS).get_json()["tasks"]), 1)
 
-    def test_issue_question_reply_and_isolated_branch_share_one_run(self):
+    def test_issue_question_reply_and_isolated_branch_share_one_run_after_restart(self):
         web = _import_webapp()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -137,13 +142,13 @@ class ConnectorLoopTests(unittest.TestCase):
                   patch.object(web, "operations_preflight", return_value=None),
                   patch.object(web, "load_public_snapshot", return_value=snapshot),
                   patch.object(web, "run_feature_crews", side_effect=finish_crew_turn),
-                  patch.object(web, "slack_decisions", return_value=bridge),
+                  patch.object(web, "slack_decisions", return_value=bridge) as get_bridge,
                   patch("team_agents.stage_repo_branch._fetch", side_effect=fixture_fetch)):
                 client = web.app.test_client()
-                for expected in (True, False):
+                with loopback_ingress(web.app) as address:
                     body, headers = github.signed(github.event())
-                    self.assertEqual(client.post(github.WEBHOOK, data=body, headers=headers)
-                                     .get_json(), {"queued": expected})
+                    status, response = ingress_request(address, github.WEBHOOK, data=body, headers=headers)
+                    self.assertEqual((status, json.loads(response)), (202, {"queued": True}))
                 self.assertEqual(len(client.get(github.TASKS).get_json()["tasks"]), 1)
                 self.assertEqual(client.post("/start", json={"goal": brief, "workflow": "feature-crews",
                     "repo": {"url": "https://github.com/gaaschk/project", "commit": base,
@@ -155,18 +160,27 @@ class ConnectorLoopTests(unittest.TestCase):
                 self.assertEqual(message["channel"], slack.DM)
                 reference = message["text"].split("/crew-answer ")[1].split()[0]
                 wait_for(lambda: bridge.resolve(reference, slack.DM))
-                wrong, bad_headers = slack.signed(slack_settings, reference, user="UOTHER000", answer=answer)
-                self.assertEqual(client.post(slack.CALLBACK, data=wrong, headers=bad_headers).status_code, 401)
-                self.assertIsNone(history.decisions(run_id)[0]["answer"])
-                body, headers = slack.signed(slack_settings, reference, answer=answer)
-                self.assertIn("Decision saved", client.post(slack.CALLBACK, data=body, headers=headers)
-                              .get_json()["text"])
+                # Clear transient run state and reopen both stores before receiving Slack's answer.
+                web.run_state.clear()
+                web.run_state["io"] = None
+                history = web.project_history = ProjectHistory(root / "history.sqlite3")
+                get_bridge.return_value = SlackDecisions(root / "slack_decisions.sqlite3", slack_settings, api=api)
+                with loopback_ingress(web.app) as address:
+                    status, response = ingress_request(address, github.WEBHOOK, data=body, headers=headers)
+                    self.assertEqual((status, json.loads(response)), (202, {"queued": False}))
+                    wrong, bad_headers = slack.signed(slack_settings, reference, user="UOTHER000", answer=answer)
+                    self.assertEqual(ingress_request(address, slack.CALLBACK, data=wrong, headers=bad_headers)[0], 401)
+                    self.assertIsNone(history.decisions(run_id)[0]["answer"])
+                    body, headers = slack.signed(slack_settings, reference, answer=answer)
+                    status, response = ingress_request(address, slack.CALLBACK, data=body, headers=headers)
+                    self.assertEqual(status, 200)
+                    self.assertIn("Decision saved", json.loads(response)["text"])
+                    status, response = ingress_request(address, slack.CALLBACK, data=body, headers=headers)
+                    self.assertIn("closed or unavailable", json.loads(response)["text"])
                 wait_for(lambda: (client.get("/state").get_json().get("outcome") == "completed"
                                   and history.get(run_id)["status"] == "completed"))
                 self.assertEqual(phases, [run_id, run_id])
                 self.assertEqual(history.decisions(run_id)[0]["answer"], answer)
-                self.assertIn("closed or unavailable", client.post(slack.CALLBACK, data=body, headers=headers)
-                              .get_json()["text"])
                 self.assertIn(b"+Hello / Hola", client.get(f"/runs/{run_id}/patch").data)
                 candidate = web.candidate_store().load(run_id)
                 self.assertEqual(candidate["evidence"]["verdict"], "NOT_RUN")
