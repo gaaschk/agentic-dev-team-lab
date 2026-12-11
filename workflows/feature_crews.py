@@ -10,6 +10,7 @@ import re
 from time import monotonic, sleep
 import unicodedata
 
+from team_agents.candidate_store import candidate_digest
 from team_agents.run_checkpoint import digest as checkpoint_digest
 from team_agents.crew_limits import DEFAULT_WORKERS, worker_limit
 from team_agents.crew_metrics import CREW_QUEUE_WAIT
@@ -1591,9 +1592,11 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             repair_blocked(exc)
             break
         for f in owners:
+            before_repair = proposals[f]["files"]
             proposals[f] = publish(f, repairs[f])
+            changed = candidate_digest(proposals[f]["files"]) != candidate_digest(before_repair)
             for check in failed:
-                if f in check["owners"]:
+                if changed and f in check["owners"]:
                     post(f"qa:{check['name']}", "check", "Integration QA",
                          ", ".join(o for o in ids if o in check["owners"]), check["name"], "revised",
                          f"{f} {_files_revision(proposals[f]['files'])}")
@@ -1669,7 +1672,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                     repair_request(item, s, status, proposals[t]["files"])
             repair_requests = {"repair_requests": {"requests": mine, "owner_answers": replies,
                                                    "requester_rechecks": rechecks}}
-        files = _combine(proposals)
+        revised_files = _combine(proposals)
+        result.update(repair_requests)
+        if candidate_digest(revised_files) == candidate_digest(files):
+            reason = "The owning crews returned unchanged files. Integration QA was not rerun."
+            previous["repair_blocker"] = reason
+            emit(reason)
+            break
+        files = revised_files
         attempt = observe("Integration QA retest" + suffix, files)
         evidence.append(attempt)
         old_progress, new_progress = retained_evidence.get("browser_progress"), attempt.get("browser_progress")
@@ -1684,7 +1694,6 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  ", ".join(f for f in ids if f in check["owners"]), check["name"],
                  {"PASS": "verified", "FAIL": "failed"}.get(retest.get(check["name"]), "not run"),
                  "candidate " + evidence[-1].get("candidate_digest", "")[:12])
-        result.update(repair_requests)
     if retained_evidence is not evidence[-1]:
         emit("Keeping the earlier candidate that got farther in independent browser QA.")
     result.update(implementation_preview={"files": retained_files},
