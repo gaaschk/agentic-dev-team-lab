@@ -31,23 +31,43 @@ def options(argv=None):
     return args
 
 
+def restart_marker(workspace, run_id):
+    """Capture completed calls and the reservation boundary in one snapshot."""
+    database = workspace / "run_checkpoints.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT id, stage, state FROM crew_calls WHERE run_id=? ORDER BY id",
+                          (run_key(run_id),)).fetchall()
+    completed = [row_id for row_id, _, state in rows if state == "done"]
+    if not any(stage == TARGET and state == "done" for _, stage, state in rows):
+        raise ValueError("Cannot interrupt before the Intake reply is saved.")
+    return {"run_id": run_id, "saved": len(completed), "completed_ids": completed,
+            "last_call_id": rows[-1][0]}
+
+
 def verdict(workspace, interruption, state, candidate):
     run_id = state["run_id"]
     key = run_key(run_id)
     database = workspace / "run_checkpoints.sqlite3"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        target_attempts = db.execute("SELECT state FROM crew_calls WHERE run_id=? AND stage=?",
-                                     (key, TARGET)).fetchall()
-        total, = db.execute("SELECT count(*) FROM crew_calls WHERE run_id=?", (key,)).fetchone()
-    reused = (run_id == interruption["run_id"] and target_attempts == [("done",)]
+        rows = db.execute("SELECT id, stage, input_digest, state FROM crew_calls WHERE run_id=?",
+                          (key,)).fetchall()
+    saved_ids = set(interruption.get("completed_ids", ()))
+    boundary = interruption.get("last_call_id", 0)
+    saved = {(stage, input_digest) for row_id, stage, input_digest, status in rows
+             if row_id in saved_ids and row_id <= boundary and status == "done"}
+    replayed = sorted({stage for row_id, stage, input_digest, _ in rows
+                       if row_id > boundary and (stage, input_digest) in saved})
+    reused = (run_id == interruption["run_id"] and len(saved) == interruption["saved"]
+              and any(stage == TARGET for stage, _ in saved) and not replayed
               and any(msg == f"[checkpoint] Reused completed reply: {TARGET}" for msg in state["log"]))
     evidence = candidate["evidence"] if candidate else {}
     passed = bool(reused and state["verification"] == "PASS" and state["outcome"] == "completed"
                   and evidence.get("verdict") == "PASS")
     return {"passed": passed, "run_id": run_id, "resumed_without_replaying_intake": reused,
             "source_commit": (workspace / "source.commit").read_text(encoding="ascii").strip(),
-            "saved_before_restart": interruption["saved"], "intake_attempts": len(target_attempts),
-            "model_calls": total, "browser_verdict": state["verification"], "run_outcome": state["outcome"],
+            "saved_before_restart": interruption["saved"], "replayed_completed_stages": replayed,
+            "intake_attempts": sum(stage == TARGET for _, stage, _, _ in rows),
+            "model_calls": len(rows), "browser_verdict": state["verification"], "run_outcome": state["outcome"],
             "failed_stages": [stage["name"] for stage in state.get("stages", [])
                               if stage["status"] == "failed"][:16],
             "candidate_digest": evidence.get("candidate_digest"), "checks": evidence.get("checks", []),
@@ -99,9 +119,8 @@ def child(workspace, mode, max_calls):
                 def progress(name, status, result):
                     if (name, status) == (TARGET, "done"):
                         io = webapp.run_state["io"]
-                        summary = {"run_id": io.run_id, "saved": webapp.run_checkpoint(io.run_id).verify()}
-                        if summary["saved"] < 1:
-                            raise ValueError("Cannot interrupt without a saved checkpoint.")
+                        webapp.run_checkpoint(io.run_id).verify()
+                        summary = restart_marker(workspace, io.run_id)
                         # The model reply was already committed. Stop only this proof process.
                         marker.write_text(json.dumps(summary), encoding="utf-8")
                         os._exit(RESTART)

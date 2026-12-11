@@ -6,7 +6,7 @@ import unittest
 from uuid import uuid4
 
 from team_agents.run_checkpoint import RunCheckpoint
-from team_agents.verify_loan_pilot import TARGET, early_verdict, options, verdict, worker_environment
+from team_agents.verify_loan_pilot import TARGET, early_verdict, options, restart_marker, verdict, worker_environment
 
 
 class PilotProofTests(unittest.TestCase):
@@ -52,17 +52,24 @@ class PilotProofTests(unittest.TestCase):
             (workspace / "source.commit").write_text("1" * 40 + "\n")
             run_id = str(uuid4())
             cp = RunCheckpoint(workspace / "run_checkpoints.sqlite3", run_id)
+            cp.reserve(TARGET, "1" * 64)  # An earlier retry is not replay.
             cp.complete(cp.reserve(TARGET, "1" * 64), {"files": []})
+            cp.complete(cp.reserve("Funding", "3" * 64), {"files": []})
             post_restart = {"run_id": run_id, "verification": "PASS", "outcome": "completed",
                             "log": [f"[checkpoint] Reused completed reply: {TARGET}"]}
-            marker = {"run_id": run_id, "saved": 1}
+            marker = restart_marker(workspace, run_id)
             candidate = {"evidence": {"verdict": "PASS", "candidate_digest": "2" * 64}}
             good = verdict(workspace, marker, post_restart, candidate)
             self.assertTrue(good["passed"])
-            self.assertEqual(good["model_calls"], 1)
+            self.assertEqual(good["model_calls"], 3)
+            self.assertEqual(good["intake_attempts"], 2)
             self.assertEqual(good["source_commit"], "1" * 40)
             self.assertFalse(verdict(workspace, marker, {**post_restart, "log": []}, candidate)["passed"])
             self.assertFalse(verdict(workspace, marker, post_restart, None)["passed"])
             self.assertFalse(verdict(workspace, {**marker, "run_id": str(uuid4())}, post_restart, candidate)["passed"])
-            cp.reserve(TARGET, "1" * 64)
-            self.assertFalse(verdict(workspace, marker, post_restart, candidate)["passed"])
+            cp.reserve("Funding", "4" * 64)  # A changed input is legitimate work.
+            self.assertTrue(verdict(workspace, marker, post_restart, candidate)["passed"])
+            cp.reserve("Funding", "3" * 64)
+            bad = verdict(workspace, marker, post_restart, candidate)
+            self.assertFalse(bad["passed"])
+            self.assertEqual(bad["replayed_completed_stages"], ["Funding"])
