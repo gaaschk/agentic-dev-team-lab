@@ -784,6 +784,97 @@ class WebResumeTests(TestCase):
             self.assertEqual(client.post("/decisions/answer", json={
                 "run_id": run_id, "question_id": "a" * 64, "answer": "Local"}).status_code, 409)
 
+    def test_recovery_creates_a_child_and_reruns_only_qa_and_repairs(self):
+        web = _import_webapp()
+        before, after = LoanModel(), LoanModel()
+        recovering = False
+        qa_calls = []
+
+        def approve(client, previous=None):
+            gate = self.wait(client, lambda s: s["pending_kind"] == "approval"
+                             and s["pending_id"] != previous)
+            response = client.post("/answer", json={"run_id": gate["run_id"],
+                                   "prompt_id": gate["pending_id"], "value": "y"})
+            self.assertEqual(response.status_code, 200, response.get_json())
+            return gate["pending_id"]
+
+        class FixtureSuite(web.IntegrationSuite):
+            def run(self, files, *, check_stop):
+                check_stop()
+                qa_calls.append(recovering)
+                passed = recovering and any("def submit_application" in f["content"] for f in files)
+                return {"verdict": "PASS" if passed else "CHANGES_REQUIRED",
+                        "candidate_digest": web.candidate_digest(files), "suite_digest": self.digest,
+                        "checks": [{"name": "Fixture lifecycle", "owners": ["cli"],
+                                    "status": "PASS" if passed else "FAIL",
+                                    "reason": "Submit interface unavailable."}]}
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "operations_preflight", return_value=None),
+              patch.object(web, "select_suite", return_value=FixtureSuite(LOAN_CHECKS))):
+            client = web.app.test_client()
+            with patch.object(web, "ask_role", side_effect=before):
+                response = client.post("/start", json={"workflow": "feature-crews", "goal": LOAN_BRIEF,
+                    "autonomous": False, "integration_checks": LOAN_CHECKS})
+                self.assertEqual(response.status_code, 200, response.get_json())
+                first = approve(client)
+                approve(client, first)
+                failed = self.wait(client, lambda s: s["done"])
+            parent = failed["run_id"]
+            self.assertEqual(failed["outcome"], "failed")
+            original = web.candidate_store().load(parent)
+            self.assertEqual(original["evidence"]["verdict"], "CHANGES_REQUIRED")
+            listed = client.get("/history").get_json()["projects"][0]
+            self.assertTrue(listed["recoverable"])
+            self.assertFalse(listed["resumable"])
+            self.assertEqual(client.post("/resume", json={"run_id": parent}).status_code, 409)
+            self.assertIn("Recover from saved work", client.get("/").get_data(as_text=True))
+
+            recovering = True
+            with patch.object(web, "ask_role", side_effect=after):
+                response = client.post("/recover", json={"run_id": parent})
+                self.assertEqual(response.status_code, 200, response.get_json())
+                pending = self.wait(client, lambda s: s["pending_kind"] == "approval")
+                self.assertNotEqual(pending["run_id"], parent)
+                self.assertIn("feature backlog", pending["pending_prompt"])
+                self.assertEqual(after.calls, [])
+                stale = client.post("/answer", json={"run_id": parent,
+                                    "prompt_id": pending["pending_id"], "value": "y"})
+                self.assertEqual(stale.status_code, 409)
+                first = approve(client)
+                approve(client, first)
+                child = self.wait(client, lambda s: s["done"])
+            self.assertEqual((child["outcome"], child["verification"]), ("completed", "PASS"))
+            self.assertNotEqual(child["run_id"], parent)
+            self.assertFalse(child["resumed"])
+            self.assertEqual(web.project_history.get(child["run_id"])["parent_id"], parent)
+            self.assertEqual(web.project_history.get(parent)["status"], "failed")
+            self.assertEqual(web.candidate_store().load(parent), original)
+            self.assertEqual(after.calls, ["cli: integration repair", PEER_ANSWER, PEER_RECHECK])
+            self.assertEqual(qa_calls, [False, False, True, True])
+            self.assertNotIn("[checkpoint] Reused the earlier approval", "\n".join(child["log"]))
+
+    def test_recovery_refuses_a_parent_with_inbox_decisions(self):
+        web = _import_webapp()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(web, "project_history", ProjectHistory(Path(tmp) / "history.db")),
+              patch.object(web, "run_state", {"io": None}),
+              patch.object(web, "start_run") as start):
+            parent = web.project_history.start("Unchanged brief", "", workflow="feature-crews")
+            web.project_history.ask_decision(parent, "a" * 64,
+                {"issues": {"blocked": ["Local or remote?"]}, "blocked_features": ["blocked"]})
+            web.project_history.update(parent, "failed")
+            files = [{"path": "app.py", "content": "fixture"}]
+            web.candidate_store().save(parent, files, {"verdict": "NOT_RUN",
+                "candidate_digest": web.candidate_digest(files)})
+            source = web.run_checkpoint(parent)
+            source.complete(source.reserve("build", "a" * 64), {"saved": True})
+            response = web.app.test_client().post("/recover", json={"run_id": parent})
+            self.assertEqual(response.status_code, 409)
+            start.assert_not_called()
+
     def test_resume_endpoint_validates_and_passes_an_optional_decision(self):
         web = _import_webapp()
         with (tempfile.TemporaryDirectory() as tmp,
