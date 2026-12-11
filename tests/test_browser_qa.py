@@ -171,6 +171,9 @@ class BrowserGateTests(TestCase):
     def test_browser_repair_stops_when_observation_does_not_advance(self):
         self.simulate(True, repair_ranks=[11, 11, 24], expected_qa="CHANGES_REQUIRED")
 
+    def test_browser_retains_best_exact_candidate_after_regression(self):
+        self.simulate(True, repair_ranks=[47, 71, 0], expected_qa="CHANGES_REQUIRED")
+
     def test_trusted_restart_markers_increase_repair_progress(self):
         from workflows.browser_qa import STEPS
         observations = [
@@ -496,8 +499,16 @@ class BrowserGateTests(TestCase):
                     self.assertIn(("Integration QA retest", "failed"), timeline)
                     if expected_qa == "PASS":
                         self.assertIn(("Integration QA retest 2", "done"), timeline)
-                    self.assertEqual(runner.call_count, 3 if expected_qa == "PASS" else 2)
-                    self.assertEqual("web: integration repair 2" in events, expected_qa == "PASS")
+                    second_repair = expected_qa == "PASS" or repair_ranks[1] > repair_ranks[0]
+                    self.assertEqual(runner.call_count, 3 if second_repair else 2)
+                    self.assertEqual("web: integration repair 2" in events, second_repair)
+                    if expected_qa != "PASS":
+                        evaluated = repair_ranks[:runner.call_count]
+                        best = evaluated.index(max(evaluated))
+                        self.assertEqual(result["retained_evidence"]["browser_progress"], max(evaluated))
+                        self.assertEqual(result["implementation_preview"]["files"],
+                                         runner.call_args_list[best].args[0])
+                        self.assertEqual(len(result["integration_evidence"]), runner.call_count)
                 if use_browser:
                     self.assertEqual(result["integration_evidence"][-1]["checks"][0]["status"], "PASS")
                 if not replay:

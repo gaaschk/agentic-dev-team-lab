@@ -830,7 +830,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                 progress("Combined implementation preview", "done",
                          {"verification": result["verification"], **result["implementation_preview"]})
                 files = result["implementation_preview"]["files"]
-                evidence = (result.get("integration_evidence") or [{
+                evidence = result.get("retained_evidence") or (result.get("integration_evidence") or [{
                     "verdict": "NOT_RUN", "candidate_digest": candidate_digest(files), "checks": [],
                     "reason": "No host integration suite was supplied."}])[-1]
                 evidence = {**evidence, "workflow": workflow,

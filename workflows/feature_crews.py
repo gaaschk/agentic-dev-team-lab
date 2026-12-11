@@ -1507,6 +1507,7 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         return evidence
 
     evidence = [observe("Integration QA", files)]
+    retained_files, retained_evidence = files, evidence[0]
     max_repairs = min(3, getattr(type(integration), "progress_repair_rounds", 1))
     for repair_round in range(1, max_repairs + 1):
         previous = evidence[-1]
@@ -1547,6 +1548,8 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             return call(
                 crews[f]["builder"], f"{f}: integration repair{suffix}",
                 "Use the failing host observations to repair only your feature's files. "
+                "Make the smallest change that addresses the reported failure. Preserve startup, "
+                "access rules, and unrelated behavior unless the evidence specifically requires changing them. "
                 "Return every original file path with its final content. Do not change paths or checks. "
                 "If passing also needs a concrete change in files another crew owns, do not edit them: "
                 "put that crew's feature ID and the exact change in requests. Keep requests empty otherwise.",
@@ -1644,8 +1647,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
             repair_requests = {"repair_requests": {"requests": mine, "owner_answers": replies,
                                                    "requester_rechecks": rechecks}}
         files = _combine(proposals)
-        evidence.append(observe("Integration QA retest" + suffix, files))
-        retest = {c["name"]: c["status"] for c in evidence[-1]["checks"]}
+        attempt = observe("Integration QA retest" + suffix, files)
+        evidence.append(attempt)
+        old_progress, new_progress = retained_evidence.get("browser_progress"), attempt.get("browser_progress")
+        if attempt["verdict"] == "PASS" or type(old_progress) is not int or (
+                attempt["verdict"] == "CHANGES_REQUIRED" and type(new_progress) is int
+                and new_progress > old_progress):
+            retained_files, retained_evidence = files, attempt
+        retest = {c["name"]: c["status"] for c in attempt["checks"]}
         for check in failed:
             # Only fresh host QA of the exact combined candidate closes a check.
             post(f"qa:{check['name']}", "check", "Integration QA",
@@ -1653,6 +1662,9 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                  {"PASS": "verified", "FAIL": "failed"}.get(retest.get(check["name"]), "not run"),
                  "candidate " + evidence[-1].get("candidate_digest", "")[:12])
         result.update(repair_requests)
-    result.update(implementation_preview={"files": files},
-                  verification=evidence[-1]["verdict"], integration_evidence=evidence)
+    if retained_evidence is not evidence[-1]:
+        emit("Keeping the earlier candidate that got farther in independent browser QA.")
+    result.update(implementation_preview={"files": retained_files},
+                  verification=retained_evidence["verdict"], integration_evidence=evidence,
+                  retained_evidence=retained_evidence)
     return result
