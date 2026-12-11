@@ -128,6 +128,46 @@ def _unbound_session_line(text):
                  and scope.lookup("session").is_global() and scope.lookup("session").is_referenced()), None)
 
 
+def _uncommitted_bootstrap_line(source):
+    """Recognize the demo's legacy shared connection, seed, and nested BEGIN pattern."""
+    connected, seeded = set(), {}
+    for statement in source.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+            if isinstance(target, ast.Name):
+                connected.discard(target.id)
+                seeded.pop(target.id, None)
+                if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                        and isinstance(value.func.value, ast.Name) and value.func.value.id == "sqlite3"
+                        and value.func.attr == "connect" and len(value.args) == 1
+                        and all(k.arg in {"check_same_thread", "timeout"} for k in value.keywords)):
+                    connected.add(target.id)
+        if isinstance(statement, (ast.With, ast.Try, ast.TryStar, ast.If, ast.For, ast.While, ast.Match)):
+            # A structured checkout may manage transactions itself; don't guess.
+            names = {node.id for node in ast.walk(statement) if isinstance(node, ast.Name)}
+            connected.difference_update(names)
+            for name in names:
+                seeded.pop(name, None)
+        if not isinstance(statement, ast.Expr) or not isinstance(call := statement.value, ast.Call):
+            continue
+        if not isinstance(fn := call.func, ast.Attribute) or not isinstance(fn.value, ast.Name):
+            continue
+        receiver = fn.value.id
+        if (receiver == "intake" and fn.attr == "seed_initial_draft" and len(call.args) == 1
+                and isinstance(db := call.args[0], ast.Name) and db.id in connected):
+            seeded[db.id] = statement.lineno
+        elif fn.attr in {"commit", "rollback", "close"}:
+            seeded.pop(receiver, None)
+    for node in ast.walk(source):
+        if (isinstance(node, ast.Call) and isinstance(fn := node.func, ast.Attribute)
+                and isinstance(fn.value, ast.Name) and fn.value.id in seeded and fn.attr == "execute"
+                and node.args and isinstance(sql := node.args[0], ast.Constant) and isinstance(sql.value, str)
+                and sql.value.strip().upper().rstrip(";") in {"BEGIN", "BEGIN TRANSACTION", "BEGIN IMMEDIATE",
+                                                              "BEGIN EXCLUSIVE", "BEGIN DEFERRED"}):
+            return seeded[fn.value.id]
+    return None
+
+
 def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "web")):
     """Confirm pinned structural contracts without importing candidate code."""
     by_path = {f["path"]: f["content"] for f in files}
@@ -163,6 +203,11 @@ def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "we
                            "reason": (f"app.py scope at line {line} reads session without a Python binding. "
                                       "Get the authenticated server-side session in that scope or pass it explicitly "
                                       "from the request handler. Do not change role or access checks.")})
+        if owner == "web" and source is not None and (line := _uncommitted_bootstrap_line(source)) is not None:
+            checks.append({"name": "web startup transaction", "owners": ["web"], "status": "FAIL",
+                           "reason": (f"app.py seeds the draft at line {line} on a shared connection, then starts "
+                                      "an explicit BEGIN on that connection. Commit startup schema and seed writes "
+                                      "before serving requests. Keep peer modules and login behavior unchanged.")})
     return checks
 
 
@@ -220,7 +265,7 @@ class LoanBrowserSuite:
     )
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
-    delivery_contract_revision = "fictional-loan-shared-sqlite-v3"
+    delivery_contract_revision = "fictional-loan-shared-sqlite-v4"
 
     def delivery_issues(self, owner, files):
         if owner not in self.owners:
@@ -262,7 +307,7 @@ class LoanBrowserSuite:
     def _run(self, files, *, replacement=None, check_stop):
         identifiers = {
             "candidate_digest": candidate_digest(files),
-            "suite_digest": hashlib.sha256(b"loan-browser-v2\0" + CHECKER.read_bytes()).hexdigest(),
+            "suite_digest": hashlib.sha256(b"loan-browser-v3\0" + CHECKER.read_bytes()).hexdigest(),
         }
 
         def evidence(status, reason, owners=None, progress=0):

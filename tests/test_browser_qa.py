@@ -35,6 +35,21 @@ class BrowserGateTests(TestCase):
                       "def render(session):\n    def inner():\n        return session\n"):
             self.assertEqual(suite.delivery_issues("web", [{"path": "app.py", "content": fixed}]), [])
 
+    def test_shared_connection_must_commit_before_an_explicit_begin(self):
+        suite = LoanBrowserSuite()
+        bootstrap = "db = sqlite3.connect(path, check_same_thread=False)\nintake.seed_initial_draft(db)\n"
+        handler = "def post():\n    db.execute('BEGIN')\nif __name__ == '__main__':\n    serve()\n"
+        files = [f for f in FILES if f["path"] != "app.py"]
+        with patch("workflows.browser_qa._docker") as docker:
+            result = suite.run(files + [{"path": "app.py", "content": bootstrap + handler}])
+            docker.assert_not_called()
+        self.assertEqual(result["checks"][0]["name"], "web startup transaction")
+        self.assertEqual(result["checks"][0]["owners"], ["web"])
+        for boot in (bootstrap + "db.commit()\n",
+                     bootstrap.replace("check_same_thread=False", "isolation_level=None"),
+                     "with sqlite3.connect(path) as db:\n    intake.seed_initial_draft(db)\n"):
+            self.assertEqual(suite.delivery_issues("web", [{"path": "app.py", "content": boot + handler}]), [])
+
     def test_missing_runtime_is_not_a_pass(self):
         suite = select_suite("loan-browser-pilot", None)
         with patch("workflows.browser_qa._docker", return_value=(1, "")):
