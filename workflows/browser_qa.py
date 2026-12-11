@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import symtable
 import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -107,6 +108,26 @@ _ESCAPED_FORM_ATTR = re.compile(
     r"""(?:name|id|method|action|value|type)\s*=\s*\\["']""", re.IGNORECASE)
 
 
+def _unbound_session_line(text):
+    """Find a session reference with no Python binding without importing the demo."""
+    try:
+        table = symtable.symtable(text, "app.py", "exec")
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    scopes = list(table.get_children())
+    pending = list(scopes)
+    while pending:
+        children = pending.pop().get_children()
+        scopes.extend(children)
+        pending.extend(children)
+    bindings = [scope.lookup("session") for scope in (table, *scopes) if "session" in scope.get_identifiers()]
+    if any(symbol.is_global() and (symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace())
+           for symbol in bindings):
+        return None
+    return next((scope.get_lineno() for scope in scopes if "session" in scope.get_identifiers()
+                 and scope.lookup("session").is_global() and scope.lookup("session").is_referenced()), None)
+
+
 def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "web")):
     """Confirm pinned structural contracts without importing candidate code."""
     by_path = {f["path"]: f["content"] for f in files}
@@ -137,6 +158,11 @@ def _schema_contract_checks(files, owners=("intake", "funding", "servicing", "we
                            "reason": ("app.py emits literal backslashes before HTML attribute quotes. "
                                       'Use ordinary HTML such as <select name="role"> in the response, '
                                       "with no literal backslashes. Fix the Web markup only.")})
+        if owner == "web" and source is not None and (line := _unbound_session_line(by_path[path])) is not None:
+            checks.append({"name": "web session binding", "owners": ["web"], "status": "FAIL",
+                           "reason": (f"app.py scope at line {line} reads session without a Python binding. "
+                                      "Get the authenticated server-side session in that scope or pass it explicitly "
+                                      "from the request handler. Do not change role or access checks.")})
     return checks
 
 
@@ -194,7 +220,7 @@ class LoanBrowserSuite:
     )
     required_artifacts = {"web": ("app.py",), "intake": ("intake.py",),
                           "funding": ("funding.py",), "servicing": ("servicing.py",)}
-    delivery_contract_revision = "fictional-loan-shared-sqlite-v2"
+    delivery_contract_revision = "fictional-loan-shared-sqlite-v3"
 
     def delivery_issues(self, owner, files):
         if owner not in self.owners:
@@ -236,7 +262,7 @@ class LoanBrowserSuite:
     def _run(self, files, *, replacement=None, check_stop):
         identifiers = {
             "candidate_digest": candidate_digest(files),
-            "suite_digest": hashlib.sha256(b"loan-browser-v1\0" + CHECKER.read_bytes()).hexdigest(),
+            "suite_digest": hashlib.sha256(b"loan-browser-v2\0" + CHECKER.read_bytes()).hexdigest(),
         }
 
         def evidence(status, reason, owners=None, progress=0):
