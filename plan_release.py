@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from team_agents.agent_retry import (AgentRetry, LocalInferenceTimeout, RetryableAgentError,
+from team_agents.agent_retry import (AgentRetry, EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
 from team_agents.crew_metrics import CREW_QUEUE_WAIT, OBSERVE_CALL, token_count, verified_cost
@@ -119,8 +119,8 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
                 raise SystemExit(diagnostic("router did not echo the request ID"))
             data = json.load(response)
             answer = data["choices"][0]["message"].get("content")
-            if not isinstance(answer, str):
-                raise RetryableAgentError(diagnostic("router returned no text content", response.headers))
+            if not isinstance(answer, str) or not answer.strip():
+                raise EmptyModelResponse(diagnostic("router returned no text content", response.headers))
             print(diagnostic("response received", response.headers, old_router_success=True,
                              usage=data.get("usage")), file=sys.stderr)
             return answer

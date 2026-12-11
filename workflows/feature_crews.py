@@ -14,7 +14,8 @@ from team_agents.run_checkpoint import digest as checkpoint_digest
 from team_agents.crew_limits import DEFAULT_WORKERS, worker_limit
 from team_agents.crew_metrics import CREW_QUEUE_WAIT
 from team_agents.crew_workspace import CrewWorkspaces
-from team_agents.agent_retry import LocalInferenceTimeout, RetryableAgentError, TransientTimeout
+from team_agents.agent_retry import (EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
+                                    TransientTimeout)
 from team_agents.implementer_agent import FILE_FORMAT, parse_files
 from team_agents.model_config import agent_model
 from team_agents.profiles import default_agent, load_profiles
@@ -438,12 +439,14 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
                         # longer local HTTP read timeout.
                         emit(f"{observation} Retrying this agent once after a router or connection timeout.")
                         transport["timeout"] = MODEL_TIMEOUT_SECONDS
-                except InvalidArtifact as exc:
+                except (EmptyModelResponse, InvalidArtifact) as exc:
                     if corrected:
                         raise
                     check_stop()
+                    issue = ("The previous response contained no text. Return the requested artifact."
+                             if isinstance(exc, EmptyModelResponse) else str(exc))
                     emit(f"{label}: {exc} Asking this agent to correct it once.")
-                    attempt_payload = {**payload, "prior_validation_error": str(exc)}
+                    attempt_payload = {**payload, "prior_validation_error": issue}
                     corrected = True
             check_stop()
             if checkpoint:
