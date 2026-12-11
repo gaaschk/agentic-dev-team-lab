@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -89,7 +90,14 @@ class ConnectorLoopTests(unittest.TestCase):
                 self.assertEqual(len(web.app.test_client().get(github.TASKS).get_json()["tasks"]), 1)
 
     def test_issue_question_reply_and_isolated_branch_share_one_run_after_restart(self):
+        self.rehearse_connector_loop()
+
+    def test_early_slack_reply_resumes_when_unrelated_work_reaches_checkpoint(self):
+        self.rehearse_connector_loop(early_reply=True)
+
+    def rehearse_connector_loop(self, *, early_reply=False):
         web = _import_webapp()
+        crew_ready_to_park = Event()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, base = git.StageBranchTests().fixture(root)
@@ -123,9 +131,16 @@ class ConnectorLoopTests(unittest.TestCase):
                     reservation = checkpoint.reserve("prepare", digest)
                     checkpoint.complete(reservation, {"note": "prepared"})
                     ask_operator({"greeting": ["Which language should the greeting use?"]}, ["greeting"])
+                    if early_reply:
+                        if not crew_ready_to_park.wait(8):
+                            raise RuntimeError("The test did not release unrelated crew work.")
+                        side_task = checkpoint.reserve("unaffected-work", "b" * 64)
+                        checkpoint.complete(side_task, {"note": "finished"})
                     raise web.WaitingForDecision()
                 self.assertEqual(reconciliation_note, answer)
                 self.assertEqual(checkpoint.completed("prepare", digest), {"note": "prepared"})
+                if early_reply:
+                    self.assertEqual(checkpoint.completed("unaffected-work", "b" * 64), {"note": "finished"})
                 return {"verification": "NOT_RUN", "implementation_preview": {"files": files},
                         "integration_evidence": []}
 
@@ -153,18 +168,20 @@ class ConnectorLoopTests(unittest.TestCase):
                 self.assertEqual(client.post("/start", json={"goal": brief, "workflow": "feature-crews",
                     "repo": {"url": "https://github.com/gaaschk/project", "commit": base,
                              "paths": ["note.txt"], "issue_number": 42}}).status_code, 200)
-                state = wait_for(lambda: (data if (data := client.get("/state").get_json()).get("done")
-                                          and data["outcome"] == "waiting" else None))
-                run_id = state["run_id"]
                 message = wait_for(lambda: api.call_args.args[2] if api.call_count == 3 else None)
                 self.assertEqual(message["channel"], slack.DM)
                 reference = message["text"].split("/crew-answer ")[1].split()[0]
-                wait_for(lambda: bridge.resolve(reference, slack.DM))
-                # Clear transient run state and reopen both stores before receiving Slack's answer.
-                web.run_state.clear()
-                web.run_state["io"] = None
-                history = web.project_history = ProjectHistory(root / "history.sqlite3")
-                get_bridge.return_value = SlackDecisions(root / "slack_decisions.sqlite3", slack_settings, api=api)
+                run_id, _ = wait_for(lambda: bridge.resolve(reference, slack.DM))
+                if early_reply:
+                    self.assertEqual(history.get(run_id)["status"], "running")
+                else:
+                    wait_for(lambda: (data if (data := client.get("/state").get_json()).get("done")
+                                      and data["outcome"] == "waiting" else None))
+                    # Reopen durable state before the Slack reply as a fresh server would.
+                    web.run_state.clear()
+                    web.run_state["io"] = None
+                    history = web.project_history = ProjectHistory(root / "history.sqlite3")
+                    get_bridge.return_value = SlackDecisions(root / "slack_decisions.sqlite3", slack_settings, api=api)
                 with loopback_ingress(web.app) as address:
                     status, response = ingress_request(address, github.WEBHOOK, data=body, headers=headers)
                     self.assertEqual((status, json.loads(response)), (202, {"queued": False}))
@@ -175,6 +192,12 @@ class ConnectorLoopTests(unittest.TestCase):
                     status, response = ingress_request(address, slack.CALLBACK, data=body, headers=headers)
                     self.assertEqual(status, 200)
                     self.assertIn("Decision saved", json.loads(response)["text"])
+                    self.assertIn("select Continue", json.loads(response)["text"])
+                    if early_reply:
+                        self.assertEqual(history.get(run_id)["status"], "running")
+                        self.assertEqual(history.decisions(run_id)[0]["answer"], answer)
+                        self.assertEqual(phases, [run_id])
+                        crew_ready_to_park.set()
                     status, response = ingress_request(address, slack.CALLBACK, data=body, headers=headers)
                     self.assertIn("closed or unavailable", json.loads(response)["text"])
                 wait_for(lambda: (client.get("/state").get_json().get("outcome") == "completed"

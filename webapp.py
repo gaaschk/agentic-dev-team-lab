@@ -2597,7 +2597,8 @@ def slack_answer():
             pass  # Answer is durable; the Decision Inbox still offers Continue.
 
     threading.Thread(target=continue_in_background, daemon=True).start()
-    return jsonify(response_type="ephemeral", text="Decision saved. Unrelated work can continue.")
+    return jsonify(response_type="ephemeral", text="Decision saved in the Dev Team Inbox. "
+                   "If the run does not resume, open the Inbox and select Continue.")
 
 
 @app.get("/decisions")
