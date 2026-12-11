@@ -1271,17 +1271,31 @@ def run(goal, *, decide, approve, emit=print, roster=None, integration=None,
         review = verify_design()
         if not review["usable"]:
             post_design("open", review["reason"])
+        seen_findings = set()
+        # Give a changed design one more pass when it exposes a different blocker.
+        # Repeating a finding or proposing the same design is not progress.
+        for attempt in range(2):
+            if review["usable"]:
+                break
+            finding = " ".join(review["reason"].casefold().split())
+            if not finding or finding in seen_findings:
+                break
+            seen_findings.add(finding)
             previous = agreed[owner]
+            label_suffix = "" if attempt == 0 else " 2"
             repair = call(
-                crews[owner]["lead"], f"{owner}: repair acceptance contract",
+                crews[owner]["lead"], f"{owner}: repair acceptance contract{label_suffix}",
                 "Correct your feature's interface and plan to satisfy the exact requirement. "
+                "Replace any contradicted sentence rather than adding an exception alongside it. "
+                "Confirm that the interface and plan agree, especially on who can read or mutate. "
                 "Preserve other constraints, permissions, integration boundaries and crew ownership.",
                 {"requirement": requirement, "missing": review["reason"], "design": previous,
                  "original_brief": goal}, PROPOSAL)
-            if revise(owner, previous, repair):
-                agreed[owner] = {**previous, **repair}
-                post_design("revised", requirement)
-                review = verify_design()
+            if not revise(owner, previous, repair):
+                break
+            agreed[owner] = {**previous, **repair}
+            post_design("revised", requirement)
+            review = verify_design()
         if review["usable"]:
             post_design("verified", requirement)
         else:

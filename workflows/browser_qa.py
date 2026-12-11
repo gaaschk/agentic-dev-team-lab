@@ -184,7 +184,8 @@ class LoanBrowserSuite:
                  "authoritative release record, or None before release; servicing must use that read."),)
     design_contracts = (
         ("web", "Avery can submit only her own draft using a server-side borrower session. "
-                "Approval, release, and payment are staff-only. Do not let a staff-only mutation "
+                "The other borrower cannot view or mutate Avery’s application (403 or 404), "
+                "and staff can view it. Approval, release, and payment are staff-only. Do not let a staff-only mutation "
                 "rule disable borrower submission. The web crew owns the app.py bootstrap and "
                 "routes, using the peer operations for changes to persisted loan state. "
                 "Read status from the third field of intake.get_application(db, id). Render one visible "
