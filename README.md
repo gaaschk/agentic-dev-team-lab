@@ -1039,8 +1039,10 @@ This does not call a model provider or prove a fresh model-generated build.
 PYTHONPATH=tests python -B -m unittest test_connector_loop
 ```
 
-A signed issue is queued once, an independently entered brief starts a pinned
-project, and a signed reply from the configured owner resumes the same run.
+A signed issue arrives at the dedicated loopback listener and is queued once.
+An independently entered brief starts a pinned project. The test reopens the
+Inbox and Slack stores, clears transient run state, and verifies that a signed
+reply through the listener resumes the same run without repeating finished work.
 The fixture produces a draft patch and a real local Git branch based on the
 pinned revision. This uses test credentials, a fake Slack transport and a local
 Git fetch; it sends no messages, writes no remote branch and does not connect a
