@@ -53,6 +53,18 @@ class PrivateInstancesTests(unittest.TestCase):
         self.assertEqual(serve.private_access_token(settings, Path("/fixture")), "b" * 43)
         self.assertNotIn(key, settings)
 
+    def test_malformed_authorization_does_not_reach_staging_app(self):
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+
+        def unexpected(environ, start_response):
+            self.fail("An unauthenticated request reached the staging application.")
+
+        client = Client(serve.private_ui(unexpected, "a" * 43, "127.0.0.1", 5051), Response)
+        for value in ("Basic non-ASCII-ä", "Basic " + "a" * 513, "Bearer token"):
+            self.assertEqual(client.get("/", base_url="http://127.0.0.1:5051",
+                                        headers={"Authorization": value}).status_code, 401)
+
     @unittest.skipUnless(importlib.util.find_spec("flask"), "Flask not installed")
     def test_two_loopback_processes_run_concurrently_with_independent_state(self):
         fixture = Path(__file__).with_name("private_instance_server.py")

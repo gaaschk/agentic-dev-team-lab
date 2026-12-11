@@ -186,7 +186,7 @@ def private_ui(app, token, host, port):
             return Response("This private instance accepts only its loopback origin.", status=403,
                             headers={"Cache-Control": "no-store"})(environ, start_response)
         header = environ.pop("HTTP_AUTHORIZATION", "")
-        auth = Authorization.from_header(header) if len(header) <= 512 else None
+        auth = Authorization.from_header(header) if len(header) <= 512 and header.isascii() else None
         if (auth is None or auth.type != "basic" or auth.username != "operator"
                 or not hmac.compare_digest((auth.password or "").encode("utf-8"), secret)):
             return Response("Private staging credentials required.", status=401, headers={
