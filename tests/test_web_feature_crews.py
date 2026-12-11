@@ -790,6 +790,14 @@ class WebResumeTests(TestCase):
         recovering = False
         qa_calls = []
 
+        def approve(client, previous=None):
+            gate = self.wait(client, lambda s: s["pending_kind"] == "approval"
+                             and s["pending_id"] != previous)
+            response = client.post("/answer", json={"run_id": gate["run_id"],
+                                   "prompt_id": gate["pending_id"], "value": "y"})
+            self.assertEqual(response.status_code, 200, response.get_json())
+            return gate["pending_id"]
+
         class FixtureSuite(web.IntegrationSuite):
             def run(self, files, *, check_stop):
                 check_stop()
@@ -809,8 +817,10 @@ class WebResumeTests(TestCase):
             client = web.app.test_client()
             with patch.object(web, "ask_role", side_effect=before):
                 response = client.post("/start", json={"workflow": "feature-crews", "goal": LOAN_BRIEF,
-                    "autonomous": True, "integration_checks": LOAN_CHECKS})
+                    "autonomous": False, "integration_checks": LOAN_CHECKS})
                 self.assertEqual(response.status_code, 200, response.get_json())
+                first = approve(client)
+                approve(client, first)
                 failed = self.wait(client, lambda s: s["done"])
             parent = failed["run_id"]
             self.assertEqual(failed["outcome"], "failed")
@@ -826,6 +836,15 @@ class WebResumeTests(TestCase):
             with patch.object(web, "ask_role", side_effect=after):
                 response = client.post("/recover", json={"run_id": parent})
                 self.assertEqual(response.status_code, 200, response.get_json())
+                pending = self.wait(client, lambda s: s["pending_kind"] == "approval")
+                self.assertNotEqual(pending["run_id"], parent)
+                self.assertIn("feature backlog", pending["pending_prompt"])
+                self.assertEqual(after.calls, [])
+                stale = client.post("/answer", json={"run_id": parent,
+                                    "prompt_id": pending["pending_id"], "value": "y"})
+                self.assertEqual(stale.status_code, 409)
+                first = approve(client)
+                approve(client, first)
                 child = self.wait(client, lambda s: s["done"])
             self.assertEqual((child["outcome"], child["verification"]), ("completed", "PASS"))
             self.assertNotEqual(child["run_id"], parent)
