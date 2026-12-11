@@ -114,6 +114,12 @@ def load_public_snapshot(url, commit, paths, *, get=_get):
     return {"repository": repository, "commit": commit, "files": files}
 
 
+def _git_lines(text):
+    # Git delimits lines on LF, not on Python's additional Unicode line breaks.
+    *complete, tail = text.split("\n")
+    return [line + "\n" for line in complete] + ([tail] if tail else [])
+
+
 def draft_patch(snapshot, revisions):
     """Make a textual proposal; no worktree writes or claims that QA ran."""
     original = {file["path"]: file["content"] for file in snapshot["files"]}
@@ -126,7 +132,7 @@ def draft_patch(snapshot, revisions):
         seen.add(name)
         if len(revised.encode("utf-8")) > MAX_BLOB:
             raise RepoInputError("A revised file is too large.")
-        for line in unified_diff(original[name].splitlines(keepends=True), revised.splitlines(keepends=True),
+        for line in unified_diff(_git_lines(original[name]), _git_lines(revised),
                                  "a/" + name, "b/" + name):
             changes.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
     return "".join(changes)

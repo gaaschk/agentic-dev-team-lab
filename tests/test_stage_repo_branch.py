@@ -14,7 +14,7 @@ GIT = shutil.which("git")
 
 @unittest.skipUnless(GIT, "Git not available")
 class StageBranchTests(unittest.TestCase):
-    def fixture(self, root):
+    def fixture(self, root, content=b"before\n"):
         source = root / "public-fixture"
         source.mkdir()
 
@@ -23,7 +23,7 @@ class StageBranchTests(unittest.TestCase):
                                             *args], stderr=subprocess.DEVNULL).decode().strip()
 
         command("init", "--template=")
-        (source / "note.txt").write_text("before\n")
+        (source / "note.txt").write_bytes(content)
         command("add", "--", "note.txt")
         command("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit",
                 "--no-gpg-sign", "-m", "base")
@@ -60,6 +60,26 @@ class StageBranchTests(unittest.TestCase):
                              .decode().strip(), base)
             self.assertEqual(subprocess.check_output([GIT, "-C", str(repo), "show", "HEAD:note.txt"]),
                              b"after\n")
+
+    def test_preserves_mixed_line_endings_and_unicode_in_the_staged_blob(self):
+        before = "one\r\ntwo\rhere\u2028next\nlast"
+        after = "one\r\nrevised\rhere\u2028next\nlast"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, base = self.fixture(root, before.encode("utf-8"))
+            snapshot = {"repository": "example/project", "commit": base,
+                        "files": [{"path": "note.txt", "content": before}]}
+
+            def fixture_fetch(repo, env, url, commit):
+                subprocess.run([GIT, "-C", str(repo), "-c", "protocol.file.allow=always",
+                                "fetch", "--no-tags", str(source), commit], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+
+            with patch("team_agents.stage_repo_branch._fetch", side_effect=fixture_fetch):
+                result = stage_local_branch(snapshot, [{"path": "note.txt", "content": after}],
+                                            str(uuid4()), parent=root)
+            self.assertEqual(subprocess.check_output([GIT, "-C", result["path"], "show", "HEAD:note.txt"]),
+                             after.encode("utf-8"))
 
     def test_rejects_outside_revision_before_fetch(self):
         snapshot = {"repository": "example/project", "commit": "a" * 40,
