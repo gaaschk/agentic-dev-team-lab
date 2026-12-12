@@ -206,3 +206,55 @@ class TeamTests(TestCase):
             ok, result = bench.run_tool({"tool": "run_command", "command": command})
         self.assertFalse(ok)
         self.assertTrue(used(seen(command, result, ok), "run_command"))
+
+
+class MemoryModeTests(TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        patcher = patch.dict(os.environ, {"LAB_AGENTS_HOME": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (Path(self.home) / "architect").mkdir()
+        (Path(self.home) / "architect" / "lessons.md").write_text("Keep designs to one module.")
+
+    def test_setting(self):
+        from team_agents.workbench import memory_mode
+        self.assertEqual(memory_mode({}), "lean")
+        self.assertEqual(memory_mode({"LAB_AGENT_MEMORY": " FULL "}), "full")
+        self.assertEqual(memory_mode({"LAB_AGENT_MEMORY": "off"}), "off")
+        with self.assertRaisesRegex(ValueError, "LAB_AGENT_MEMORY"):
+            memory_mode({"LAB_AGENT_MEMORY": "some"})
+        with patch.dict(os.environ, {"LAB_AGENT_MEMORY": "full"}):
+            self.assertEqual((Team(FakeDecide([]), emit=print).max_steps), 8)
+
+    def test_lessons_follow_the_mode(self):
+        for mode, after_success, after_failure in (("full", True, True), ("lean", False, True),
+                                                   ("off", False, False)):
+            team = Team(FakeDecide([]), emit=print, memory=mode)
+            self.assertEqual((team.records_lessons(True), team.records_lessons(False)),
+                             (after_success, after_failure), mode)
+
+    def test_lean_reflection_skips_a_completed_run(self):
+        decide = FakeDecide([step("decide", notes="x")])
+        team = Team(decide, emit=lambda _: None, memory="lean")
+        team("Architect role", "Design it.", stage="Architect")
+        calls = len(decide.calls)
+        team.reflect({"status": "done"}, completed=True)
+        self.assertEqual(len(decide.calls), calls)
+
+    def test_off_reads_no_memory(self):
+        decide = FakeDecide([])
+        team = Team(decide, emit=lambda _: None, memory="off")
+        self.assertEqual(team("Architect role", "Design it.", stage="Architect"), "final")
+        self.assertEqual([stage for stage, _, _ in decide.calls], ["Architect"])
+        team.reflect({"status": "failed"})
+        self.assertEqual(len(decide.calls), 1)
+
+    def test_lean_loops_stop_after_four_steps(self):
+        log = []
+        decide = FakeDecide([step("list_files")] * 10)
+        team = Team(decide, emit=log.append, memory="lean")
+        team("Architect role", "Design it.", stage="Architect")
+        memory_calls = [stage for stage, _, _ in decide.calls if stage.endswith(" memory")]
+        self.assertEqual(len(memory_calls), 4)
+        self.assertTrue(any("No decision after 4 tool steps" in line for line in log))
