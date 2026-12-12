@@ -805,7 +805,7 @@ class KeepRetryingAndStopTests(TestCase):
                          lambda _f, proposal: {"verdict": "PASS", "blockers": []},
                          job="review", kind="check"))
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {"LAB_AGENT_MEMORY": "full"}):
             io, status = self.start_recorded_run(tmp, self.managed(stage, delivery), ask_role)
             run_dir, = (path.parent for path in Path(tmp).glob("*/workspace"))
             self.assertEqual((run_dir / "implementation" / "app.py").read_text(), "x")
@@ -813,6 +813,31 @@ class KeepRetryingAndStopTests(TestCase):
         self.assertTrue(io.stop_event.is_set())
         self.assertEqual((io.outcome, status), ("completed", "completed"))
         self.assertEqual(webapp.app.test_client().get("/state").get_json()["outcome"], "completed")
+
+    def test_lean_memory_skips_lessons_after_a_completed_run(self):
+        from team_agents.workbench import agent_stages
+        from workflows.runner import Step
+        webapp = self.webapp
+        stage = sorted(agent_stages())[0]
+
+        def ask_role(role, task, *, stage, **kwargs):
+            self.calls.append(stage)
+            return "plan"
+
+        def delivery(_decide):
+            return (Step("Implementer", ("goal",), "proposal",
+                         lambda _f, goal: {"files": [{"path": "app.py", "content": "x"}]},
+                         job="implement"),
+                    Step("Reviewer", ("proposal",), "review",
+                         lambda _f, proposal: {"verdict": "PASS", "blockers": []},
+                         job="review", kind="check"))
+
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {"LAB_AGENT_MEMORY": "lean"}):
+            io, status = self.start_recorded_run(tmp, self.managed(stage, delivery), ask_role)
+        self.assertEqual((io.outcome, status), ("completed", "completed"))
+        self.assertNotIn(f"{stage} memory", self.calls)
+        self.assertTrue(any("record lessons only after runs that don't complete" in line
+                            for line in io.log))
 
     def test_a_stale_stop_cannot_stop_another_run(self):
         webapp = self.webapp

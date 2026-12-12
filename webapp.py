@@ -959,9 +959,14 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             io.emit(f"[operations] Run stopped: {exc}")
         finally:
             try:
+                completed = outcome == "completed"
                 if team and team.notes and not team.memory_down and not io.stop_event.is_set():
-                    io.emit("[team] Agents are recording lessons from this run…")
-                    team.reflect(run_record(io))
+                    if team.records_lessons(completed):
+                        io.emit("[team] Agents are recording lessons from this run…")
+                        team.reflect(run_record(io), completed=completed)
+                    elif team.memory == "lean":
+                        io.emit("[team] Run completed; agents record lessons only after runs that "
+                                "don't complete (LAB_AGENT_MEMORY=lean).")
             except RunStopped as exc:
                 io.emit(str(exc))
             except Exception as exc:
