@@ -4,8 +4,10 @@ This installs a launchd system service that starts at boot, runs as the installi
 user (not root), restarts after process failure, and prevents idle system sleep
 while running. No MacBook connection or logged-in mini desktop is needed after
 installation. FileVault may require a local unlock after reboot before macOS can
-start services. The current runner cannot resume an interrupted project checkpoint;
-restart the failed project from Previous projects.
+start services. After a restart, an interrupted Feature Crews run can continue under
+its own run ID with **Resume** in Previous projects (see
+[Feature Crews](feature-crews.md#feature-crews-in-the-web-ui)). A sequential release
+run has no checkpoint, so start it again with **Run again**.
 
 ## First installation
 
