@@ -11,6 +11,7 @@ from pathlib import Path
 from . import sandbox
 from .agent_retry import RunStopped
 from .implementer_agent import is_safe_relative_path
+from .model_config import resolve_model, stage_model
 from .profiles import load_profiles
 
 MAX_TOOL_STEPS = 8
@@ -285,6 +286,10 @@ class Team:
         return Workbench(home_for(stage), shell=self.shell, shared=self.shared)
 
     def _ask(self, stage, model):
+        # Memory steps are short tool loops; LAB_MEMORY_MODEL or the per-role file
+        # can send them to a cheaper route than the agent's own answer.
+        model = stage_model("memory", model or resolve_model())
+
         def ask(system, task, **kwargs):
             return self.decide(system, task, model=model, stage=f"{stage} memory",
                                timeout=self.memory_timeout, **kwargs)

@@ -529,6 +529,26 @@ An agent's own setting wins (`LAB_<AGENT_ID>_MODEL`, for example
 set, the role uses `smart-auto`. Empty values count as unset. This also
 applies to the standalone reading-list Implementer and Reviewer exercises.
 
+**Cheaper routes for small roles.** `config/role_models.json` gives four small,
+structured jobs their own default route, ahead of `DEFAULT_MODEL` but behind any
+`LAB_*_MODEL` setting:
+
+| Key | What it covers | Override |
+|---|---|---|
+| `operations` | the Operations advisor's recovery decisions | `LAB_OPERATIONS_MODEL` |
+| `decision_adviser` | Ask adviser drafts in the Inbox | `LAB_DECISION_ADVISER_MODEL` |
+| `question_review` | the product-side check of proposed Inbox questions in Feature Crews | `LAB_QUESTION_REVIEW_MODEL` |
+| `memory` | every agent's memory preparation and lesson steps | `LAB_MEMORY_MODEL` |
+
+All four ship as `smart-flash`. Smart Router reads `smart-<name>` as a pin to
+models whose ID contains that name, then still picks the cheapest one that
+clears the prompt's bar, so these jobs stay on Flash-class models instead of
+escalating to frontier ones. If the router's catalog has no eligible match it
+answers HTTP 422, and the transport retries that call once on the route the job
+would otherwise use. A route you set yourself is never swapped. Set
+`LAB_ROLE_MODELS=off` to ignore the file, or set one variable (for example
+`LAB_OPERATIONS_MODEL=smart-auto`) to move one job back.
+
 The original scripted loan exercise is archived separately at
 `../agentic-dev-team-lab-archive/scripted-loan`.
 

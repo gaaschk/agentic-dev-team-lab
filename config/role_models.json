@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "models": {
+    "operations": "smart-flash",
+    "decision_adviser": "smart-flash",
+    "question_review": "smart-flash",
+    "memory": "smart-flash"
+  }
+}
