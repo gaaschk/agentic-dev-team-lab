@@ -760,7 +760,9 @@ to confirm an earlier revision's evidence cannot verify later files.
 
 Run `python3 -B -m unittest discover -s tests` with Flask installed. Tests needing
 the offline macOS sandbox or optional runtime packages may skip; inspect those
-skips before claiming coverage. No live model, staging, or deployment check is
+skips before claiming coverage. GitHub Actions runs the same suite on macOS for
+every pull request and push to `main` (`.github/workflows/tests.yml`), and lists
+what it skipped. It makes no model calls. No live model, staging, or deployment check is
 implied by unit test success.
 
 Back up local project history and retained candidate records together before

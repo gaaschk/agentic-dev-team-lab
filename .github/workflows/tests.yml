@@ -1,0 +1,40 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    # macOS, because QA Verify and integration QA run in the macOS sandbox
+    # (sandbox-exec); on Linux those tests skip. GitHub-hosted runners are free
+    # for public repositories. No model calls: tests use scripted replies only.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-web.txt
+      - name: Install the web UI dependency
+        run: python -m pip install -r requirements-web.txt
+      - name: Run the unit tests
+        env:
+          # Never reach a real router from CI.
+          SMART_ROUTER_URL: ""
+          SMART_ROUTER_API_KEY: ""
+        run: python -B -m unittest discover -s tests -v 2>&1 | tee unittest.log
+        shell: bash -o pipefail {0}
+      - name: Show skipped tests
+        if: always()
+        run: grep -E "skipped" unittest.log || echo "No tests were skipped."
