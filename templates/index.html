@@ -1,0 +1,175 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<title>Agentic Dev Team Lab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to workspace</a>
+<aside class="sidebar" aria-label="Workspace navigation">
+  <a class="brand" href="#new-project" aria-label="Agentic Dev Team Lab home">
+    <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span>Agentic Dev Team<span class="brand-subtitle">Lab workspace</span></span>
+  </a>
+  <nav aria-label="Views">
+    <a class="nav-link active" href="#new-project" aria-current="page"><span aria-hidden="true">＋</span> New project</a>
+    <a class="nav-link" href="#current-run"><span aria-hidden="true">▷</span> Current run <small id="run-nav-dot" hidden aria-label="In progress"></small></a>
+    <a class="nav-link" href="#decisions"><span aria-hidden="true">?</span> Inbox <small id="inbox-nav-count" hidden></small></a>
+    <a class="nav-link" href="#history"><span aria-hidden="true">◷</span> History</a>
+    <a class="nav-link" href="#log-details"><span aria-hidden="true">≋</span> Activity</a>
+  </nav>
+  <div class="sidebar-note"><span class="connection-dot" aria-hidden="true"></span> Your development workspace
+    <p>From an idea to a candidate you can inspect, test, and download.</p>
+  </div>
+</aside>
+<main id="main" tabindex="-1">
+  <header class="workspace-header">
+    <span>Development workspace</span>
+    <span class="lab-label">Agentic Dev Team Lab</span>
+  </header>
+  <div class="workspace-content">
+    <div class="workspace-gate">
+        <div id="gatebar" role="alert">
+          <h2 id="gatebar-title" tabindex="-1" hidden></h2><span id="gatebar-text"></span>
+          <div id="gate-inner"><span id="gatebar-buttons"></span><button id="gatebar-view" hidden type="button"></button></div>
+        </div>
+      </div>
+    <section id="new-project" class="project-section" data-workspace-view aria-labelledby="project-heading">
+      <div class="page-heading"><div><h1 id="project-heading">What are we building?</h1>
+        <p>Give your team a clear starting point. Follow the work as it takes shape.</p></div>
+      </div>
+      <div class="project-grid">
+        <form id="start" onsubmit="event.preventDefault(); startRun();">
+          <div class="composer-heading"><h2 id="brief-heading">Your project brief</h2>
+            <label class="brief-source" for="example">Start from
+              <select id="example"><option value="">Write your own brief</option><optgroup label="Sample briefs">
+                {% for name, sample in examples.items() %}<option value="{{ name }}">{{ sample.title }}</option>{% endfor %}
+              </optgroup></select>
+            </label>
+          </div>
+          <div class="brief-source">
+            <label for="saved-template">Saved template</label>
+            <select id="saved-template"><option value="">Choose a saved template</option></select>
+            <p class="hint" id="template-note" role="status" hidden></p>
+          </div>
+          <p class="brief-note hint" id="brief-note" role="status" hidden></p>
+          <label class="sr-only" for="goal">Project brief</label>
+          <textarea id="goal" placeholder="What should your software do, and who is it for?&#10;&#10;Describe the problem, the outcome you want, and anything the team should keep in mind."></textarea>
+          <details class="advanced-settings" id="repo-source">
+            <summary>Work on an existing public GitHub project</summary>
+            <p class="hint">Pin a commit and select up to eight source files. Output is a draft patch. Nothing is pushed or executed.</p>
+            <label for="repo-url">Repository URL</label>
+            <input type="url" id="repo-url" placeholder="https://github.com/owner/repository">
+            <label for="repo-commit">Full commit SHA</label>
+            <input type="text" id="repo-commit" maxlength="40" spellcheck="false">
+            <label for="repo-files">Selected file paths, one per line</label>
+            <textarea id="repo-files" rows="3" spellcheck="false"></textarea>
+            <p id="repo-task-hint" class="hint" role="status" hidden></p>
+          </details>
+          <details class="advanced-settings" id="github-task-list" hidden>
+            <summary>Queued GitHub tasks</summary>
+            <p class="hint">Signed labeled issues only. Nothing starts automatically.</p>
+            <ul id="github-tasks"></ul>
+          </details>
+          <div class="composer-bottom">
+            <label class="autonomy-option" for="autonomous"><input type="checkbox" id="autonomous"><span><strong>Run autonomously</strong><span>Skip project approval prompts. Configured checks still run.</span></span></label>
+            <p id="start-error" role="alert" hidden></p>
+            <div class="start-actions"><button class="primary-action" type="submit">Start project <span aria-hidden="true">↗</span></button><span id="start-run-hint">You can stop a run at any time.</span></div>
+          </div>
+          <details class="advanced-settings" id="advanced-settings">
+            <summary>Advanced settings <span>Optional verification and build details</span></summary>
+            <div class="settings-content">
+              <div id="integration-checks-row">
+                <label for="integration-checks">Independent integration checks (optional)</label>
+                <p class="hint" id="checks-help">Leave this blank to build a draft. Upload a JSON file only if you have checks for a Python command-line app. Each check names a feature, runs a command and checks its output. This field does not test web pages.</p>
+                <input type="file" id="integration-checks" accept=".json,application/json" aria-describedby="checks-help">
+                <p class="hint"><a href="{{ url_for('sample_checks', example='loan-crew-pilot') }}" download>Download example checks</a> for the fictional loan CLI. Select that sample above to try them without uploading anything.</p>
+              </div>
+              <div class="build-details"><h3>Build details</h3><p id="revision">Running commit:
+              {% if revision.sha %}<code title="{{ revision.sha }}">{{ revision.sha[:12] }}</code>
+              {% if revision.modified %}<strong>plus local tracked changes (not exactly this commit)</strong>{% elif revision.modified is none %}(local changes unknown){% endif %}
+              <a href="{{ repo }}/compare/{{ revision.sha }}...main" target="_blank" rel="noopener">GitHub: Compare with main</a>
+              {% else %}unknown (Git unavailable){% endif %}</p></div>
+            </div>
+          </details>
+        </form>
+        <aside id="workspace-empty" class="workspace-guide" aria-label="What happens next">
+          <div class="guide-illustration" aria-hidden="true"><span class="guide-line"></span><span class="guide-line"></span><span class="guide-line"></span><span class="guide-node">✓</span></div>
+          <h2>A team, with a plan.</h2>
+          <p>Start with the outcome. Your team works through the scope, design, implementation, and checks.</p>
+          <ol class="guide-steps"><li><strong>Define the work</strong><span>A plan and team tailored to your brief.</span></li><li><strong>Follow the decisions</strong><span>See each stage and its output here.</span></li><li><strong>Inspect the result</strong><span>Download the candidate with its QA evidence.</span></li></ol>
+          <p class="guide-footnote">A completed run is not a deployment. Verification reports show exactly what was checked.</p>
+        </aside>
+      </div>
+    </section>
+    <section id="current-run" data-workspace-view aria-labelledby="current-run-title" hidden>
+      <div class="page-heading"><h1 id="current-run-title">Current run</h1></div>
+      <p id="no-active-run" class="workspace-empty-message">No run in this session. <a href="#new-project">Start a project</a> or <a href="#history">open project history</a>.</p>
+      <div id="bars">
+        <div id="run-header" hidden>
+          <div><strong>Current run</strong> <span id="run-header-workflow"></span><span id="run-header-badge" hidden>Autonomous</span></div>
+          <div id="run-header-brief"></div>
+          <a id="run-header-view-brief" target="_blank" rel="noopener">View brief (new tab)</a>
+          <div id="run-header-meta"></div>
+        </div>
+        <div id="runbar">
+          <span id="run-status" role="status" tabindex="-1"></span>
+          <a id="run-inbox-link" href="#decisions" hidden>Open inbox</a>
+          <button id="stop-btn" onclick="stopRun()">Stop run</button>
+          <a id="download-project" download hidden>Download project</a>
+        </div>
+      </div>
+    <section id="run-results" class="results-section" aria-labelledby="results-heading" hidden>
+      <div class="section-heading">
+        <h2 id="results-heading">Run workspace</h2>
+        <div class="run-views" aria-label="Run views">
+          <button type="button" data-run-view="timeline" aria-pressed="true">Timeline</button>
+          <button type="button" data-run-view="workboard" aria-pressed="false">Workboard <span id="workboard-count"></span></button>
+        </div>
+      </div>
+      <div id="run-timeline" class="layout"><div class="timeline-panel"><h3 id="timeline-heading">Run timeline</h3><ul id="agent-list" aria-labelledby="timeline-heading" tabindex="0"></ul></div>
+        <div class="detail-panel"><div class="detail-header"><div><span id="detail-title">Select a task</span><span id="detail-assignee" class="task-assignee" hidden></span></div><span class="detail-controls"><button id="copy-btn" style="display:none">Copy</button><label><input type="checkbox" id="follow-checkbox" checked> Follow run</label></span></div><div id="detail-output" tabindex="0"></div></div>
+      </div>
+      <section id="workboard" class="workboard-panel" aria-labelledby="workboard-heading" hidden>
+        <h3 id="workboard-heading">Workboard</h3>
+        <p>See who asked for a change, who owns it, and whether the revision passed verification.</p>
+        <p id="workboard-empty">No crew requests or checks yet.</p>
+        <ol id="workboard-list"></ol>
+      </section>
+    </section>
+    </section>
+    <section id="decisions" data-workspace-view aria-labelledby="decisions-title" hidden>
+      <div class="page-heading"><h1 id="decisions-title">Decision inbox</h1>
+        <p>Answer open questions while independent crews keep working.</p></div>
+      <div class="workspace-card">
+        <p id="decision-count" class="workspace-meta">Loading questions…</p>
+        <div id="decision-list"></div><p id="decision-feedback" role="status"></p>
+      </div>
+    </section>
+    <section id="history" data-workspace-view aria-labelledby="history-title" hidden>
+      <div class="page-heading"><h1 id="history-title">Project history</h1>
+        <p>View briefs, download results, or resume eligible runs.</p></div>
+      <div class="workspace-card"><p id="history-feedback" role="status"></p><ul id="history-list"></ul></div>
+    </section>
+    <section id="log-details" data-workspace-view aria-labelledby="log-summary" hidden>
+      <div class="page-heading"><h1 id="log-summary">Activity log</h1><p>Live events for the current run.</p></div>
+      <details class="advanced-settings" id="connector-catalog">
+        <summary>Connectors</summary>
+        <p class="hint">Configured means server settings are present, not that delivery was verified.</p>
+        <dl>
+          <dt>GitHub issue intake <strong>{{ "Configured" if github_configured else "Off" }}</strong></dt>
+          <dd>Queues signed issues from the configured public repository. You choose which tasks to start.</dd>
+          <dt>Slack decision replies <strong>{{ "Configured" if slack_configured else "Off" }}</strong></dt>
+          <dd>Sends product questions to the configured owner's private chat. Inbox keeps the questions and replies.</dd>
+        </dl>
+      </details>
+      <pre id="log" tabindex="0" aria-label="Run activity"></pre>
+    </section>
+  </div>
+</main>
+
+<script>
+{% include "index.js" %}
+</script>
