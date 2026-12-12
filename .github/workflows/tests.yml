@@ -30,6 +30,9 @@ jobs:
         run: python -m pip install -r requirements-web.txt
       - name: Run the unit tests
         env:
+          # Server subprocesses in the restart tests log to files; keep them unbuffered
+          # so a failure shows the whole log.
+          PYTHONUNBUFFERED: "1"
           # Never reach a real router from CI.
           SMART_ROUTER_URL: ""
           SMART_ROUTER_API_KEY: ""
