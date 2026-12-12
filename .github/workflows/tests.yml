@@ -28,6 +28,19 @@ jobs:
           cache-dependency-path: requirements-web.txt
       - name: Install the web UI dependency
         run: python -m pip install -r requirements-web.txt
+      - name: Diagnose local server startup (temporary)
+        run: |
+          scutil --proxy || true
+          python -c "import urllib.request as u; print('proxies', u.getproxies())"
+          mkdir -p /tmp/diag && chmod 700 /tmp/diag
+          python -B tests/loan_restart_server.py /tmp/diag 5077 > /tmp/diag/server.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl -sf -o /dev/null http://127.0.0.1:5077/; then echo "curl ok after $i"; break; fi
+            sleep 1
+          done
+          python -c "import urllib.request as u; print(len(u.urlopen('http://127.0.0.1:5077/', timeout=5).read()))" || true
+          cat /tmp/diag/server.log
+          kill %1 || true
       - name: Run the unit tests
         env:
           # Server subprocesses in the restart tests log to files; keep them unbuffered
