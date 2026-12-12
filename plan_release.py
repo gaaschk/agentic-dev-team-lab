@@ -13,6 +13,7 @@ from uuid import uuid4
 from team_agents.agent_retry import (AgentRetry, CreditsUnavailable, EmptyModelResponse, LocalInferenceTimeout, RetryableAgentError,
                                      TransientTimeout)
 from team_agents.model_config import resolve_model
+from team_agents.spend import SPEND_METER, SpendMeter, metered, spend_limit
 from team_agents.crew_metrics import CREW_QUEUE_WAIT, OBSERVE_CALL, token_count, verified_cost
 from team_agents.role_agents import run as native_artifacts
 from examples import EXAMPLES, load_brief, load_integration_checks
@@ -64,6 +65,9 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
         # One line naming the fix, where the KeyError traceback used to be.
         raise SystemExit(f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set."
                          ' See README "Run the team".')
+    meter = SPEND_METER.get()
+    if meter is not None:
+        meter.check(stage)
     request_id = str(uuid4())
     started = time.monotonic()
 
@@ -123,6 +127,9 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
                 raise EmptyModelResponse(diagnostic("router returned no text content", response.headers))
             print(diagnostic("response received", response.headers, old_router_success=True,
                              usage=data.get("usage")), file=sys.stderr)
+            if meter is not None:
+                usage = data.get("usage")
+                meter.add(verified_cost(usage.get("cost")) if isinstance(usage, dict) else None)
             return answer
     except HTTPError as exc:
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.
@@ -188,6 +195,11 @@ def main():
     goal = load_brief(args.example) if args.example else args.prompt
     if not goal.strip():
         parser.error("prompt cannot be blank")
+    try:
+        meter = SpendMeter(spend_limit())
+    except ValueError as exc:
+        parser.error(str(exc))
+    ask = metered(ask_role, meter)
 
     bundled_checks = load_integration_checks(args.example) if args.example else None
     if (bundled_checks is not None or args.example == "loan-browser-pilot") and not args.feature_crews:
@@ -196,6 +208,7 @@ def main():
         parser.error("The browser sample uses its bundled browser check.")
     if args.integration_checks and not args.feature_crews:
         parser.error("--integration-checks requires --feature-crews")
+    spending = SPEND_METER.set(meter)  # transports that call ask_role directly in this thread
     try:
         if args.feature_crews:
             if args.workflow_runtime != "native":
@@ -205,7 +218,7 @@ def main():
             suite = select_suite(args.example, checks)
             if suite and hasattr(suite, "runtime_problem") and (blocked := suite.runtime_problem()):
                 parser.error(f"Browser QA cannot run: {blocked}")
-            preview = run_feature_crews(goal, decide=ask_role, integration=suite,
+            preview = run_feature_crews(goal, decide=ask, integration=suite,
                                         approve=approve_on_stdin)
             if preview is not None:
                 print(summarize_preview(preview))
@@ -215,10 +228,10 @@ def main():
             return
 
         engine = WORKFLOW_RUNTIMES[args.workflow_runtime]
-        reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask_role)
+        reviewer = select_reviewer(getattr(engine, "review_runtime", "native"), decide=ask)
         try:
             workflow = release_workflow(
-                decide=getattr(engine, "decide", ask_role), review=reviewer,
+                decide=getattr(engine, "decide", ask), review=reviewer,
                 artifact_runner=getattr(engine, "artifact_runner", native_artifacts),
             )
         except ValueError as exc:
@@ -229,6 +242,10 @@ def main():
         raise SystemExit(f"{label}: {exc}") from None
     except KeyboardInterrupt:
         raise SystemExit("Stopped. Nothing was written.") from None
+    finally:
+        SPEND_METER.reset(spending)
+        if meter.spent or meter.unknown:
+            print(meter.summary(), file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,10 @@ class RuntimeSelectionTests(TestCase):
               patch.object(sys, "argv", args),
               patch.object(plan_release, "select_reviewer", wraps=select_reviewer) as selector):
             plan_release.main()
-        selector.assert_called_once_with("openai", decide=plan_release.ask_role)
+        selector.assert_called_once()
+        self.assertEqual(selector.call_args.args, ("openai",))
+        # The CLI meters its transport for the run's dollar limit.
+        self.assertIs(selector.call_args.kwargs["decide"].__wrapped__, plan_release.ask_role)
         engine.assert_called_once()
         self.assertEqual(engine.call_args.args[1], {"goal": "Example goal"})
         self.assertEqual(engine.call_args.args[0][-1].name, "Reviewer")
