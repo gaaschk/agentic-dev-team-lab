@@ -421,17 +421,18 @@ format and structure itself. The shared code is `team_agents/workbench.py` and
 `team_agents/sandbox.py`.
 
 - **Before answering**, each agent checks its memory and can use its tools,
-  up to 8 steps. Its notes are added to its task. This happens once per stage
+  up to 4 steps (8 with `LAB_AGENT_MEMORY=full`). Its notes are added to its task. This happens once per stage
   per run, not again on a retry. With the shell off, an agent with nothing in
   either workspace skips this step.
 - **Once proposed code exists**, each agent that answers after it (Reviewer,
   security review, readiness assignments) must run at least one command on a
   copy of it before answering, when the shell is on. The real output goes into
   its task. An agent that advised earlier prepares again.
-- **When the run ends** (finished or stopped), each agent that ran is shown
-  how the run went: each stage's status and output, approvals, the Reviewer's
-  verdict, and recent log. It must save lessons to its memory before it can
-  finish this step (still within the 8 steps).
+- **When a run doesn't complete** (it failed, was rejected or stopped), each
+  agent that ran is shown how the run went: each stage's status and output,
+  approvals, the Reviewer's verdict, and recent log. It must save lessons to its
+  memory before it can finish this step (still within the step limit). After a
+  completed run this step is skipped unless `LAB_AGENT_MEMORY=full`.
 - Memory steps go through the operations agent like any other call, marked
   as optional steps (90s timeout, which a retry can shorten but not extend),
   so a hung route gets rerouted rather than losing memory. All memory steps in
@@ -439,6 +440,20 @@ format and structure itself. The shared code is `team_agents/workbench.py` and
   failed calls by default), leaving the rest for the stages. If recovery gives
   up on one, the agent answers without it and memory is off for the rest of
   that run.
+
+**How much memory costs.** `LAB_AGENT_MEMORY` sets how many model calls the
+memory loops may use. Every memory step is a model call.
+
+- `lean` (default): agents read memory before answering, record lessons only
+  after a run that didn't complete, and each loop stops after 4 steps.
+- `full`: the earlier behavior, with lessons after every run and 8 steps a loop.
+- `off`: no memory reads and no lessons.
+
+In every mode, an agent that answers after proposed code exists still runs it
+first when the shell is on, because that is review evidence rather than memory.
+A completed run is mostly a confirmation, so `lean` stops paying a lesson loop
+per agent for it while keeping the lessons from failures, where they change
+what the agent does next.
 
 **A shared workspace per run.** Paths starting with `run/` are in a folder the
 whole team can list, search, read, and write: `<run>/workspace/` when you set an
