@@ -11,9 +11,26 @@ from pathlib import Path
 from . import sandbox
 from .agent_retry import RunStopped
 from .implementer_agent import is_safe_relative_path
+from .model_config import resolve_model, stage_model
 from .profiles import load_profiles
 
 MAX_TOOL_STEPS = 8
+# LAB_AGENT_MEMORY: how much each agent's memory loop may spend.
+#   full: read memory before answering, record lessons after every run, 8 steps a loop.
+#   lean (default): the same reads, lessons only after a run that didn't complete,
+#         and at most 4 steps a loop.
+#   off: no memory reads or lessons. Reviewers still run the proposed code first.
+MEMORY_MODES = {"full": MAX_TOOL_STEPS, "lean": 4, "off": 4}
+DEFAULT_MEMORY_MODE = "lean"
+
+
+def memory_mode(environ=None):
+    raw = (os.environ if environ is None else environ).get("LAB_AGENT_MEMORY", "").strip().lower()
+    if not raw:
+        return DEFAULT_MEMORY_MODE
+    if raw not in MEMORY_MODES:
+        raise ValueError('LAB_AGENT_MEMORY must be "full", "lean" or "off".')
+    return raw
 # Workspaces persist across runs, so the old copy goes first.
 FRESH_COPY = 'rm -rf under-test && cp -R "$RUN_WORKSPACE/proposal" under-test'
 COMMAND_TIMEOUT = 60
@@ -218,14 +235,14 @@ class Workbench:
                 break
         return clip("\n".join(matches[:SEARCH_LIMIT]) or "(no matches)")
 
-    def loop(self, ask, role, context, *, fmt, emit, label, require=None):
+    def loop(self, ask, role, context, *, fmt, emit, label, require=None, max_steps=MAX_TOOL_STEPS):
         """Run tool steps until the model says "decide" (with require, only
         after that tool has been used). Returns (final step or None,
         observations). Exceptions from ask() propagate to the caller."""
         self.workspace.mkdir(parents=True, exist_ok=True)
         context = {**context, "shell_enabled": bool(self.shell)}
         observations = []
-        for _ in range(MAX_TOOL_STEPS):
+        for _ in range(max_steps):
             missing = require and not used(observations, require)
             # Don't offer a tool that can only fail.
             hidden = {"run_command"} if not self.shell else set()
@@ -247,7 +264,7 @@ class Workbench:
             ok, result = self.run_tool(step)
             emit(f"[{label}] {step['tool']}({arg}) -> {result.splitlines()[0] if result else ''}")
             observations.append({"tool": step["tool"], "input": arg, "ok": ok, "result": result})
-        emit(f"[{label}] No decision after {MAX_TOOL_STEPS} tool steps.")
+        emit(f"[{label}] No decision after {max_steps} tool steps.")
         return None, observations
 
 
@@ -266,8 +283,10 @@ class Team:
     """Wraps decide so each agent consults its own memory and tools before its
     final answer, and records lessons from the run when it ends."""
 
-    def __init__(self, decide, *, emit, shell=None, memory_timeout=90, shared=None):
+    def __init__(self, decide, *, emit, shell=None, memory_timeout=90, shared=None, memory=None):
         self.decide = decide
+        self.memory = memory_mode() if memory is None else memory
+        self.max_steps = MEMORY_MODES[self.memory]
         # Memory steps go through the same decide (operations) as everything
         # else, so a hung route gets rerouted. If a memory step still fails,
         # recovery already gave up, so memory is off for the rest of the run.
@@ -285,6 +304,10 @@ class Team:
         return Workbench(home_for(stage), shell=self.shell, shared=self.shared)
 
     def _ask(self, stage, model):
+        # Memory steps are short tool loops; LAB_MEMORY_MODEL or the per-role file
+        # can send them to a cheaper route than the agent's own answer.
+        model = stage_model("memory", model or resolve_model())
+
         def ask(system, task, **kwargs):
             return self.decide(system, task, model=model, stage=f"{stage} memory",
                                timeout=self.memory_timeout, **kwargs)
@@ -311,7 +334,7 @@ class Team:
         return proposal.is_dir() and not proposal.is_symlink()
 
     def prepare(self, stage, role, task, *, verify=False):
-        if self.memory_down:
+        if self.memory_down or (self.memory == "off" and not verify):
             return ""
         bench = self.bench(stage)
         if not verify and not bench.shell and not bench.files():
@@ -337,7 +360,8 @@ class Team:
         try:
             step, observations = bench.loop(self._ask(stage, self.models[stage]), role, context,
                                             fmt=PREP_FORMAT, emit=self.emit, label=stage,
-                                            require="run_command" if verify else None)
+                                            require="run_command" if verify else None,
+                                            max_steps=self.max_steps)
         except RunStopped:
             raise
         except (SystemExit, Exception) as exc:
@@ -355,8 +379,16 @@ class Team:
             notes += "\n\nCommands you ran and their output:\n" + clip("\n".join(ran))
         return notes
 
-    def reflect(self, outcome):
+    def records_lessons(self, completed):
+        """Whether this run's end asks agents to record lessons (see LAB_AGENT_MEMORY)."""
+        if self.memory == "off":
+            return False
+        return self.memory == "full" or not completed
+
+    def reflect(self, outcome, *, completed=False):
         """Ask each agent that ran to record lessons from how the run went."""
+        if not self.records_lessons(completed):
+            return
         for stage in self.notes:
             if self.memory_down:
                 return
@@ -374,7 +406,8 @@ class Team:
             try:
                 _, observations = self.bench(stage).loop(
                     self._ask(stage, self.models[stage]), self.roles[stage], context,
-                    fmt=REFLECT_FORMAT, emit=self.emit, label=stage, require="write_file")
+                    fmt=REFLECT_FORMAT, emit=self.emit, label=stage, require="write_file",
+                    max_steps=self.max_steps)
                 if not used(observations, "write_file"):
                     self.emit(f"[{stage}] Recorded nothing to memory this run.")
             except RunStopped:

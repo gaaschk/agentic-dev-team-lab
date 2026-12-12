@@ -1,0 +1,31 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crew handoffs | Agentic Dev Team</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<main class="project-brief-page">
+  <h1>Crew handoffs</h1>
+  <p>Saved handoff transitions for this run. A verified handoff is not a release check.</p>
+  {% for item in items %}
+  <section>
+    <h2>{{ item.requester }} → {{ item.owner }}</h2>
+    <p>{{ item.text }}</p>
+    {% if item.owner_task and item.verify_task %}
+    <p>Work: {{ item.owner_task }} · Verification: {{ item.verify_task }}</p>
+    {% endif %}
+    <p>{{ item.lifecycle | map(attribute='status') | join(' → ') }}</p>
+    <ol>
+    {% for step in item.lifecycle %}<li>{{ step.status }} ({{ step.revision }})</li>{% endfor %}
+    </ol>
+  </section>
+  {% else %}
+  <p>No durable crew handoffs were recorded for this run.</p>
+  {% endfor %}
+</main>
+</body>
+</html>
