@@ -36,6 +36,7 @@ from team_agents.project_history import DECISION_TRIAGE_VERSION, ProjectHistory
 from team_agents.candidate_store import CandidateStore, candidate_digest
 from team_agents.decision_advice import draft_decision
 from team_agents.crew_metrics import CrewMetrics, OBSERVE_CALL
+from team_agents.spend import SPEND_METER, SpendMeter, metered, spend_limit
 from team_agents.recovery_policy import load_cap as load_recovery_cap
 from team_agents.model_config import resolve_model
 from team_agents.run_checkpoint import CheckpointError, RunCheckpoint, RunLease, run_key
@@ -572,6 +573,25 @@ def candidate_store():
     return CandidateStore(project_history.path.parent.resolve() / "candidates")
 
 
+def run_spend_meter(io, workflow, record):
+    """One dollar meter per run. A recorded Feature Crews run keeps its spend in the
+    checkpoint, so Resume and Recovery count toward the same limit."""
+    limit = spend_limit()
+    if workflow != "feature-crews" or not record:
+        return SpendMeter(limit)
+    checkpoint = run_checkpoint(io.run_id)
+    spent, unknown = checkpoint.spend()
+
+    def persist(cost):
+        try:
+            checkpoint.add_spend(cost)
+        except (OSError, sqlite3.Error, CheckpointError):
+            pass  # the in-memory meter still enforces the limit for this process
+    if spent or unknown:
+        io.emit(f"[checkpoint] Earlier attempts of this run already spent ${spent:,.2f} (known).")
+    return SpendMeter(limit, spent=spent, unknown=unknown, on_add=persist)
+
+
 def run_checkpoint(run_id):
     """Private resume state, a sibling of project history; never in an agent workspace."""
     return RunCheckpoint(project_history.path.parent.resolve() / "run_checkpoints.sqlite3", run_id)
@@ -736,9 +756,10 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
         outcome = "failed"
         if run_dir:
             io.emit(f"[operations] Writing this run's output to {run_dir}")
-        team = scratch = None
+        team = scratch = meter = None
         legacy_committed = False
         try:
+            meter = run_spend_meter(io, workflow, record)
             if workflow == "feature-crews":
                 scratch = scratch_directory("lab-crew-workspaces-")
 
@@ -771,6 +792,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                     previous = _thread_io.get(thread_id)
                     _thread_io[thread_id] = io
                     observation = OBSERVE_CALL.set(observe_attempt if metrics else None)
+                    spending = SPEND_METER.set(meter)
                     try:
                         if metrics and kwargs.get("timeout") == MODEL_TIMEOUT_SECONDS:
                             try:
@@ -787,6 +809,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
                                         f"(p95 {recommendation['p95']}s).")
                         return io.guard(ask_role)(*args, **kwargs)
                     finally:
+                        SPEND_METER.reset(spending)
                         OBSERVE_CALL.reset(observation)
                         if previous is None:
                             _thread_io.pop(thread_id, None)
@@ -861,7 +884,7 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             else:  # nothing is kept, but the team still needs somewhere to work
                 shared = scratch = scratch_directory("lab-run-")
             shared.mkdir(parents=True, exist_ok=True)
-            ops, team, retry = build_runtime(io, autonomous, ask=ask_role, routes=list_routes(),
+            ops, team, retry = build_runtime(io, autonomous, ask=metered(ask_role, meter), routes=list_routes(),
                                              shared=shared, sleep=io.pause,
                                              keep_retrying=keep_retrying)
             # The roster is read once; the nodes approved with the team are the ones that run.
@@ -944,6 +967,8 @@ def start_run(goal, *, autonomous=False, output_dir=None, keep_retrying=False,
             except Exception as exc:
                 io.emit(f"[team] Couldn't record lessons ({exc}).")
             finally:
+                if meter is not None and (meter.spent or meter.unknown):
+                    io.emit(f"[operations] {meter.summary()}")
                 if scratch:
                     shutil.rmtree(scratch, ignore_errors=True)
                 del _thread_io[threading.get_ident()]
