@@ -125,6 +125,13 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
                              usage=data.get("usage")), file=sys.stderr)
             return answer
     except HTTPError as exc:
+        fallback = getattr(selected_model, "fallback", None)
+        if exc.code == 422 and fallback:
+            # A per-role default the router's catalog can't serve: use the role's usual route.
+            print(diagnostic(f"router refused per-role route {selected_model} (HTTP 422); "
+                             f"retrying once on {fallback}", exc.headers), file=sys.stderr)
+            return ask_role(role, goal, response_format=response_format, model=str(fallback),
+                            stage=stage, timeout=timeout)
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.
         if exc.code == 402:
             error = CreditsUnavailable

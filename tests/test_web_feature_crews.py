@@ -558,6 +558,8 @@ class WebResumeTests(TestCase):
                         {"decisions": [note] if fixed_scope else [], "questions": questions})
             elif stage == "Review proposed product questions":
                 self.assertFalse(fixed_scope, "A fixed sample must not send questions to owner review.")
+                # The product-question check uses the per-role route (config/role_models.json).
+                self.assertEqual(kwargs.get("model"), "smart-flash")
                 self.assertIn(technical, request)
                 self.assertIn(brief, request)
                 if review_routine:
