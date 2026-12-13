@@ -122,14 +122,15 @@ def ask_role(role, goal, *, response_format=None, model=None, stage="Model", tim
             if response.headers.get("X-Request-ID") != request_id:
                 raise SystemExit(diagnostic("router did not echo the request ID"))
             data = json.load(response)
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if meter is not None:
+                # A rejected answer can still incur a charge.
+                meter.add(verified_cost(usage.get("cost")) if isinstance(usage, dict) else None)
             answer = data["choices"][0]["message"].get("content")
             if not isinstance(answer, str) or not answer.strip():
-                raise EmptyModelResponse(diagnostic("router returned no text content", response.headers))
+                raise EmptyModelResponse(diagnostic("router returned no text content", response.headers, usage=usage))
             print(diagnostic("response received", response.headers, old_router_success=True,
-                             usage=data.get("usage")), file=sys.stderr)
-            if meter is not None:
-                usage = data.get("usage")
-                meter.add(verified_cost(usage.get("cost")) if isinstance(usage, dict) else None)
+                             usage=usage), file=sys.stderr)
             return answer
     except HTTPError as exc:
         # 520-524 are Cloudflare gateway errors in front of the router; 504/522/524 are timeouts.

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import plan_release
-from team_agents.agent_retry import RetryableAgentError
+from team_agents.agent_retry import EmptyModelResponse, RetryableAgentError
 from team_agents.run_checkpoint import RunCheckpoint
 from team_agents.spend import (DEFAULT_LIMIT_USD, SPEND_METER, SpendLimitReached, SpendMeter, metered,
                                spend_limit)
@@ -19,8 +19,8 @@ ENV = {"SMART_ROUTER_URL": "https://example.invalid", "SMART_ROUTER_API_KEY": "t
 
 
 class Reply(io.StringIO):
-    def __init__(self, request, usage):
-        body = {"choices": [{"message": {"content": "Answer"}}]}
+    def __init__(self, request, usage, content="Answer"):
+        body = {"choices": [{"message": {"content": content}}]}
         if usage is not None:
             body["usage"] = usage
         super().__init__(json.dumps(body))
@@ -91,6 +91,19 @@ class SpendLimitTests(unittest.TestCase):
             self.assertEqual(build.return_value.open.call_count, 3)  # the refused call never left
         self.assertAlmostEqual(meter.spent, 0.07)
         self.assertEqual(meter.unknown, 1)
+
+    def test_charged_empty_response_counts_before_a_retry_can_leave(self):
+        meter = SpendMeter(0.05)
+        with patch.dict("os.environ", ENV), patch.object(plan_release, "build_opener") as build:
+            build.return_value.open.side_effect = lambda request, timeout: Reply(request, {"cost": 0.05}, " ")
+            ask = metered(plan_release.ask_role, meter)
+            with self.assertRaises(EmptyModelResponse):
+                ask("Role", "Goal", stage="Design")
+            with self.assertRaises(SpendLimitReached):
+                ask("Role", "Goal", stage="Design retry")
+            self.assertEqual(build.return_value.open.call_count, 1)
+        self.assertEqual(meter.spent, 0.05)
+        self.assertEqual(meter.unknown, 0)
 
     def test_transport_without_a_meter_is_unchanged(self):
         with patch.dict("os.environ", ENV), patch.object(plan_release, "build_opener") as build:
