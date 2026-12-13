@@ -202,6 +202,30 @@ the same run ID (see Feature crews).
 History is stored locally in the git-ignored `.agents/project_history.sqlite3`.
 Avoid putting credentials in project briefs.
 
+## Dollar limit per run
+
+Every run has a spend limit, counted from the cost Smart Router reports for each
+completed model call (`usage.cost`). The default is $10 per run. Set
+`LAB_RUN_SPEND_LIMIT_USD` (in the environment or the private service config) to
+another positive amount, or to `off` to only count. A bad value stops the
+service at startup and the CLI before any call.
+
+- Before each model call the run checks its known spend. Once it has reached
+  the limit, the call is not started and the run stops with the amounts and the
+  setting to change. It is never retried or rerouted.
+- Calls already in flight finish, so concurrent crew calls can take the total a
+  little past the limit.
+- A call whose response carries no cost is counted separately and never
+  guessed; the stop message and the end-of-run summary say how many there were.
+- A recorded Feature Crews run keeps its spend in its checkpoint. Resume
+  continues from that total, and Recover from saved work starts from the
+  original run's total, like the model-call budget.
+- The native runtime (CLI and web UI) is metered. The optional `openai`
+  preview runtime uses the Agents SDK's own HTTP client and is not; `crewai`
+  is only metered when CrewAI calls the transport on the CLI's own thread.
+
+The run's activity log ends with the known spend when any call completed.
+
 ## Retry or stop
 
 On a timeout, temporary router failure, or invalid agent response, choose

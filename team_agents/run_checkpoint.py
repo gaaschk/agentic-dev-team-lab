@@ -42,6 +42,12 @@ HANDOFF_SCHEMA = """CREATE TABLE IF NOT EXISTS crew_handoff_events (
     event TEXT NOT NULL, UNIQUE (run_id, event_digest))"""
 
 
+# Optional additive table: the run's known model spend, so Resume and Recovery keep
+# counting toward the same dollar limit. Older stores without it report nothing spent.
+SPEND_SCHEMA = """CREATE TABLE IF NOT EXISTS crew_spend (
+    run_id TEXT PRIMARY KEY, cost_usd REAL NOT NULL, unknown_calls INTEGER NOT NULL)"""
+
+
 class CheckpointError(ValueError):
     """The checkpoint is missing, from another version, or failed its integrity check."""
 
@@ -179,6 +185,28 @@ class RunCheckpoint:
                               " WHERE run_id = ? ORDER BY id", (self.run_id,)).fetchall()
         return [self._load(*row) for row in rows]
 
+    def spend(self):
+        """(known cost in USD, calls that reported no cost) recorded for this run."""
+        if not self.path.exists():
+            return 0.0, 0
+        with self._transaction() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                              " AND name = 'crew_spend'").fetchone():
+                return 0.0, 0
+            row = db.execute("SELECT cost_usd, unknown_calls FROM crew_spend WHERE run_id = ?",
+                             (self.run_id,)).fetchone()
+        return (float(row[0]), int(row[1])) if row else (0.0, 0)
+
+    def add_spend(self, cost):
+        """Add one completed call's reported cost, or count it as unknown (None)."""
+        known, unknown = (0.0, 1) if cost is None else (float(cost), 0)
+        with self._transaction() as db:
+            db.execute(SPEND_SCHEMA)
+            db.execute("INSERT INTO crew_spend (run_id, cost_usd, unknown_calls) VALUES (?, ?, ?)"
+                       " ON CONFLICT (run_id) DO UPDATE SET cost_usd = cost_usd + excluded.cost_usd,"
+                       " unknown_calls = unknown_calls + excluded.unknown_calls",
+                       (self.run_id, known, unknown))
+
     def saved(self):
         """How many validated replies this run kept, without reading them (for listings)."""
         if not self.path.exists():
@@ -232,6 +260,11 @@ class RunCheckpoint:
                 "INSERT INTO crew_calls "
                 "(run_id, stage, input_digest, state, result, result_digest, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", seeded)
+            # Like the call budget, the parent's spend counts toward the recovery's limit.
+            db.execute(SPEND_SCHEMA)
+            db.execute("INSERT OR IGNORE INTO crew_spend (run_id, cost_usd, unknown_calls)"
+                       " SELECT ?, cost_usd, unknown_calls FROM crew_spend WHERE run_id = ?",
+                       (child, self.run_id))
         return reused
 
     def verify(self):
